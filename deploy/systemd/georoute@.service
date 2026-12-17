@@ -59,15 +59,16 @@ RestrictSUIDSGID=true
 # misread as "this unit doesn't touch FRR runtime state").
 # Extras files live read-only under /etc/georoute (see ReadOnlyPaths).
 # Cache + last-success live under /var/lib/georoute (StateDirectory).
-ReadWritePaths=/etc/frr /run
+ReadWritePaths=/etc/frr /run /var/log/frr
 ReadOnlyPaths=/etc/georoute
 RuntimeDirectory=georoute
 RuntimeDirectoryPreserve=yes
 StateDirectory=georoute
 StateDirectoryMode=0750
+SupplementaryGroups=frr frrvty
 
 # Needs CAP_NET_ADMIN to call nft and frr-reload.py (which spawns vtysh).
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 
 [Install]

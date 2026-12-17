@@ -43,10 +43,11 @@ const (
 	configFileMode          = 0o640
 	limitErrorBody          = 4096
 	defaultFrrReloadScript  = "/usr/lib/frr/frr-reload.py"
+	rhelFrrReloadScript     = "/usr/libexec/frr/frr-reload.py"
 	defaultNftBinary        = "/usr/sbin/nft"
 	nftTable                = "inet pbr"
 	envPATH                 = "PATH=/usr/sbin:/usr/bin:/sbin:/bin"
-	feedURLTemplate         = "https://stat.ripe.net/data/country-resource-list/data.json?resource=%s&v4_format=prefix"
+	feedURLTemplate         = "https://stat.ripe.net/data/country-resource-list/data.json?resource=%s&v4_format=prefix&sourceapp=ioplane-georoute"
 )
 
 // version is overwritten at link time via `-X main.version=…` in the Makefile
@@ -222,7 +223,7 @@ func (f *cliFlags) applyRuntimeDefaults(ccLower string) {
 		f.retryBaseDelay = defaultRetryBaseDelay
 	}
 	if f.frrReloadScript == "" {
-		f.frrReloadScript = defaultFrrReloadScript
+		f.frrReloadScript = resolveFrrReloadScript()
 	}
 	if f.nftBinary == "" {
 		f.nftBinary = defaultNftBinary
@@ -236,6 +237,16 @@ func (f *cliFlags) applyRuntimeDefaults(ccLower string) {
 	if f.targetOutput == "" {
 		f.targetOutput = targetOutputStdout
 	}
+}
+
+func resolveFrrReloadScript() string {
+	if _, err := os.Stat(defaultFrrReloadScript); err == nil {
+		return defaultFrrReloadScript
+	}
+	if _, err := os.Stat(rhelFrrReloadScript); err == nil {
+		return rhelFrrReloadScript
+	}
+	return defaultFrrReloadScript
 }
 
 func (f *cliFlags) applyIOSXETargetDefaults(cc string) {
