@@ -1,6 +1,6 @@
 module github.com/ioplane/georoute
 
-go 1.27.3
+go 1.27.5
 
 require (
 	github.com/AOzhogin/healthcheck v1.4.0

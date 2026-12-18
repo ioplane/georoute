@@ -32,6 +32,62 @@ Five further flags (`--route-map`, `--nft-set-v4`, `--nft-set-v6`,
 `--marker-prefix`, `--feed-url`) are derived from the country code; override
 only when you need a non-default name (e.g. legacy `MARK-RU-EXIT`).
 
+### FRR updates
+
+`--frr-reload-mode=reload` (default) validates and reloads the full config.
+`none` or `--reload=false` writes only the file for FRR. Use
+`--frr-reload-mode=incremental` when a health prober controls neighbor policy.
+Start with matching disk and live routes. Follow the indentation in
+[the example](deploy/examples/frr-snippet.conf). Use a numeric BGP ASN,
+IPv4 and IPv6 unicast families, and only managed network statements with
+the configured route map inside each marker pair.
+
+Incremental mode atomically replaces the config and sends only removed
+and added networks to `--vtysh-binary` (default `/usr/bin/vtysh`) via
+`-f`. An empty delta skips vtysh even with `--force`. A failed batch
+restores the previous file. Check live routes and nftables before retrying.
+FRR may have accepted part of the batch. No full reload runs on failure.
+For a large initial import, size both the oneshot `--run-timeout` (5m)
+and `--frr-reload-timeout` (3m) within the service timeout.
+
+#### Incremental benchmark
+
+Run `go test -run TestAggregateMinimalCover -bench 10k -benchmem -v`.
+One Linux/amd64 Podman run used Go 1.27.5, one CPU quota, GOMAXPROCS=1
+and 3 GiB of memory. The guest reported Intel Xeon Gold 6348 at 2.60 GHz.
+The fixture uses disjoint IPv4 /25s. Diff shifts a 10,000-prefix window
+by one entry. Other cases use 10,001 prefixes.
+
+| Operation | Wall ms/op | Allocations/op | Bytes/op |
+|---|---:|---:|---:|
+| Prefix diff | 13.80 | 67 | 1,574,208 |
+| Aggregate | 1.56 | 5 | 655,464 |
+| Prepare cold batch | 12.72 | 20,084 | 5,435,331 |
+| Parse unchanged block | 27.67 | 10,087 | 3,685,461 |
+
+Process CPU time was 10.47 ms/op for cold preparation and 15.34 ms/op
+for unchanged input. Peak process RSS was 36,392 KiB. The unchanged case
+parses all existing statements and emits no commands. These measurements
+exclude downloads, file writes, nftables, vtysh and FRR convergence.
+
+### Optional bgp.tools cross-check
+
+Select numeric origin ASNs explicitly. The [ASN export](https://bgp.tools/kb/api)
+identifies networks by name and class. It does not provide country membership.
+Create a dedicated writable cache directory and use a real contact address.
+
+```text
+georoute --country=RU --bgptools-asns=64500,64501 --bgptools-user-agent="georoute ops@example.org" --bgptools-cache-dir=/var/cache/georoute/bgp --bgptools-output=/var/cache/georoute/candidates
+```
+
+The output contains sorted unique CIDRs from selected origins absent as
+exact prefixes in the parsed RIPE feed, before aggregation or local extras.
+Review both families before use. Only `--bgptools-merge` includes candidates
+in the routing set. Dry runs may refresh caches but skip candidate output.
+Cache lifetimes are 24h for asns.csv (32 MiB) and 2h for table.jsonl
+(256 MiB). Each line is limited to 8192 bytes. At most 250,000 selected
+rows are accepted. Failed validation stops the cycle before route changes.
+
 ### Operator extras
 
 Some prefixes that you want routed via the country exit are not in the RIPE
@@ -89,7 +145,7 @@ cost is constant regardless of feed size.
 
 ## Quick start
 
-Build (requires Go ≥ 1.27.3):
+Build (requires Go ≥ 1.27.5):
 
 ```bash
 make build               # produces ./georoute

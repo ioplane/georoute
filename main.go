@@ -92,6 +92,12 @@ func main() {
 type cliFlags struct {
 	// strings first (16 B each on 64-bit) for field-alignment, durations
 	// next, ints, bools last.
+	frrReloadMode           string
+	vtyshBinary             string
+	bgpToolsASNs            string
+	bgpToolsAgent           string
+	bgpToolsCache           string
+	bgpToolsOutput          string
 	frrConf                 string
 	lockFile                string
 	country                 string
@@ -123,6 +129,7 @@ type cliFlags struct {
 	iosxeSSHKeyFile         string
 	iosxeKnownHostsFile     string
 	iosxeVRFLeakRouteMap    string
+	runTimeout              time.Duration
 	cacheMaxAge             time.Duration
 	readyMaxAge             time.Duration
 	httpTimeout             time.Duration
@@ -138,6 +145,7 @@ type cliFlags struct {
 	iosxeVRFLeakRouteMapSeq int
 	iosxeStaticTag          int
 	iosxeApplyMaxPrefixes   int
+	bgpToolsMerge           bool
 	iosxeSaveConfig         bool
 	reloadOK                bool
 	dryRun                  bool
@@ -240,10 +248,12 @@ func (f *cliFlags) applyRuntimeDefaults(ccLower string) {
 }
 
 func resolveFrrReloadScript() string {
-	if _, err := os.Stat(defaultFrrReloadScript); err == nil {
+	_, err := os.Stat(defaultFrrReloadScript)
+	if err == nil {
 		return defaultFrrReloadScript
 	}
-	if _, err := os.Stat(rhelFrrReloadScript); err == nil {
+	_, err = os.Stat(rhelFrrReloadScript)
+	if err == nil {
 		return rhelFrrReloadScript
 	}
 	return defaultFrrReloadScript
@@ -301,6 +311,14 @@ func realMain() int {
 
 	flags := cliFlags{}
 	flag.StringVar(&flags.frrConf, "frr-conf", "/etc/frr/frr.conf", "path to FRR config")
+	flag.StringVar(&flags.frrReloadMode, "frr-reload-mode", "reload", "FRR update: incremental, reload or none")
+	flag.StringVar(&flags.vtyshBinary, "vtysh-binary", "/usr/bin/vtysh", "incremental vtysh executable")
+	flag.DurationVar(&flags.runTimeout, "run-timeout", 5*time.Minute, "oneshot time budget")
+	flag.StringVar(&flags.bgpToolsASNs, "bgptools-asns", "", "comma-separated numeric origin ASNs")
+	flag.StringVar(&flags.bgpToolsAgent, "bgptools-user-agent", "", "contact User-Agent for bgp.tools")
+	flag.StringVar(&flags.bgpToolsCache, "bgptools-cache-dir", "", "dedicated bgp.tools cache directory")
+	flag.StringVar(&flags.bgpToolsOutput, "bgptools-output", "", "candidate extras file")
+	flag.BoolVar(&flags.bgpToolsMerge, "bgptools-merge", false, "include candidates in routing")
 	flag.BoolVar(&flags.reloadOK, "reload", true, "run frr-reload on change")
 	flag.BoolVar(&flags.dryRun, "dry-run", false, "print summary without writing")
 	flag.BoolVar(&flags.force, "force", false, "force write even if unchanged")
@@ -361,6 +379,10 @@ func realMain() int {
 	}
 
 	flags.applyDefaults()
+	if flags.runTimeout <= 0 || flags.frrReloadTimeout <= 0 || (flags.frrReloadMode != "incremental" && flags.frrReloadMode != "reload" && flags.frrReloadMode != "none") {
+		_, _ = fmt.Fprintln(os.Stderr, "invalid timeout or FRR reload mode") // fail-silent-ok: exits with failure
+		return 1
+	}
 
 	logger, err := newLogger(flags.logFormat, flags.logLevel, os.Stderr)
 	if err != nil {
@@ -376,7 +398,7 @@ func realMain() int {
 	slog.SetDefault(logger)
 
 	// Generous outer budget: 60s fetch (with retries) + 30s nft + 3min reload.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), flags.runTimeout)
 	defer cancel()
 
 	// Logging plan:
@@ -592,8 +614,15 @@ func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error
 		logger.Info("extras loaded", slog.String("family", "v6"), slog.Int("count", len(extrasV6)), slog.String("file", f.extrasV6File))
 	}
 
-	v4Parsed := append(parsePrefixes(raw.Data.Resources.IPv4), extrasV4...)
-	v6Parsed := append(parsePrefixes(raw.Data.Resources.IPv6), extrasV6...)
+	v4Parsed := parsePrefixes(raw.Data.Resources.IPv4)
+	v6Parsed := parsePrefixes(raw.Data.Resources.IPv6)
+	candidates, err := bgpToolsExtras(ctx, f, v4Parsed, v6Parsed)
+	if err != nil {
+		return fmt.Errorf("bgp.tools: %w", err)
+	}
+	extrasV4, extrasV6 = appendCandidates(extrasV4, extrasV6, candidates)
+	v4Parsed = append(v4Parsed, extrasV4...)
+	v6Parsed = append(v6Parsed, extrasV6...)
 	v4Agg := aggregate(v4Parsed)
 	v6Agg := aggregate(v6Parsed)
 	logger.Info("aggregated",
@@ -612,6 +641,10 @@ func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error
 	if f.target != targetFRR {
 		return runTarget(ctx, f, logger, v4Agg)
 	}
+	return runFRR(ctx, f, logger, m, v4Agg, v6Agg)
+}
+
+func runFRR(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics, v4Agg, v6Agg []netip.Prefix) error {
 	targetErr := validateFRRTargetMode(f.targetMode)
 	if targetErr != nil {
 		return targetErr
@@ -633,6 +666,29 @@ func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error
 		return nil
 	}
 
+	cur, err := os.ReadFile(f.frrConf)
+	if err != nil {
+		return fmt.Errorf("read frr.conf: %w", err)
+	}
+
+	beginV4, endV4, beginV6, endV6 := f.markers()
+	next, err := splice(string(cur), beginV4, endV4, v4Block)
+	if err != nil {
+		return fmt.Errorf("splice v4: %w", err)
+	}
+	next, err = splice(next, beginV6, endV6, v6Block)
+	if err != nil {
+		return fmt.Errorf("splice v6: %w", err)
+	}
+
+	incremental := f.reloadOK && f.frrReloadMode == "incremental"
+	var batch string
+	if incremental {
+		batch, err = incrementalBatch(string(cur), f, v4Agg, v6Agg)
+		if err != nil {
+			return err
+		}
+	}
 	// nft FIRST: update data plane before advertising via BGP. If a new
 	// prefix reaches a sibling RIB before the local nft mark, the sibling
 	// would loop it back over our transit — updating nft first avoids that
@@ -656,21 +712,6 @@ func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error
 			slog.Duration("duration", time.Since(nftStart)))
 	}
 
-	cur, err := os.ReadFile(f.frrConf)
-	if err != nil {
-		return fmt.Errorf("read frr.conf: %w", err)
-	}
-
-	beginV4, endV4, beginV6, endV6 := f.markers()
-	next, err := splice(string(cur), beginV4, endV4, v4Block)
-	if err != nil {
-		return fmt.Errorf("splice v4: %w", err)
-	}
-	next, err = splice(next, beginV6, endV6, v6Block)
-	if err != nil {
-		return fmt.Errorf("splice v6: %w", err)
-	}
-
 	if !f.force && string(cur) == next {
 		logger.Info("frr.conf unchanged — skipping reload")
 
@@ -678,11 +719,15 @@ func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error
 	}
 
 	frrStart := time.Now()
-	err = applyFRRConfigOpts(ctx, f.frrConf, next, applyOpts{
-		skipReload:       !f.reloadOK,
-		frrReloadScript:  f.frrReloadScript,
-		frrReloadTimeout: f.frrReloadTimeout,
-	})
+	if incremental {
+		err = applyIncremental(ctx, f, cur, next, batch)
+	} else {
+		err = applyFRRConfigOpts(ctx, f.frrConf, next, applyOpts{
+			skipReload:       !f.reloadOK || f.frrReloadMode == "none",
+			frrReloadScript:  f.frrReloadScript,
+			frrReloadTimeout: f.frrReloadTimeout,
+		})
+	}
 	if m != nil {
 		frrResult := metricResultSuccess
 		if err != nil {
@@ -693,7 +738,7 @@ func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error
 	if err != nil {
 		return fmt.Errorf("apply frr.conf: %w", err)
 	}
-	logger.Info("frr.conf updated + reloaded", slog.Duration("duration", time.Since(frrStart)))
+	logger.Info("frr.conf updated", slog.Duration("duration", time.Since(frrStart)))
 
 	return nil
 }
@@ -910,6 +955,12 @@ func aggregate(in []netip.Prefix) []netip.Prefix {
 		return in
 	}
 
+	for i, p := range in {
+		in[i] = p.Masked()
+	}
+	// CIDRs are nested or disjoint. Removing contained ranges and merging
+	// siblings to a fixed point leaves maximal complete subtrees. Each needs
+	// at least one CIDR in any exact cover, so the cover is minimal.
 	sort.Slice(in, func(i, j int) bool {
 		cmp := in[i].Addr().Compare(in[j].Addr())
 		if cmp != 0 {
