@@ -95,6 +95,11 @@ type cliFlags struct {
 
 	// strings first (16 B each on 64-bit) for field-alignment, durations
 	// next, ints, bools last.
+	source                  string
+	ipintelURL              string
+	ipintelTokenFile        string
+	ipintelCAFile           string
+	ipintelBlocklists       string
 	frrReloadMode           string
 	vtyshBinary             string
 	bgpToolsASNs            string
@@ -308,11 +313,19 @@ func (f *cliFlags) markers() (string, string, string, string) {
 }
 
 func validateStartup(f cliFlags) error {
+	err := validateCountry(f.country)
+	if err != nil {
+		return err
+	}
+	err = validateSourceFlags(f)
+	if err != nil {
+		return err
+	}
 	if f.runTimeout <= 0 || f.frrReloadTimeout <= 0 || (f.frrReloadMode != "incremental" && f.frrReloadMode != "reload" && f.frrReloadMode != "none") {
 		return errInvalidStartup
 	}
 	if f.target == targetGoBGPFeed {
-		_, err := feedAttributes(f)
+		_, err = feedAttributes(f)
 		return err
 	}
 	return nil
@@ -349,6 +362,11 @@ func realMain() int {
 	flag.StringVar(&flags.nftSetV4, "nft-set-v4", "", "nftables v4 set name (default <cc>_v4)")
 	flag.StringVar(&flags.nftSetV6, "nft-set-v6", "", "nftables v6 set name (default <cc>_v6)")
 	flag.StringVar(&flags.markerPrefix, "marker-prefix", "", "marker comment prefix between BEGIN-/END- and -V4/-V6 (default <CC>-FEED)")
+	flag.StringVar(&flags.source, "source", sourceRIPE, "prefix source: ripe|ipintel")
+	flag.StringVar(&flags.ipintelURL, "ipintel-url", "", "IP intelligence HTTPS base URL (required when --source=ipintel)")
+	flag.StringVar(&flags.ipintelTokenFile, "ipintel-token-file", "", "path to mode-0600 bearer token file (required when --source=ipintel)")
+	flag.StringVar(&flags.ipintelCAFile, "ipintel-ca-file", "", "optional PEM CA bundle replacing system roots for --source=ipintel")
+	flag.StringVar(&flags.ipintelBlocklists, "ipintel-blocklists", "", "optional comma-separated blocklist names to subtract when --source=ipintel")
 	flag.StringVar(&flags.feedURL, "feed-url", "", "RIPE Stat URL (default country-resource-list for <cc>)")
 	flag.StringVar(&flags.extrasV4File, "extras-v4-file", "", "path to operator-maintained IPv4 prefix list merged with RIPE feed (one prefix per line, # comments; empty = no extras)")
 	flag.StringVar(&flags.extrasV6File, "extras-v6-file", "", "path to operator-maintained IPv6 prefix list merged with RIPE feed (one prefix per line, # comments; empty = no extras)")
@@ -601,6 +619,9 @@ func acquireLock(path string) (*os.File, error) {
 }
 
 func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error {
+	if f.source == sourceIPIntel {
+		return runIPIntel(ctx, f, logger, m)
+	}
 	logger.Info("fetching RIPE Stat resources")
 
 	fetchStart := time.Now()
