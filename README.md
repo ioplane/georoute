@@ -180,7 +180,28 @@ Force a write/reload even when hashes match (post-recovery):
 georoute --country=RU --force
 ```
 
-Render-only output for non-FRR targets:
+### GoBGP injector feed
+
+```console
+georoute --country=UZ --target=gobgp-feed --target-mode=render --gobgp-community=64512:201,64512:202 --gobgp-local-pref=100 --gobgp-next-hop=192.0.2.1 --gobgp-exclude-file=protected.txt --target-output=uz.json
+```
+
+Use all four GoBGP options. Each community has two decimal uint16 fields.
+Local preference is a decimal uint32. The next hop is an IPv4 or IPv6 address.
+List PL-PROTECTED and PL-CORP-EDGE networks in a regular file up to 1 MiB,
+one network CIDR per line. Blank lines and `#` comments are allowed.
+Symlinks, host bits, an empty list, an empty result and apply mode fail
+before publication. The renderer replaces the output file atomically.
+Omit `--target-output` for stdout.
+
+Schema 1 lists minimal CIDRs in numeric order after subtraction.
+`counts.ipv4` and `counts.ipv6` count the emitted entries. To verify `sha256`,
+join `ipv4_prefixes` followed by `ipv6_prefixes` with LF, without a final LF,
+and compare the lowercase hex SHA-256. The digest covers only prefixes.
+`generated_at_utc` uses render time in RFC 3339 UTC. Set `SOURCE_DATE_EPOCH`
+to a fixed Unix second for byte-identical JSON across runs.
+
+### Other render targets
 
 ```bash
 georoute --country=RU --target=file --mode=render --target-output=ru-prefixes.txt
@@ -263,7 +284,12 @@ Tunable timeouts + tool paths (added in v2.1):
 Target rendering (experimental):
 
 ```text
--target string               target adapter: frr|file|iosxe (default frr)
+-target string               target adapter: frr|file|iosxe|gobgp-feed (default frr)
+-target-mode string          alias for -mode
+-gobgp-community string      comma-separated uint16:uint16 communities
+-gobgp-local-pref string     decimal uint32
+-gobgp-next-hop string       IPv4 or IPv6 address
+-gobgp-exclude-file string   protected IPv4 and IPv6 CIDRs
 -mode string                 execution mode: apply|render   (default apply)
 -target-output string        render output path, or - for stdout (default -)
 -iosxe-prefix-list string    IOS XE prefix-list name (default PL-GEOROUTE-<CC>-V4)

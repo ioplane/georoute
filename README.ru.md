@@ -93,7 +93,22 @@ georoute --dry-run
 georoute --force
 ```
 
-Render-only вывод для target-адаптеров вне FRR:
+Фид для инжектора GoBGP поддерживает только режим `render`.
+
+```console
+georoute --country=UZ --target=gobgp-feed --target-mode=render --gobgp-community=64512:201 --gobgp-local-pref=100 --gobgp-next-hop=192.0.2.1 --gobgp-exclude-file=protected.txt --target-output=uz.json
+```
+
+Обязательны все четыре параметра GoBGP. Укажите сети PL-PROTECTED и
+PL-CORP-EDGE по одной на строку в обычном файле до 1 МиБ. Допустимы
+комментарии `#`. Пустой список, символьная ссылка, неверный CIDR или
+пустой результат прерывают запись. Файл JSON заменяется атомарно.
+Без `--target-output` результат поступает в stdout.
+SHA-256 охватывает минимальное покрытие после вычитания, сначала IPv4,
+затем IPv6, с LF между строками. Для воспроизводимого времени UTC задайте
+`SOURCE_DATE_EPOCH` в секундах Unix.
+
+Другие варианты вывода вне FRR:
 
 ```bash
 georoute --country=RU --target=file --mode=render --target-output=ru-prefixes.txt

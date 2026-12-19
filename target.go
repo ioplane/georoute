@@ -21,6 +21,7 @@ const (
 	iosxeDenyTailSeq          = 999999
 	targetFRR                 = "frr"
 	targetFile                = "file"
+	targetGoBGPFeed           = "gobgp-feed"
 	targetIOSXE               = "iosxe"
 	targetModeApply           = "apply"
 	targetModeRender          = "render"
@@ -187,7 +188,7 @@ func validateFRRTargetMode(mode string) error {
 	return fmt.Errorf("%w: target %q only supports %q", errUnsupportedTargetMode, targetFRR, targetModeApply)
 }
 
-func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, v4Agg []netip.Prefix) error {
+func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, prefixes []netip.Prefix) error {
 	err := ctx.Err()
 	if err != nil {
 		return fmt.Errorf("target context: %w", err)
@@ -196,9 +197,14 @@ func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, v4Agg []net
 	var candidate string
 	switch f.target {
 	case targetFile:
-		candidate = renderPrefixLines(v4Agg)
+		candidate = renderPrefixLines(prefixes)
+	case targetGoBGPFeed:
+		candidate, err = renderGoBGPFeed(f, prefixes)
+		if err != nil {
+			return err
+		}
 	case targetIOSXE:
-		candidate = renderIOSXECandidate(f, v4Agg)
+		candidate = renderIOSXECandidate(f, prefixes)
 	default:
 		return fmt.Errorf("%w: %q", errUnsupportedTarget, f.target)
 	}
@@ -207,14 +213,14 @@ func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, v4Agg []net
 	logger.Info("target render summary",
 		slog.String("target", f.target),
 		slog.String("mode", f.targetMode),
-		slog.Int("v4_count", len(v4Agg)),
+		slog.Int("input_count", len(prefixes)),
 		slog.String("candidate_hash", hashOf(candidate)))
 
 	if f.dryRun {
 		return nil
 	}
 	if f.targetMode != targetModeRender {
-		err = validateIOSXEApplyGuard(f, len(v4Agg))
+		err = validateIOSXEApplyGuard(f, len(prefixes))
 		if err != nil {
 			return err
 		}

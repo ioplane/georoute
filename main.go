@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -118,6 +119,10 @@ type cliFlags struct {
 	target                  string
 	targetMode              string
 	targetOutput            string
+	gobgpCommunity          string
+	gobgpLocalPref          string
+	gobgpNextHop            string
+	gobgpExcludeFile        string
 	iosxePrefixList         string
 	iosxeRouteMap           string
 	iosxeStaticNextHop      string
@@ -300,6 +305,19 @@ func (f *cliFlags) markers() (string, string, string, string) {
 		"  ! END-" + f.markerPrefix + "-V6"
 }
 
+func validateStartup(f cliFlags) error {
+	if f.runTimeout <= 0 || f.frrReloadTimeout <= 0 || (f.frrReloadMode != "incremental" && f.frrReloadMode != "reload" && f.frrReloadMode != "none") {
+		return errInvalidStartup
+	}
+	if f.target == targetGoBGPFeed {
+		_, err := feedAttributes(f)
+		return err
+	}
+	return nil
+}
+
+var errInvalidStartup = errors.New("invalid timeout or FRR reload mode")
+
 // realMain is the binary's seam between OS-level concerns (flags, logging,
 // signals, flock, HTTP bind) and the work pipeline; the glue is
 // intentionally linear so each step is auditable in one read.
@@ -346,7 +364,8 @@ func realMain() int {
 	flag.DurationVar(&flags.retryBaseDelay, "retry-base-delay", 0, "base delay for the linear retry backoff (default 2s)")
 	flag.StringVar(&flags.frrReloadScript, "frr-reload-script", "", "path to frr-reload.py (default /usr/lib/frr/frr-reload.py)")
 	flag.StringVar(&flags.nftBinary, "nft-binary", "", "path to the nft binary (default /usr/sbin/nft)")
-	flag.StringVar(&flags.target, "target", "", "prefix-loader target: frr|file|iosxe (default frr)")
+	flag.StringVar(&flags.target, "target", "", "prefix-loader target: frr|file|iosxe|gobgp-feed (default frr)")
+	registerFeedFlags(flag.CommandLine, &flags)
 	flag.StringVar(&flags.targetMode, "mode", "", "target mode: render|apply (default apply)")
 	flag.StringVar(&flags.targetOutput, "target-output", "", "rendered target artifact path; '-' writes to stdout (default -)")
 	flag.StringVar(&flags.iosxePrefixList, "iosxe-prefix-list", "", "IOS XE prefix-list name (default PL-GEOROUTE-<CC>-V4)")
@@ -379,8 +398,9 @@ func realMain() int {
 	}
 
 	flags.applyDefaults()
-	if flags.runTimeout <= 0 || flags.frrReloadTimeout <= 0 || (flags.frrReloadMode != "incremental" && flags.frrReloadMode != "reload" && flags.frrReloadMode != "none") {
-		_, _ = fmt.Fprintln(os.Stderr, "invalid timeout or FRR reload mode") // fail-silent-ok: exits with failure
+	err := validateStartup(flags)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
 		return 1
 	}
 
@@ -614,6 +634,12 @@ func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error
 		logger.Info("extras loaded", slog.String("family", "v6"), slog.Int("count", len(extrasV6)), slog.String("file", f.extrasV6File))
 	}
 
+	if f.target == targetGoBGPFeed {
+		err = validateFeedResources(raw.Data.Resources)
+		if err != nil {
+			return err
+		}
+	}
 	v4Parsed := parsePrefixes(raw.Data.Resources.IPv4)
 	v6Parsed := parsePrefixes(raw.Data.Resources.IPv6)
 	candidates, err := bgpToolsExtras(ctx, f, v4Parsed, v6Parsed)
@@ -639,6 +665,9 @@ func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error
 	}
 
 	if f.target != targetFRR {
+		if f.target == targetGoBGPFeed {
+			return runTarget(ctx, f, logger, append(v4Agg, v6Agg...))
+		}
 		return runTarget(ctx, f, logger, v4Agg)
 	}
 	return runFRR(ctx, f, logger, m, v4Agg, v6Agg)
@@ -933,20 +962,17 @@ func rangeToCIDR(start, end netip.Addr) []netip.Prefix {
 }
 
 func lastAddr(p netip.Prefix) netip.Addr {
-	bytes16 := p.Addr().As16()
-	bits := p.Bits()
 	if p.Addr().Is4() {
-		bits += 96
+		b := p.Addr().As4()
+		binary.BigEndian.PutUint32(b[:], binary.BigEndian.Uint32(b[:])|(^uint32(0)>>p.Bits()))
+		return netip.AddrFrom4(b)
 	}
-	for i := bits; i < 128; i++ {
-		bytes16[i/8] |= 1 << uint(7-i%8)
-	}
-	addr := netip.AddrFrom16(bytes16)
-	if p.Addr().Is4() {
-		addr = addr.Unmap()
-	}
-
-	return addr
+	b := p.Addr().As16()
+	hi := binary.BigEndian.Uint64(b[:8]) | (^uint64(0) >> p.Bits())
+	lo := binary.BigEndian.Uint64(b[8:]) | (^uint64(0) >> max(0, p.Bits()-64))
+	binary.BigEndian.PutUint64(b[:8], hi)
+	binary.BigEndian.PutUint64(b[8:], lo)
+	return netip.AddrFrom16(b)
 }
 
 // aggregate merges adjacent and overlapping prefixes into the minimal covering set.
