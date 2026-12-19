@@ -1,0 +1,242 @@
+package ipintel
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+const redacted = "[REDACTED]"
+
+const credential = "private.fixture"
+
+func testClient(t *testing.T, cfg Config, h http.HandlerFunc) *Client {
+	t.Helper()
+	srv := httptest.NewTLSServer(h)
+	t.Cleanup(srv.Close)
+	cfg.BaseURL = srv.URL
+	cfg.RootCAs = x509.NewCertPool()
+	cfg.RootCAs.AddCert(srv.Certificate())
+	tok, err := TokenFromBytes([]byte(credential))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tok.Zero)
+	cfg.Token = tok
+	c, err := NewClient(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func TestPrefixes(t *testing.T) {
+	var calls atomic.Int32
+	c := testClient(t, Config{Limit: 2}, func(w http.ResponseWriter, r *http.Request) {
+		i := calls.Add(1) - 1
+		if i < 0 || i >= 3 {
+			t.Error("extra page")
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		q := r.URL.Query()
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/prefixes" || r.TLS.Version != tls.VersionTLS13 || r.Header.Get("Authorization") != "Bearer "+credential || q.Get("country") != "UZ" || q.Get("limit") != "2" || q.Get("cursor") != []string{"", "a+b", "c2"}[i] || q.Has("cursor") != (i != 0) {
+			t.Error("unexpected request")
+		}
+		_, writeErr := fmt.Fprintf(w, `{"items":[{"prefix":"%s","country":"UZ","source":"iplocate","policy":"201"}],"nextCursor":%s}`, []string{"192.0.2.128/25", "192.0.2.0/25", "192.0.2.0/25"}[i], []string{`"a+b"`, `"c2"`, "null"}[i])
+		if writeErr != nil {
+			t.Error(writeErr)
+		}
+	})
+	got, err := c.FetchPrefixes(t.Context(), "UZ")
+	if err != nil || calls.Load() != 3 || !slices.Equal(got, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}) {
+		t.Fatalf("got %v, %v", got, err)
+	}
+}
+
+func TestBlocks(t *testing.T) {
+	for _, tc := range []struct {
+		want  error
+		name  string
+		body  string
+		pages int
+	}{
+		{nil, "ok", `{"items":["2001:db8::/32"],"nextCursor":null}`, 1},
+		{ErrCursorCycle, "cycle", "", 3},
+		{ErrMaxPagesExceeded, "limit", "", 2},
+		{errPage, "missing", `{"items":[]}`, 1},
+		{errPage, "empty", `{"items":[],"nextCursor":""}`, 1},
+		{errPage, "null", `{"items":null,"nextCursor":null}`, 1},
+		{errPage, "duplicate", `{"items":[],"items":[],"nextCursor":null}`, 1},
+		{errPage, "host", `{"items":["192.0.2.1/24"],"nextCursor":null}`, 1},
+		{errPage, "invalid", `{"items":["bad"],"nextCursor":null}`, 1},
+		{errPage, "case", `{"items":["2001:DB8::/32"],"nextCursor":null}`, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(t, Config{MaxPages: tc.pages}, func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				if r.URL.Path != "/v1/blocklists" || q.Get("list") != "x+y" || q.Get("limit") != "1000" {
+					t.Error("unexpected filter")
+				}
+				if tc.body != "" {
+					_, writeErr := io.WriteString(w, tc.body)
+					if writeErr != nil {
+						t.Error(writeErr)
+					}
+					return
+				}
+				next := "c1"
+				if q.Get("cursor") == "c1" {
+					next = "c2"
+				}
+				_, writeErr := fmt.Fprintf(w, `{"items":["::/0"],"nextCursor":"%s"}`, next)
+				if writeErr != nil {
+					t.Error(writeErr)
+				}
+			})
+			got, err := c.FetchBlocklists(t.Context(), "x+y")
+			if !errors.Is(err, tc.want) || (err != nil && got != nil) || (err == nil && !slices.Equal(got, []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")})) {
+				t.Fatalf("got %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestProblems(t *testing.T) {
+	for _, status := range []int{400, 401, 403, 429, 500} {
+		t.Run(strconv.Itoa(status), func(t *testing.T) {
+			c := testClient(t, Config{}, func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/problem+json; charset=utf-8")
+				w.WriteHeader(status)
+				_, writeErr := fmt.Fprintf(w, `{"type":"about:blank","title":"failure","status":%d,"detail":"%s","instance":"/x"}`, status, credential)
+				if writeErr != nil {
+					t.Error(writeErr)
+				}
+			})
+			_, err := c.FetchPrefixes(t.Context(), "UZ")
+			var p *ProblemError
+			if !errors.As(err, &p) || p.Status != status || p.Type != "about:blank" || p.Title != "failure" || p.Instance != "/x" || p.Detail != redacted || strings.Contains(err.Error(), credential) {
+				t.Errorf("problem mismatch for %d", status)
+			}
+		})
+	}
+}
+
+func TestRedirect(t *testing.T) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("followed redirect") }))
+	defer target.Close()
+	c := testClient(t, Config{}, func(w http.ResponseWriter, r *http.Request) { http.Redirect(w, r, target.URL, http.StatusFound) })
+	c.cfg.RootCAs.AddCert(target.Certificate())
+	_, err := c.FetchPrefixes(t.Context(), "UZ")
+	if err == nil || !strings.Contains(err.Error(), "302") {
+		t.Fatalf("redirect: %v", err)
+	}
+}
+
+func TestProbes(t *testing.T) {
+	c := testClient(t, Config{MaxBodyBytes: 2}, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("authenticated probe")
+		}
+		switch r.URL.Path {
+		case "/healthz":
+			_, writeErr := io.WriteString(w, "ok")
+			if writeErr != nil {
+				t.Error(writeErr)
+			}
+		case "/readyz":
+			_, writeErr := io.WriteString(w, "abc")
+			if writeErr != nil {
+				t.Error(writeErr)
+			}
+		default:
+			t.Error("unknown probe")
+		}
+	})
+	err := c.Healthz(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = c.Readyz(t.Context())
+	if !errors.Is(err, ErrBodyTooLarge) {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	_, err = c.FetchPrefixes(ctx, "UZ")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+}
+
+func TestOrigin(t *testing.T) {
+	for _, origin := range []string{"http://example.org", "http://localhost.example.org", "ftp://localhost", "https://user@host", "https://host/path", "https://host?key", "https://host:65536", "https://"} {
+		_, err := NewClient(Config{BaseURL: origin, AllowInsecureLoopback: true})
+		if err == nil {
+			t.Errorf("accepted %s", origin)
+		}
+	}
+	for _, origin := range []string{"http://localhost", "http://127.0.0.1:8080", "http://[::1]"} {
+		_, err := NewClient(Config{BaseURL: origin})
+		if err == nil {
+			t.Error("implicit loopback")
+		}
+		_, err = NewClient(Config{BaseURL: origin, AllowInsecureLoopback: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestToken(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "token")
+	err := os.WriteFile(path, []byte(credential+"\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := LoadTokenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tok.String() != redacted || fmt.Sprintf("%#v", tok) != redacted || string(tok.secret) != credential {
+		t.Error("token handling")
+	}
+	buf := tok.secret
+	tok.Zero()
+	if tok.secret != nil || string(buf) != strings.Repeat("\x00", len(credential)) {
+		t.Error("not erased")
+	}
+	err = os.Symlink(path, path+".link")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadTokenFile(path + ".link")
+	if err == nil {
+		t.Error("accepted link")
+	}
+	err = os.Chmod(path, 0o400)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = LoadTokenFile(path)
+	if err == nil {
+		t.Error("accepted wrong mode")
+	}
+	_, err = TokenFromBytes([]byte("a\rb"))
+	if err == nil {
+		t.Error("accepted CR")
+	}
+}
