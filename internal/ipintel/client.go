@@ -160,6 +160,11 @@ func problem(resp *http.Response, body []byte, secret string) error {
 	return fmt.Errorf("%w: HTTP %d %.64s", errRequest, resp.StatusCode, snippet)
 }
 
+// Close releases idle connections held by the underlying HTTP transport.
+func (c *Client) Close() {
+	c.http.CloseIdleConnections()
+}
+
 // Healthz checks process health without credentials.
 func (c *Client) Healthz(ctx context.Context) error {
 	_, err := c.get(ctx, "/healthz", nil)
