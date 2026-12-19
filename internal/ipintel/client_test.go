@@ -133,6 +133,36 @@ func TestProblems(t *testing.T) {
 			}
 		})
 	}
+	t.Run("defaults", func(t *testing.T) {
+		c := testClient(t, Config{}, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, writeErr := io.WriteString(w, `{"title":"Invalid request"}`)
+			if writeErr != nil {
+				t.Error(writeErr)
+			}
+		})
+		_, err := c.FetchPrefixes(t.Context(), "UZ")
+		var p *ProblemError
+		if !errors.As(err, &p) || p.Type != "about:blank" || p.Status != http.StatusBadRequest || p.Title != "Invalid request" {
+			t.Fatalf("unexpected defaults: %v (%#v)", err, p)
+		}
+	})
+	t.Run("status-mismatch", func(t *testing.T) {
+		c := testClient(t, Config{}, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/problem+json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, writeErr := io.WriteString(w, `{"title":"Mismatch","status":500}`)
+			if writeErr != nil {
+				t.Error(writeErr)
+			}
+		})
+		_, err := c.FetchPrefixes(t.Context(), "UZ")
+		var p *ProblemError
+		if errors.As(err, &p) || err == nil {
+			t.Fatalf("accepted mismatched status: %v", err)
+		}
+	})
 }
 
 func TestRedirect(t *testing.T) {

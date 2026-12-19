@@ -117,15 +117,39 @@ func (p *ProblemError) Error() string {
 	return fmt.Sprintf("IP intelligence HTTP %d: %s", p.Status, http.StatusText(p.Status))
 }
 
-func problem(resp *http.Response, body []byte, secret string) error {
+func parseProblem(resp *http.Response, body []byte, secret string) (ProblemError, bool) {
 	media, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || media != "application/problem+json" {
+		return ProblemError{}, false
+	}
 	var p ProblemError
-	if err == nil && media == "application/problem+json" && json.Unmarshal(body, &p) == nil && p.Status == resp.StatusCode && p.Type != "" && p.Title != "" {
-		if secret != "" {
-			for _, field := range []*string{&p.Type, &p.Title, &p.Detail, &p.Instance} {
-				*field = strings.ReplaceAll(*field, secret, redaction)
-			}
+	err = json.Unmarshal(body, &p)
+	if err != nil {
+		return ProblemError{}, false
+	}
+	if p.Status != 0 && p.Status != resp.StatusCode {
+		return ProblemError{}, false
+	}
+	if p.Type == "" && p.Title == "" && p.Detail == "" {
+		return ProblemError{}, false
+	}
+	if p.Status == 0 {
+		p.Status = resp.StatusCode
+	}
+	if p.Type == "" {
+		p.Type = "about:blank"
+	}
+	if secret != "" {
+		for _, field := range []*string{&p.Type, &p.Title, &p.Detail, &p.Instance} {
+			*field = strings.ReplaceAll(*field, secret, redaction)
 		}
+	}
+	return p, true
+}
+
+func problem(resp *http.Response, body []byte, secret string) error {
+	p, ok := parseProblem(resp, body, secret)
+	if ok {
 		return &p
 	}
 	// Only echo a standard reason phrase. Arbitrary bytes can contain credentials.
