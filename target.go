@@ -228,6 +228,9 @@ func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, prefixes []
 		return applyIOSXEOverSSH(ctx, f, candidate, logger)
 	}
 
+	if f.manifestOut != "" {
+		return f.writeSigned(candidate)
+	}
 	return writeTargetOutput(f.targetOutput, candidate)
 }
 

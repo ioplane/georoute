@@ -5,15 +5,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net/netip"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 var (
@@ -39,6 +36,7 @@ type goBGPFeed struct {
 }
 
 func registerFeedFlags(fs *flag.FlagSet, f *cliFlags) {
+	f.registerArtifacts(fs)
 	fs.StringVar(&f.targetMode, "target-mode", "", "alias for --mode")
 	fs.StringVar(&f.gobgpCommunity, "gobgp-community", "", "comma-separated standard BGP communities")
 	fs.StringVar(&f.gobgpLocalPref, "gobgp-local-pref", "", "decimal uint32 local preference")
@@ -104,24 +102,17 @@ func validateFeedResources(r ripeResources) error {
 }
 
 func loadExcluded(path string) ([]netip.Prefix, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	out, err := readCIDRs(path)
+	if err == nil && len(out) == 0 {
+		return nil, fmt.Errorf("%w: empty exclusion file", errFeed)
+	}
+	return out, err
+}
+
+func readCIDRs(path string) ([]netip.Prefix, error) {
+	data, err := readArtifact(path, extrasMaxFileBytes, false)
 	if err != nil {
-		return nil, fmt.Errorf("open exclusions: %w", err)
-	}
-	defer func() { _ = file.Close() }() // fail-silent-ok: read-only file
-	info, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat exclusions: %w", err)
-	}
-	if !info.Mode().IsRegular() || info.Size() > extrasMaxFileBytes {
-		return nil, fmt.Errorf("%w: expected regular exclusion file up to %d bytes", errFeed, extrasMaxFileBytes)
-	}
-	data, err := io.ReadAll(io.LimitReader(file, extrasMaxFileBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read exclusions: %w", err)
-	}
-	if int64(len(data)) != info.Size() {
-		return nil, fmt.Errorf("%w: exclusion file size changed", errFeed)
+		return nil, err
 	}
 	var out []netip.Prefix
 	for i, line := range strings.Split(string(data), "\n") {
@@ -132,12 +123,9 @@ func loadExcluded(path string) ([]netip.Prefix, error) {
 		}
 		p, err := netip.ParsePrefix(s)
 		if err != nil || p != p.Masked() {
-			return nil, fmt.Errorf("%w: %s:%d: invalid exclusion %q", errFeed, path, i+1, s)
+			return nil, fmt.Errorf("%w: %s:%d: invalid CIDR %q", errFeed, path, i+1, s)
 		}
 		out = append(out, p)
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("%w: empty exclusion file", errFeed)
 	}
 	return out, nil
 }
@@ -160,7 +148,15 @@ func subtractPrefixes(in, excluded []netip.Prefix) ([]netip.Prefix, error) {
 	if err != nil {
 		return nil, err
 	}
-	var out []netip.Prefix
+	out := difference(src, cuts)
+	if len(out) == 0 {
+		return nil, errEmptyFeed
+	}
+	return out, nil
+}
+
+func difference(src, cuts []netip.Prefix) []netip.Prefix {
+	out := make([]netip.Prefix, 0)
 	// Both lists are sorted and disjoint. Keep a spanning cut for the next source interval.
 	for _, p := range src {
 		start, end := p.Addr(), lastAddr(p)
@@ -185,10 +181,7 @@ func subtractPrefixes(in, excluded []netip.Prefix) ([]netip.Prefix, error) {
 			out = append(out, rangeToCIDR(start, end)...)
 		}
 	}
-	if len(out) == 0 {
-		return nil, errEmptyFeed
-	}
-	return aggregate(out), nil
+	return aggregate(out)
 }
 
 // VerifyMinimalCover checks maximal disjoint CIDRs in address order outside excluded space.

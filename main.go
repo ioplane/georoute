@@ -91,6 +91,8 @@ func main() {
 }
 
 type cliFlags struct {
+	artifactFlags
+
 	// strings first (16 B each on 64-bit) for field-alignment, durations
 	// next, ints, bools last.
 	frrReloadMode           string
@@ -390,6 +392,9 @@ func realMain() int {
 	flag.BoolVar(&flags.iosxeReplacePrefixList, "iosxe-replace-prefix-list", false, "render 'no ip prefix-list <name>' before IOS XE prefix-list entries for idempotent replace")
 	flag.DurationVar(&flags.refreshInterval, "refresh-interval", 0, "when >0 + --http-addr set, re-run the work pipeline every interval (daemon mode). 0 means oneshot semantics: run once and park on SIGTERM.")
 	flag.Parse()
+	if handled, code := flags.artifacts(flag.CommandLine); handled {
+		return code
+	}
 
 	if showVersion {
 		_, _ = fmt.Fprintln(os.Stdout, version)
