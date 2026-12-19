@@ -10,3 +10,6 @@ tmp/
 .go-build/
 .go-mod/
 dist/
+.env*
+*.key
+*.pem

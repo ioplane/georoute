@@ -13,6 +13,12 @@ import (
 	"time"
 )
 
+const (
+	gobgpFamilyAll  = "all"
+	gobgpFamilyIPv4 = "ipv4"
+	gobgpFamilyIPv6 = "ipv6"
+)
+
 var (
 	errFeed      = errors.New("invalid GoBGP feed")
 	errEmptyFeed = errors.New("empty GoBGP feed")
@@ -41,6 +47,7 @@ func registerFeedFlags(fs *flag.FlagSet, f *cliFlags) {
 	fs.StringVar(&f.gobgpCommunity, "gobgp-community", "", "comma-separated standard BGP communities")
 	fs.StringVar(&f.gobgpLocalPref, "gobgp-local-pref", "", "decimal uint32 local preference")
 	fs.StringVar(&f.gobgpNextHop, "gobgp-next-hop", "", "IPv4 or IPv6 next hop")
+	fs.StringVar(&f.gobgpFamily, "gobgp-family", gobgpFamilyAll, "address family to emit: all|ipv4|ipv6")
 	fs.StringVar(&f.gobgpExcludeFile, "gobgp-exclude-file", "", "protected CIDRs, one per line")
 }
 
@@ -73,9 +80,20 @@ func feedAttributes(f cliFlags) (goBGPFeed, error) {
 		return feed, fmt.Errorf("--gobgp-local-pref: %w", err)
 	}
 	feed.LocalPref = uint32(pref)
+	switch f.gobgpFamily {
+	case gobgpFamilyAll, gobgpFamilyIPv4, gobgpFamilyIPv6:
+	default:
+		return feed, fmt.Errorf("%w: --gobgp-family %q (want all, ipv4 or ipv6)", errFeed, f.gobgpFamily)
+	}
 	hop, err := netip.ParseAddr(f.gobgpNextHop)
 	if err != nil || hop.Zone() != "" || hop.Is4In6() {
 		return feed, fmt.Errorf("%w: --gobgp-next-hop %q", errFeed, f.gobgpNextHop)
+	}
+	if f.gobgpFamily == gobgpFamilyIPv4 && !hop.Is4() {
+		return feed, fmt.Errorf("%w: --gobgp-next-hop %q does not match --gobgp-family %s", errFeed, f.gobgpNextHop, f.gobgpFamily)
+	}
+	if f.gobgpFamily == gobgpFamilyIPv6 && !hop.Is6() {
+		return feed, fmt.Errorf("%w: --gobgp-next-hop %q does not match --gobgp-family %s", errFeed, f.gobgpNextHop, f.gobgpFamily)
 	}
 	feed.NextHop = hop
 	feed.Schema = 1
@@ -210,6 +228,20 @@ func VerifyMinimalCover(prefixes, excluded []netip.Prefix) error {
 	return nil
 }
 
+func filterPrefixesByFamily(ps []netip.Prefix, family string) []netip.Prefix {
+	if family == gobgpFamilyAll {
+		return ps
+	}
+	wantV4 := family == gobgpFamilyIPv4
+	out := make([]netip.Prefix, 0, len(ps))
+	for _, p := range ps {
+		if !p.IsValid() || p.Addr().Is4() == wantV4 {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func renderGoBGPFeed(f cliFlags, ps []netip.Prefix) (string, error) {
 	feed, err := feedAttributes(f)
 	if err != nil {
@@ -219,6 +251,8 @@ func renderGoBGPFeed(f cliFlags, ps []netip.Prefix) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	ps = filterPrefixesByFamily(ps, f.gobgpFamily)
+	excluded = filterPrefixesByFamily(excluded, f.gobgpFamily)
 	cover, err := subtractPrefixes(ps, excluded)
 	if err != nil {
 		return "", err

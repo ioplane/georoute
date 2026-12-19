@@ -37,7 +37,7 @@ func (f *cliFlags) artifacts(fs *flag.FlagSet) (bool, int) {
 			return
 		}
 		switch opt.Name {
-		case "manifest-out", "manifest-key-file", "verify-manifest", "verify-feed", "diff-prev", "diff-next", "max-drop-ratio":
+		case "manifest-out", "manifest-key-file", "verify-manifest", "verify-feed", "diff-prev", "diff-next", "max-drop-ratio", "gobgp-family":
 			if opt.Value.String() == "" {
 				err = fmt.Errorf("%w: empty --%s", errFeed, opt.Name)
 			}

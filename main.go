@@ -129,6 +129,7 @@ type cliFlags struct {
 	gobgpCommunity          string
 	gobgpLocalPref          string
 	gobgpNextHop            string
+	gobgpFamily             string
 	gobgpExcludeFile        string
 	iosxePrefixList         string
 	iosxeRouteMap           string
@@ -256,6 +257,9 @@ func (f *cliFlags) applyRuntimeDefaults(ccLower string) {
 	}
 	if f.targetOutput == "" {
 		f.targetOutput = targetOutputStdout
+	}
+	if f.gobgpFamily == "" {
+		f.gobgpFamily = gobgpFamilyAll
 	}
 }
 

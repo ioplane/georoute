@@ -195,6 +195,7 @@ func TestFeedValidation(t *testing.T) {
 		&f.gobgpCommunity:   {"", "1", "1:", "1:2,", "1:2:3", "-1:0", "1:65536", "65536:1", "1:2, 1:3", "01:2", "1:02", "000:000", "64512:201,64512:201"},
 		&f.gobgpLocalPref:   {"", "-1", "4294967296", "0xff", "1.0"},
 		&f.gobgpNextHop:     {"", "::1%eth0", "1.2.3.4/32", "999.1.1.1", "::ffff:192.0.2.1", "::ffff:c000:201"},
+		&f.gobgpFamily:      {"", "v4", "v6", "dual", "IPv4", "IPv6"},
 		&f.targetMode:       {"", "apply", "other"},
 		&f.gobgpExcludeFile: {""},
 	} {
@@ -208,7 +209,8 @@ func TestFeedValidation(t *testing.T) {
 		}
 		*field = orig
 	}
-	f.gobgpNextHop = "192.0.2.9"
+	const testFeedNextHopV4 = "192.0.2.9"
+	f.gobgpNextHop = testFeedNextHopV4
 	f.gobgpLocalPref = "0"
 	f.gobgpCommunity = "65535:65535,0:0"
 	_, err := feedAttributes(f)
@@ -244,5 +246,83 @@ func TestFeedValidation(t *testing.T) {
 	_, err = renderGoBGPFeed(f, feedPrefixes(t, "0.0.0.0/0"))
 	if err == nil {
 		t.Fatal("accepted invalid timestamp")
+	}
+}
+
+func TestGoBGPFamily(t *testing.T) {
+	t.Setenv("SOURCE_DATE_EPOCH", "0")
+	f := feedFlags(t)
+	if f.gobgpFamily != gobgpFamilyAll {
+		t.Fatalf("default gobgp-family=%q, want %q", f.gobgpFamily, gobgpFamilyAll)
+	}
+	err := os.WriteFile(f.gobgpExcludeFile, []byte("192.0.2.128/25\n2001:db8:1::/48\n"), 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := feedPrefixes(t, "192.0.2.0/24 2001:db8::/47")
+
+	// Next-hop family mismatch must fail closed.
+	f.gobgpFamily = gobgpFamilyIPv4
+	f.gobgpNextHop = "2001:db8::1"
+	_, err = feedAttributes(f)
+	if !errors.Is(err, errFeed) {
+		t.Fatalf("ipv4 family with ipv6 next-hop: got %v, want errFeed", err)
+	}
+	const testFeedNextHopV4 = "192.0.2.9"
+	f.gobgpFamily = gobgpFamilyIPv6
+	f.gobgpNextHop = testFeedNextHopV4
+	_, err = feedAttributes(f)
+	if !errors.Is(err, errFeed) {
+		t.Fatalf("ipv6 family with ipv4 next-hop: got %v, want errFeed", err)
+	}
+
+	// IPv4 family filters both input ps and excluded prefixes.
+	f.gobgpFamily = gobgpFamilyIPv4
+	f.gobgpNextHop = testFeedNextHopV4
+	gotV4, err := renderGoBGPFeed(f, mixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantV4Hash := fmt.Sprintf("%x", sha256.Sum256([]byte("192.0.2.0/25")))
+	wantV4 := fmt.Sprintf(`{"schema_version":1,"generated_at_utc":"1970-01-01T00:00:00Z","country":"UZ","communities":["64512:201","64512:202"],"local_pref":4294967295,"next_hop":"%s","ipv4_prefixes":["192.0.2.0/25"],"ipv6_prefixes":[],"counts":{"ipv4":1,"ipv6":0},"sha256":"%s"}`, testFeedNextHopV4, wantV4Hash)
+	if gotV4 != wantV4 {
+		t.Fatalf("ipv4 feed:\ngot:  %s\nwant: %s", gotV4, wantV4)
+	}
+
+	// IPv6 family filters both input ps and excluded prefixes.
+	f.gobgpFamily = gobgpFamilyIPv6
+	f.gobgpNextHop = "2001:db8::1"
+	gotV6, err := renderGoBGPFeed(f, mixed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantV6Hash := fmt.Sprintf("%x", sha256.Sum256([]byte("2001:db8::/48")))
+	wantV6 := fmt.Sprintf(`{"schema_version":1,"generated_at_utc":"1970-01-01T00:00:00Z","country":"UZ","communities":["64512:201","64512:202"],"local_pref":4294967295,"next_hop":"2001:db8::1","ipv4_prefixes":[],"ipv6_prefixes":["2001:db8::/48"],"counts":{"ipv4":0,"ipv6":1},"sha256":"%s"}`, wantV6Hash)
+	if gotV6 != wantV6 {
+		t.Fatalf("ipv6 feed:\ngot:  %s\nwant: %s", gotV6, wantV6)
+	}
+
+	// Invalid prefix in the OTHER family is dropped by filtering; empty after filtering fails closed.
+	f.gobgpFamily = gobgpFamilyIPv4
+	f.gobgpNextHop = testFeedNextHopV4
+	_, err = renderGoBGPFeed(f, feedPrefixes(t, "2001:db8::/48"))
+	if !errors.Is(err, errEmptyFeed) {
+		t.Fatalf("ipv4 family with only ipv6 prefixes: got %v, want errEmptyFeed", err)
+	}
+	// Invalid (zero-value) prefix is preserved for canonicalInput rejection.
+	if len(filterPrefixesByFamily([]netip.Prefix{{}}, gobgpFamilyIPv4)) != 1 {
+		t.Fatal("filterPrefixesByFamily dropped invalid prefix")
+	}
+
+	// Explicit --gobgp-family="" must fail closed before applyDefaults runs.
+	var explicitEmpty cliFlags
+	fs := flag.NewFlagSet("explicit-empty", flag.ContinueOnError)
+	registerFeedFlags(fs, &explicitEmpty)
+	err = fs.Parse([]string{"--gobgp-family="})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handled, code := explicitEmpty.artifacts(fs); !handled || code != 1 {
+		t.Fatalf("explicit empty --gobgp-family: handled=%t code=%d, want true/1", handled, code)
 	}
 }
