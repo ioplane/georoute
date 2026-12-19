@@ -90,6 +90,16 @@ func TestDiffCLI(t *testing.T) {
 			t.Errorf("limit %q: %d", limit, code)
 		}
 	}
+	var f cliFlags
+	fs := flag.NewFlagSet("diff-positional", flag.ContinueOnError)
+	registerFeedFlags(fs, &f)
+	err := fs.Parse([]string{"--diff-prev", prev, "--diff-next", next, "unexpected", "--max-drop-ratio", "0/1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if handled, code := f.artifacts(fs); !handled || code != 1 {
+		t.Errorf("unexpected positional args: handled=%v code=%d, want true/1", handled, code)
+	}
 }
 
 func TestSignedFeed(t *testing.T) {

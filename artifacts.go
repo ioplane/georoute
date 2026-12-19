@@ -29,7 +29,13 @@ func (f *artifactFlags) registerArtifacts(fs *flag.FlagSet) {
 
 func (f *cliFlags) artifacts(fs *flag.FlagSet) (bool, int) {
 	var err error
+	if fs.NArg() > 0 {
+		err = fmt.Errorf("%w: unexpected positional arguments: %v", errFeed, fs.Args())
+	}
 	fs.Visit(func(opt *flag.Flag) {
+		if err != nil {
+			return
+		}
 		switch opt.Name {
 		case "manifest-out", "manifest-key-file", "verify-manifest", "verify-feed", "diff-prev", "diff-next", "max-drop-ratio":
 			if opt.Value.String() == "" {
