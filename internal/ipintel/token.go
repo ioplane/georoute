@@ -10,8 +10,10 @@ import (
 )
 
 const (
-	maxToken  = 8192
-	redaction = "[REDACTED]"
+	maxToken       = 8192
+	tokenReadSlack = 2
+	tokenFileMode  = 0o600
+	redaction      = "[REDACTED]"
 )
 
 var (
@@ -32,17 +34,18 @@ func (Token) GoString() string { return redaction }
 
 // Zero disables all copies. Call after requests have stopped.
 func (t Token) Zero() {
-	if t.material != nil {
-		clear(t.secret)
-		t.secret = nil
+	if m := t.material; m != nil {
+		clear(m.secret)
+		m.secret = nil
 	}
 }
 
 // TokenFromBytes copies a bearer credential. The caller owns raw.
 func TokenFromBytes(raw []byte) (*Token, error) {
-	if len(raw) > maxToken || !bearer.Match(raw) {
+	if len(raw) == 0 || len(raw) > maxToken || !bearer.Match(raw) {
 		return nil, errToken
 	}
+
 	return &Token{&material{bytes.Clone(raw)}}, nil
 }
 
@@ -52,16 +55,23 @@ func LoadTokenFile(path string) (*Token, error) {
 	if err != nil {
 		return nil, errToken
 	}
-	defer func() { _ = f.Close() }() // fail-silent-ok: read-only descriptor
+	defer closeBodyQuietly(f)
 	info, err := f.Stat()
-	if err != nil || info.Mode() != 0o600 {
+	if err != nil || info.Mode() != tokenFileMode {
 		return nil, errToken
 	}
-	buf := make([]byte, maxToken+2)
+	buf := make([]byte, maxToken+tokenReadSlack)
 	defer clear(buf)
 	n, err := io.ReadFull(f, buf)
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil, errToken
 	}
+
 	return TokenFromBytes(bytes.TrimSuffix(buf[:n], []byte("\n")))
+}
+
+func closeBodyQuietly(c io.Closer) {
+	if err := c.Close(); err != nil {
+		return // fail-silent-ok: best-effort cleanup of read-only descriptor
+	}
 }

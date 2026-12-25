@@ -69,7 +69,7 @@ func TestVerifyMinimalCoverRejects(t *testing.T) {
 func TestSubtractMembership(t *testing.T) {
 	const seed = 20261218
 	t.Logf("PCG seed=(%d,1)", seed)
-	rng := rand.New(rand.NewPCG(seed, 1)) //nolint:gosec // Reproducible test cases.
+	rng := rand.New(rand.NewPCG(seed, 1))
 	for _, base := range []string{"192.0.2.0", "2001:db8::"} {
 		var points [256]netip.Addr
 		a := netip.MustParseAddr(base)
@@ -179,7 +179,7 @@ func TestFeedPipeline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(data), `"ipv4_prefixes":["1.2.4.0/24"],"ipv6_prefixes":["2001:db8::/32"]`) {
+	if !strings.Contains(string(data), `"ipv4_prefixes":["`+testPrefix2+`"],"ipv6_prefixes":["2001:db8::/32"]`) {
 		t.Fatalf("unexpected feed: %s", data)
 	}
 	for _, bad := range []string{"::/64", "192.0.2.1/24", "bad", "192.0.2.2-192.0.2.1"} {

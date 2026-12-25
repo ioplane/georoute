@@ -11,9 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime/debug"
 	"slices"
 	"strconv"
@@ -31,6 +32,21 @@ const (
 	sbomNamespaceBase = "https://github.com/ioplane/georoute/spdx/"
 	maxSourceEpoch    = int64(253402300799)
 	outputFileMode    = 0o600
+	decimalBase       = 10
+	int64BitSize      = 64
+	uuidHexChars      = 32
+	uuidVerIdx        = 6
+	uuidVarIdx        = 8
+	uuidLowNibbleMask = 0x0f
+	uuidVersion5Bits  = 0x50
+	uuidVarMask       = 0x3f
+	uuidRFC9562Bits   = 0x80
+	uuidSeg1End       = 4
+	uuidSeg2End       = 6
+	uuidSeg3End       = 8
+	uuidSeg4End       = 10
+	uuidSeg5End       = 16
+	spdxIDHashBytes   = 6
 )
 
 var (
@@ -46,6 +62,7 @@ type moduleEntry struct {
 	version string
 }
 
+//nolint:tagliatelle // CycloneDX 1.6 specification defines camelCase keys.
 type cdxBOM struct {
 	Metadata     cdxMetadata    `json:"metadata"`
 	BOMFormat    string         `json:"bomFormat"`
@@ -70,7 +87,7 @@ type cdxTool struct {
 	Name string `json:"name"`
 }
 
-//nolint:tagliatelle // CycloneDX 1.6 defines the bom-ref key.
+//nolint:tagliatelle // CycloneDX 1.6 specification defines the bom-ref key.
 type cdxComponent struct {
 	Type    string    `json:"type"`
 	BOMRef  string    `json:"bom-ref"`
@@ -85,7 +102,7 @@ type cdxHash struct {
 	Content string `json:"content"`
 }
 
-//nolint:tagliatelle // SPDX 2.3 defines the uppercase SPDXID key.
+//nolint:tagliatelle // SPDX 2.3 specification defines camelCase and SPDXID keys.
 type spdxDocument struct {
 	SPDXVersion       string             `json:"spdxVersion"`
 	DataLicense       string             `json:"dataLicense"`
@@ -102,7 +119,7 @@ type spdxCreationInfo struct {
 	Creators []string `json:"creators"`
 }
 
-//nolint:tagliatelle // SPDX 2.3 defines the uppercase SPDXID key.
+//nolint:tagliatelle // SPDX 2.3 specification defines camelCase and SPDXID keys.
 type spdxPackage struct {
 	SPDXID           string            `json:"SPDXID"`
 	Name             string            `json:"name"`
@@ -113,17 +130,20 @@ type spdxPackage struct {
 	FilesAnalyzed    bool              `json:"filesAnalyzed"`
 }
 
+//nolint:tagliatelle // SPDX 2.3 specification defines camelCase keys.
 type spdxChecksum struct {
 	Algorithm     string `json:"algorithm"`
 	ChecksumValue string `json:"checksumValue"`
 }
 
+//nolint:tagliatelle // SPDX 2.3 specification defines camelCase keys.
 type spdxExternalRef struct {
 	ReferenceCategory string `json:"referenceCategory"`
 	ReferenceType     string `json:"referenceType"`
 	ReferenceLocator  string `json:"referenceLocator"`
 }
 
+//nolint:tagliatelle // SPDX 2.3 specification defines camelCase keys.
 type spdxRelationship struct {
 	SPDXElementID      string `json:"spdxElementId"`
 	RelationshipType   string `json:"relationshipType"`
@@ -133,7 +153,8 @@ type spdxRelationship struct {
 func main() {
 	err := run(os.Args[1:], defaultBinary, os.Getenv("SOURCE_DATE_EPOCH"))
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("metadata generation failed", slog.String("err", err.Error()))
+		os.Exit(1)
 	}
 }
 
@@ -141,31 +162,26 @@ func run(args []string, binary, epochEnv string) error {
 	if len(args) != 1 {
 		return errUsage
 	}
+	ctx := context.Background()
 	switch args[0] {
 	case "checksum":
-		return writeCmdOutput(checksumPath, exec.CommandContext(context.Background(), "sha256sum", binary)) //nolint:gosec // Constant CI binary path in main.
+		return writeCmdOutput(checksumPath, exec.CommandContext(ctx, "sha256sum", binary))
 	case "modules":
-		return writeCmdOutput(modulesPath, exec.CommandContext(context.Background(), "go", "version", "-m", binary)) //nolint:gosec // Constant CI binary path in main.
+		return writeCmdOutput(modulesPath, exec.CommandContext(ctx, "go", "version", "-m", binary))
 	case "sbom-cyclonedx":
 		data, err := generateCycloneDX(binary, epochEnv)
 		if err != nil {
 			return err
 		}
-		err = os.WriteFile(cyclonedxPath, data, outputFileMode) //nolint:gosec // Constant output path.
-		if err != nil {
-			return fmt.Errorf("write %s: %w", cyclonedxPath, err)
-		}
-		return nil
+
+		return writeAtomicOutput(cyclonedxPath, data)
 	case "sbom-spdx":
 		data, err := generateSPDX(binary, epochEnv)
 		if err != nil {
 			return err
 		}
-		err = os.WriteFile(spdxPath, data, outputFileMode) //nolint:gosec // Constant output path.
-		if err != nil {
-			return fmt.Errorf("write %s: %w", spdxPath, err)
-		}
-		return nil
+
+		return writeAtomicOutput(spdxPath, data)
 	default:
 		return fmt.Errorf("%w: %q", errUnknownType, args[0])
 	}
@@ -177,21 +193,76 @@ func writeCmdOutput(path string, cmd *exec.Cmd) error {
 	if err != nil {
 		return fmt.Errorf("exec %s: %w", cmd.Path, err)
 	}
-	err = os.WriteFile(path, data, outputFileMode)
+
+	return writeAtomicOutput(path, data)
+}
+
+func writeAtomicOutput(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
 	if err != nil {
+		return fmt.Errorf("create temp %s: %w", path, err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		closeQuietly(tmp)
+		removeQuietly(tmpName)
+	}
+	_, err = tmp.Write(data)
+	if err != nil {
+		cleanup()
+
 		return fmt.Errorf("write %s: %w", path, err)
 	}
+	err = tmp.Chmod(outputFileMode)
+	if err != nil {
+		cleanup()
+
+		return fmt.Errorf("chmod %s: %w", path, err)
+	}
+	err = tmp.Sync()
+	if err != nil {
+		cleanup()
+
+		return fmt.Errorf("sync %s: %w", path, err)
+	}
+	err = tmp.Close()
+	if err != nil {
+		removeQuietly(tmpName)
+
+		return fmt.Errorf("close %s: %w", path, err)
+	}
+	err = os.Rename(tmpName, path)
+	if err != nil {
+		removeQuietly(tmpName)
+
+		return fmt.Errorf("rename %s: %w", path, err)
+	}
+
 	return nil
+}
+
+func closeQuietly(c io.Closer) {
+	if err := c.Close(); err != nil {
+		return // fail-silent-ok: best-effort cleanup of read-only or failed temp descriptor
+	}
+}
+
+func removeQuietly(path string) {
+	if err := os.Remove(path); err != nil {
+		return // fail-silent-ok: best-effort cleanup of failed temp path
+	}
 }
 
 func parseSourceDateEpoch(raw string) (string, error) {
 	if raw == "" {
 		return "", errSourceDateEpoch
 	}
-	seconds, err := strconv.ParseInt(raw, 10, 64)
+	seconds, err := strconv.ParseInt(raw, decimalBase, int64BitSize)
 	if err != nil || seconds < 0 || seconds > maxSourceEpoch {
 		return "", fmt.Errorf("%w: %q", errSourceDateEpoch, raw)
 	}
+
 	return time.Unix(seconds, 0).UTC().Format(time.RFC3339), nil
 }
 
@@ -200,12 +271,13 @@ func fileSHA256(path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("open %s: %w", path, err)
 	}
-	defer func() { _ = f.Close() }() // fail-silent-ok: read-only descriptor
+	defer closeQuietly(f)
 	h := sha256.New()
 	_, err = io.Copy(h, f)
 	if err != nil {
 		return "", fmt.Errorf("hash %s: %w", path, err)
 	}
+
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
@@ -225,7 +297,21 @@ func readBuildModules(binary string) (moduleEntry, []moduleEntry, error) {
 	if err != nil {
 		return moduleEntry{}, nil, err
 	}
+	if info.GoVersion != "" {
+		deps = append(deps, moduleEntry{path: "stdlib", version: info.GoVersion})
+		slices.SortFunc(deps, compareModules)
+		deps = slices.Compact(deps)
+	}
+
 	return mainMod, deps, nil
+}
+
+func compareModules(a, b moduleEntry) int {
+	if c := cmp.Compare(a.path, b.path); c != 0 {
+		return c
+	}
+
+	return cmp.Compare(a.version, b.version)
 }
 
 func normalizeDeps(raw []*debug.Module) ([]moduleEntry, error) {
@@ -246,12 +332,8 @@ func normalizeDeps(raw []*debug.Module) ([]moduleEntry, error) {
 			version: normalizeVersion(target.Version),
 		})
 	}
-	slices.SortFunc(deps, func(a, b moduleEntry) int {
-		if c := cmp.Compare(a.path, b.path); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.version, b.version)
-	})
+	slices.SortFunc(deps, compareModules)
+
 	return slices.Compact(deps), nil
 }
 
@@ -259,6 +341,7 @@ func normalizeVersion(v string) string {
 	if v == "" {
 		return "(devel)"
 	}
+
 	return v
 }
 
@@ -268,22 +351,28 @@ func modulePURL(m moduleEntry) string {
 
 func deterministicUUID(digestHex string) (string, error) {
 	// Derive an RFC 9562 version-5-style UUID from the binary SHA-256 so output is reproducible.
-	if len(digestHex) < 32 {
-		return "", fmt.Errorf("%w: length %d < 32", errInvalidDigest, len(digestHex))
+	if len(digestHex) < uuidHexChars {
+		return "", fmt.Errorf("%w: length %d < %d", errInvalidDigest, len(digestHex), uuidHexChars)
 	}
-	b, err := hex.DecodeString(digestHex[:32])
+	b, err := hex.DecodeString(digestHex[:uuidHexChars])
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errInvalidDigest, err)
 	}
-	b[6] = (b[6] & 0x0f) | 0x50
-	b[8] = (b[8] & 0x3f) | 0x80
+	b[uuidVerIdx] = (b[uuidVerIdx] & uuidLowNibbleMask) | uuidVersion5Bits
+	b[uuidVarIdx] = (b[uuidVarIdx] & uuidVarMask) | uuidRFC9562Bits
+
 	return fmt.Sprintf("urn:uuid:%08x-%04x-%04x-%04x-%012x",
-		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+		b[0:uuidSeg1End],
+		b[uuidSeg1End:uuidSeg2End],
+		b[uuidSeg2End:uuidSeg3End],
+		b[uuidSeg3End:uuidSeg4End],
+		b[uuidSeg4End:uuidSeg5End]), nil
 }
 
 func spdxPackageID(m moduleEntry) string {
 	sum := sha256.Sum256([]byte(m.path + "@" + m.version))
-	return "SPDXRef-Package-" + hex.EncodeToString(sum[:6])
+
+	return "SPDXRef-Package-" + hex.EncodeToString(sum[:spdxIDHashBytes])
 }
 
 func generateCycloneDX(binary, epochEnv string) ([]byte, error) {
@@ -303,6 +392,16 @@ func generateCycloneDX(binary, epochEnv string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	bom := buildCycloneDXBOM(timestamp, digest, serial, mainMod, deps)
+	data, err := json.MarshalIndent(bom, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal cyclonedx: %w", err)
+	}
+
+	return append(data, '\n'), nil
+}
+
+func buildCycloneDXBOM(timestamp, digest, serial string, mainMod moduleEntry, deps []moduleEntry) cdxBOM {
 	mainPURL := modulePURL(mainMod)
 	components := make([]cdxComponent, 0, len(deps))
 	for _, dep := range deps {
@@ -315,7 +414,8 @@ func generateCycloneDX(binary, epochEnv string) ([]byte, error) {
 			PURL:    purl,
 		})
 	}
-	bom := cdxBOM{
+
+	return cdxBOM{
 		BOMFormat:    "CycloneDX",
 		SpecVersion:  "1.6",
 		SerialNumber: serial,
@@ -336,11 +436,6 @@ func generateCycloneDX(binary, epochEnv string) ([]byte, error) {
 		},
 		Components: components,
 	}
-	data, err := json.MarshalIndent(bom, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal cyclonedx: %w", err)
-	}
-	return append(data, '\n'), nil
 }
 
 func generateSPDX(binary, epochEnv string) ([]byte, error) {
@@ -356,6 +451,16 @@ func generateSPDX(binary, epochEnv string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	doc := buildSPDXDocument(timestamp, digest, mainMod, deps)
+	data, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal spdx: %w", err)
+	}
+
+	return append(data, '\n'), nil
+}
+
+func buildSPDXDocument(timestamp, digest string, mainMod moduleEntry, deps []moduleEntry) spdxDocument {
 	const mainSPDXID = "SPDXRef-Package-georoute"
 	packages := make([]spdxPackage, 0, len(deps)+1)
 	packages = append(packages, spdxPackage{
@@ -397,7 +502,8 @@ func generateSPDX(binary, epochEnv string) ([]byte, error) {
 			RelatedSPDXElement: pkgID,
 		})
 	}
-	doc := spdxDocument{
+
+	return spdxDocument{
 		SPDXVersion:       "SPDX-2.3",
 		DataLicense:       "CC0-1.0",
 		SPDXID:            "SPDXRef-DOCUMENT",
@@ -410,9 +516,4 @@ func generateSPDX(binary, epochEnv string) ([]byte, error) {
 		Packages:      packages,
 		Relationships: relationships,
 	}
-	data, err := json.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal spdx: %w", err)
-	}
-	return append(data, '\n'), nil
 }

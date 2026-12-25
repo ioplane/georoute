@@ -1,76 +1,36 @@
-# Гайд для контрибьюторов
+# Участие в разработке GeoRoute
 
-Это приватный внутренний инфра-проект, так что круг участников небольшой —
-но планка для изменений как у любого продакшена, который трогает BGP и
-таблицы маршрутизации ядра.
+GeoRoute управляет BGP-анонсами и таблицами policy routing ядра Linux на пограничных узлах. Каждое изменение должно сохранять fail-closed обработку ошибок, детерминированный вывод и атомарный откат.
 
-## Базовые правила
+## Инженерные требования
 
-1. **Атомарность важна.** Любое изменение логики применения фида обязано
-   держать оба обновления (nftables-сет и FRR splice) в правильном порядке
-   и с возможностью отката. Текущий порядок — сначала nft, потом FRR;
-   обоснование в [docs/ARCHITECTURE.ru.md](docs/ARCHITECTURE.ru.md#порядок-обновления).
-2. **Ноль замечаний линтера.** Запустите `make lint`. Конфиг golangci-lint v2,
-   `default: all`. Новый код должен пройти без `//nolint`-директив — за
-   исключением случаев, когда подавление пояснено в комментарии той же
-   строки.
-3. **Однофайловая структура — пока возможна.** Не плодите пакеты, пока файл
-   не перевалит за ~600 строк или пока новая логическая подсистема (например,
-   второй источник фида) не оправдает собственный пакет.
-4. **Никаких внешних рантайм-зависимостей.** Только stdlib. Тесты могут
-   использовать `testing`; бенчмарки — `testing.B`. И всё.
-5. **Никакой рефлексии, никакого codegen.** Это утилита на ~300 строк,
-   держим её скучной.
+1. **Строгий порядок и атомарный откат.** В режиме `--target=frr` кандидат `frr.conf` проходит проверку `vtysh -C` до изменения nftables, сеты `inet pbr` обновляются одной транзакцией `nft -f -` до BGP-анонса, а блокировка `.georoute-frr.lock` удерживается на всём цикле чтения и записи `frr.conf`. Подробности — в [docs/ru/architecture/overview.md](docs/ru/architecture/overview.md).
+2. **Fail-closed разбор входных данных.** Ограничивайте размер всех внешних ответов и файлов, отклоняйте символьные ссылки (`O_NOFOLLOW`), маршруты по умолчанию `/0` и адреса IPv4-mapped IPv6.
+3. **Ноль замечаний анализаторов.** Код обязан проходить `golangci-lint` v2.16.0 (`default: all`), `govulncheck`, `go test -race` с `goleak` и `go run ./cmd/repoquality`.
+4. **Проверка только в контейнере.** Запускайте сборку, форматирование, линтеры и тесты в образе `Containerfile.dev` (`make podman-ci`). Shell-скрипты `.sh` и многострочные `run:` в CI запрещены.
+5. **Двуязычная документация.** При изменении флагов, метрик или процедур синхронно обновляйте `docs/en/` и `docs/ru/`.
 
-## Цикл разработки
+## Разработка в контейнере
 
 ```bash
-make fmt        # gofmt + goimports
-make lint       # golangci-lint run
-make build      # собирает ./georoute
-make test       # unit-тесты
-make test-race  # с -race
+make podman-build
+make podman-test
+make podman-ci
 ```
 
-Перед открытием PR прогоните полную цепочку:
+Команда `make podman-ci` выполняет ту же цепочку проверок, что и GitHub Actions.
 
-```bash
-make ci
+## Сообщения коммитов и выпуски
+
+Используйте [Conventional Commits](https://www.conventionalcommits.org/ru/v1.0.0/) для автоматического расчёта версий SemVer и формирования [CHANGELOG.md](CHANGELOG.md) через Release Please:
+
+```text
+feat(ipintel): add boundary-point oracle check after blocklist subtraction
+fix(frr): serialize multi-country frr.conf updates under shared flock
+docs(runbook): add packet mark verification steps
 ```
 
-`make ci` — это ровно то, что запускает CI.
-
-## Сообщения коммитов
-
-Conventional Commits, scope-префикс по области:
-
-```
-feat(feed): allow country code via --country flag
-fix(nft): handle empty v6 prefix set without leaving stale elements
-docs(arch): clarify why we mark in output chain with type=route
-```
-
-Разрешённые типы: `feat`, `fix`, `refactor`, `perf`, `docs`, `test`,
-`chore`, `ci`, `build`.
-
-## Процесс pull request'а
-
-1. Бранч от `main`. Имя бранча: `topic/<short-slug>`.
-2. Откройте draft-PR пораньше. CI должен быть зелёным перед review.
-3. Минимум один ревьюер. Ревьюеру стоит прогнать новый код в dry-run против
-   реального `frr.conf` и убедиться что диф — то, что было задумано.
-4. Squash-merge с одним Conventional-Commit-заголовком. Тело merge-коммита
-   должно ссылаться на сопутствующие инфраструктурные изменения
-   (конфиги на узлах и т.п.), чтобы операционный контекст восстанавливался
-   из `git log`.
-
-## Баги и идеи
-
-- Баги: используйте шаблон bug report; приложите точное содержимое блока
-  `frr.conf` между маркерами (без секретов) и соответствующий вывод
-  `nft list table inet pbr`.
-- Фичи: используйте шаблон feature request; обоснуйте предложение против
-  «базовых правил» выше.
+Допустимые типы: `feat`, `fix`, `perf`, `sec`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`.
 
 ## Кодекс поведения
 

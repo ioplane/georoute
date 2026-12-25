@@ -13,8 +13,6 @@ import (
 	"time"
 )
 
-// TestLastSuccess_WriteRead roundtrips a timestamp file: write now,
-// read back, verify the age is small (well under a second).
 func TestLastSuccess_WriteRead(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -34,10 +32,6 @@ func TestLastSuccess_WriteRead(t *testing.T) {
 	}
 }
 
-// TestLastSuccess_MissingFile — first-run case. The reader must
-// distinguish "no successful run yet" from random I/O errors so the
-// caller can decide whether to fail-closed (readyz=503) instead of
-// papering over the situation.
 func TestLastSuccess_MissingFile(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "missing")
@@ -48,9 +42,6 @@ func TestLastSuccess_MissingFile(t *testing.T) {
 	}
 }
 
-// TestHealthServer_LiveAlways200 — /livez must NOT touch the file
-// system. A failed downstream (RIPE outage) should not restart the
-// pod, so /livez always reports 200 once the process is up.
 func TestHealthServer_LiveAlways200(t *testing.T) {
 	t.Parallel()
 	hs := newTestHealthServer(t, filepath.Join(t.TempDir(), "no-such-file"), 24*time.Hour)
@@ -64,10 +55,6 @@ func TestHealthServer_LiveAlways200(t *testing.T) {
 	}
 }
 
-// TestHealthServer_ReadyBeforeFirstSuccess — no last-success file
-// means the service has not yet completed a refresh; /ready must
-// return 503 so an external load balancer keeps siblings in rotation
-// and not this freshly-booted instance.
 func TestHealthServer_ReadyBeforeFirstSuccess(t *testing.T) {
 	t.Parallel()
 	hs := newTestHealthServer(t, filepath.Join(t.TempDir(), "missing"), 24*time.Hour)
@@ -81,8 +68,6 @@ func TestHealthServer_ReadyBeforeFirstSuccess(t *testing.T) {
 	}
 }
 
-// TestHealthServer_ReadyAfterFreshSuccess — last-success file
-// written just now, max age generous; /ready must return 200.
 func TestHealthServer_ReadyAfterFreshSuccess(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "last-success-ru")
@@ -101,9 +86,6 @@ func TestHealthServer_ReadyAfterFreshSuccess(t *testing.T) {
 	}
 }
 
-// TestHealthServer_ReadyStaleSuccess — last-success file present but
-// older than max age; the operator clearly missed a refresh window
-// and the LB must drain this node.
 func TestHealthServer_ReadyStaleSuccess(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "last-success-ru")
@@ -111,7 +93,6 @@ func TestHealthServer_ReadyStaleSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	// Backdate to 25h ago vs 24h max.
 	old := time.Now().Add(-25 * time.Hour)
 	err = os.Chtimes(path, old, old)
 	if err != nil {
@@ -128,25 +109,30 @@ func TestHealthServer_ReadyStaleSuccess(t *testing.T) {
 	}
 }
 
-// TestHealthServer_PProfReachable — the pprof debug surface mounted
-// under /debug/ must be served. Operators rely on it for goroutine
-// dumps during incidents.
-func TestHealthServer_PProfReachable(t *testing.T) {
+func TestHealthServer_PProfDisabledByDefaultAndOptIn(t *testing.T) {
 	t.Parallel()
-	hs := newTestHealthServer(t, filepath.Join(t.TempDir(), "missing"), 24*time.Hour)
-
+	defaultHS := newTestHealthServer(t, filepath.Join(t.TempDir(), "missing"), 24*time.Hour)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/debug/pprof/", http.NoBody)
-	hs.handler().ServeHTTP(rec, req)
+	defaultHS.handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("default /debug/pprof/ = %d, want 404 when --enable-pprof is false", rec.Code)
+	}
 
+	optInHS, err := newHealthServerOpts(":0", filepath.Join(t.TempDir(), "missing"), "ru", 24*time.Hour, true)
+	if err != nil {
+		t.Fatalf("newHealthServerOpts: %v", err)
+	}
+	t.Cleanup(optInHS.stopBackgroundLoop)
+
+	rec = httptest.NewRecorder()
+	req = httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/debug/pprof/", http.NoBody)
+	optInHS.handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Errorf("/debug/pprof/ = %d, want 200", rec.Code)
+		t.Errorf("opt-in /debug/pprof/ = %d, want 200 when --enable-pprof is true", rec.Code)
 	}
 }
 
-// TestHealthServer_StartShutdownLifecycle — Start spins up the real
-// *http.Server in a goroutine; Shutdown gracefully stops it within
-// the deadline. Verifies no listen-leak under repeated start/stop.
 func TestHealthServer_StartShutdownLifecycle(t *testing.T) {
 	t.Parallel()
 	hs := newTestHealthServer(t, filepath.Join(t.TempDir(), "missing"), 24*time.Hour)
@@ -163,7 +149,6 @@ func TestHealthServer_StartShutdownLifecycle(t *testing.T) {
 		doneCh <- hs.serve(ln)
 	}()
 
-	// Wait for a successful response so we know the server is up.
 	client := &http.Client{Timeout: 200 * time.Millisecond}
 	deadline := time.Now().Add(2 * time.Second)
 	var resp *http.Response
@@ -199,9 +184,6 @@ func TestHealthServer_StartShutdownLifecycle(t *testing.T) {
 	}
 }
 
-// newTestHealthServer builds a fresh healthServer wired for tests; the
-// real constructor accepts the same args plus a real listen address.
-//
 //nolint:unparam // maxAge varies across future tests; keep the signature flexible
 func newTestHealthServer(t *testing.T, lastSuccessPath string, maxAge time.Duration) *healthServer {
 	t.Helper()
@@ -210,7 +192,6 @@ func newTestHealthServer(t *testing.T, lastSuccessPath string, maxAge time.Durat
 		t.Fatalf("newHealthServer: %v", err)
 	}
 	t.Cleanup(func() {
-		// Background loop may have been started; make sure it stops.
 		hs.stopBackgroundLoop()
 	})
 

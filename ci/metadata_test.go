@@ -11,7 +11,13 @@ import (
 	"runtime/debug"
 	"strings"
 	"testing"
+
+	"go.uber.org/goleak"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 func testBinaryAndSHA(t *testing.T) (string, string) {
 	t.Helper()

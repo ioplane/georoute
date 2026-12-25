@@ -1,33 +1,23 @@
 # Code of Conduct
 
-The maintainers of this project are committed to providing a friendly, safe,
-and welcoming environment for all contributors, regardless of experience,
-background, identity, or technical preferences.
+The maintainers of GeoRoute are committed to providing a welcoming, safe, and respectful environment for all contributors and users.
 
 ## Expectations
 
-- Be respectful in code review, issues, and chat. Critique the code or the
-  idea, never the person.
-- Assume good intent. If a comment reads harshly, ask before reacting.
-- Treat operational mistakes as a chance to improve the system, not to assign
-  blame. If a change you reviewed went wrong, own it together.
+- Critique technical designs and code changes objectively, never people.
+- Assume good faith in issues and pull request reviews.
+- Treat operational incidents as opportunities to strengthen automated safeguards and documentation.
 
 ## Unacceptable behavior
 
-- Personal attacks, harassment, or discriminatory language of any kind.
-- Posting secrets (API tokens, private keys, customer data) in issues, PRs,
-  or commit messages. If you need to share one for debugging, do it through
-  a secure side channel.
-- Knowingly bypassing review or CI to ship a change.
+- Personal attacks, harassment, intimidation, or discriminatory language.
+- Publishing secrets, private keys, bearer tokens, or private network topology data in issues, pull requests, or commit messages.
+- Bypassing required verification gates or security disclosure procedures.
 
 ## Enforcement
 
-Reports of unacceptable behavior can be sent privately to the maintainers
-listed in [MAINTAINERS](MAINTAINERS). The maintainers will respond within a
-reasonable timeframe and take action proportionate to the issue, up to and
-including removal of contribution access.
+Report unacceptable behavior privately to the maintainers listed in [MAINTAINERS.md](MAINTAINERS.md). Maintainers review all reports promptly and take proportionate action, up to revoking repository privileges.
 
 ## Attribution
 
-Adapted from the [Contributor Covenant](https://www.contributor-covenant.org/)
-v2.1, trimmed for a small private-repo setting.
+Adapted from the [Contributor Covenant](https://www.contributor-covenant.org/version/2/1/code_of_conduct/), version 2.1.

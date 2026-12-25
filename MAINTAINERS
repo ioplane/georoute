@@ -1,14 +1,5 @@
 # Maintainers
 
-Current maintainers and the areas they own. PRs touching an area should be
-reviewed by the listed owner.
+See [MAINTAINERS.md](MAINTAINERS.md) for the active maintainer ownership table.
 
-| Area                                   | Maintainer                                |
-|----------------------------------------|-------------------------------------------|
-| Project lead, releases, security mail  | Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com> |
-| Feed pipeline (fetch, aggregate)       | Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com> |
-| FRR splicer                            | Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com> |
-| nftables backend                       | Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com> |
-| Deployment artifacts (systemd, nft)    | Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com> |
-
-Security reports: see [SECURITY.md](SECURITY.md).
+Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com> (@dantte-lp)

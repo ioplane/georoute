@@ -1,34 +1,20 @@
 <!--
-Conventional Commits subject:
-  type(scope): description
-Allowed types: feat, fix, refactor, perf, docs, test, chore, ci, build.
+Use a Conventional Commits subject:
+  type(scope): concise summary
+Allowed types: feat, fix, perf, sec, refactor, docs, test, build, ci, chore.
 -->
 
-## What does this PR do?
+## Summary
 
-<!-- One paragraph. Reference issues with #N. -->
+<!-- State what changed and link the issue (Closes #N). -->
 
-## How was it tested?
+## Verification
 
-<!--
-At minimum:
-  - `make ci` clean (zero lint findings, tests pass)
-  - For feed-changes: `georoute --dry-run` output before/after
-  - For FRR-touching changes: diff of `frr.conf` between markers
-  - For nft-touching changes: `nft list table inet pbr` before/after
--->
+- [ ] `make podman-ci` (or container gates: `golangci-lint`, `govulncheck`, `go test -race`, `cmd/repoquality`) passed with zero findings.
+- [ ] Bilingual documentation (`docs/en/` and `docs/ru/`) updated in parity if flags or behavior changed.
+- [ ] Only RFC 5737 / RFC 3849 / RFC 5398 documentation addresses and ASNs appear in examples and tests.
+- [ ] No secrets, private infrastructure hostnames, or automated generator trailers in commits or diff.
 
 ## Operational impact
 
-<!--
-Will this require a restart of FRR? A reload? Disruption on the affected nodes?
-If yes, how do operators verify the change took effect?
--->
-
-## Checklist
-
-- [ ] CI green (lint, vet, tests).
-- [ ] No new `//nolint` directives without an explanation comment.
-- [ ] CHANGELOG.md updated under `## [Unreleased]`.
-- [ ] Docs touched if behavior changed (`docs/`).
-- [ ] No secrets or PII in diff.
+<!-- State whether FRR reload, nftables scaffold reload, or systemd unit changes are required. -->

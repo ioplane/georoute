@@ -1,51 +1,23 @@
 [Unit]
-Description=georoute — %I country prefix feed → FRR + nftables sync
+Description=georoute — %I country prefix feed to FRR and nftables sync
 Documentation=https://github.com/ioplane/georoute
 After=network-online.target frr.service
 Wants=network-online.target
 
-# This file is the canonical oneshot example. Daemon-mode variant is
-# documented at the bottom of the file. An Ansible role can render a
-# similar unit with the mode toggled via inventory.
-
 [Service]
 Type=oneshot
 EnvironmentFile=/etc/georoute/%i.env
-ExecStart=/usr/local/bin/georoute \
-    --country=${GEOROUTE_COUNTRY} \
-    --feed-url=${GEOROUTE_FEED_URL} \
-    --route-map=${GEOROUTE_ROUTE_MAP} \
-    --nft-set-v4=${GEOROUTE_NFT_SET_V4} \
-    --nft-set-v6=${GEOROUTE_NFT_SET_V6} \
-    --marker-prefix=${GEOROUTE_MARKER_PREFIX} \
-    --frr-conf=${GEOROUTE_FRR_CONF} \
-    --extras-v4-file=${GEOROUTE_EXTRAS_V4_FILE} \
-    --extras-v6-file=${GEOROUTE_EXTRAS_V6_FILE} \
-    --cache-file=${GEOROUTE_CACHE_FILE} \
-    --cache-max-age=${GEOROUTE_CACHE_MAX_AGE} \
-    --last-success-file=${GEOROUTE_LAST_SUCCESS_FILE} \
-    --http-timeout=${GEOROUTE_HTTP_TIMEOUT} \
-    --frr-reload-timeout=${GEOROUTE_FRR_RELOAD_TIMEOUT} \
-    --nft-timeout=${GEOROUTE_NFT_TIMEOUT} \
-    --retry-attempts=${GEOROUTE_RETRY_ATTEMPTS} \
-    --retry-base-delay=${GEOROUTE_RETRY_BASE_DELAY} \
-    --frr-reload-script=${GEOROUTE_FRR_RELOAD_SCRIPT} \
-    --nft-binary=${GEOROUTE_NFT_BINARY} \
-    --source=${GEOROUTE_SOURCE} \
-    --ipintel-url=${GEOROUTE_IPINTEL_URL} \
-    --ipintel-token-file=${GEOROUTE_IPINTEL_TOKEN_FILE} \
-    --ipintel-ca-file=${GEOROUTE_IPINTEL_CA_FILE} \
-    --ipintel-blocklists=${GEOROUTE_IPINTEL_BLOCKLISTS}
+# georoute reads every GEOROUTE_* variable from EnvironmentFile directly and
+# ignores empty optional variables, avoiding empty-flag parsing failures.
+ExecStart=/usr/local/bin/georoute
 TimeoutStartSec=10min
 StandardOutput=journal
 StandardError=journal
 
-# Resource limits — feed runs every 12h (timer-driven), no need for much.
 MemoryHigh=128M
 MemoryMax=256M
 CPUQuota=50%
 
-# Hardening
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
@@ -58,12 +30,6 @@ RestrictNamespaces=true
 RestrictRealtime=true
 LockPersonality=true
 RestrictSUIDSGID=true
-# frr-reload.py writes /run/frr/reload-*.txt — covered transitively by
-# the /run entry. We list it explicitly anyway so the intent is visible
-# to operators auditing the unit (the bare "/run" is otherwise easy to
-# misread as "this unit doesn't touch FRR runtime state").
-# Extras files live read-only under /etc/georoute (see ReadOnlyPaths).
-# Cache + last-success live under /var/lib/georoute (StateDirectory).
 ReadWritePaths=/etc/frr /run /var/log/frr
 ReadOnlyPaths=/etc/georoute
 RuntimeDirectory=georoute
@@ -72,29 +38,19 @@ StateDirectory=georoute
 StateDirectoryMode=0750
 SupplementaryGroups=frr frrvty
 
-# Needs CAP_NET_ADMIN to call nft and frr-reload.py (which spawns vtysh).
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
 
 [Install]
 WantedBy=multi-user.target
 
 # ============================================================
-# Daemon-mode variant (replace the [Service] block above with):
-# ------------------------------------------------------------
-# Type=simple
-# Restart=on-failure
-# RestartSec=5s
-# TimeoutStopSec=15s            ; matches the binary's 10s graceful + buffer
-# EnvironmentFile=/etc/georoute/%i.env
-# ExecStart=/usr/local/bin/georoute \
-#     ... (all flags from oneshot above) \
-#     --http-addr=${GEOROUTE_HTTP_ADDR} \
-#     --log-format=${GEOROUTE_LOG_FORMAT} \
-#     --log-level=${GEOROUTE_LOG_LEVEL} \
-#     --refresh-interval=${GEOROUTE_REFRESH_INTERVAL}
-#
-# When --refresh-interval=12h is set, the binary runs the work
-# pipeline on an internal ticker; the systemd timer in this case is
-# *not* used (and the Ansible role disables it).
+# Daemon-mode variant:
+#   Set GEOROUTE_HTTP_ADDR=127.0.0.1:9090 and GEOROUTE_REFRESH_INTERVAL=12h
+#   in /etc/georoute/%i.env, and change Type=oneshot to:
+#     Type=simple
+#     Restart=on-failure
+#     RestartSec=5s
+#     TimeoutStopSec=15s
+#   When GEOROUTE_REFRESH_INTERVAL is >0, disable georoute@%i.timer.
 # ============================================================

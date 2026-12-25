@@ -1,61 +1,206 @@
 version: "2"
 
 run:
-  timeout: 5m
+  timeout: 10m
+  concurrency: 4
+  relative-path-mode: gomod
   tests: true
-
-linters:
-  default: all
-  disable:
-    # opinionated style I'm intentionally not adopting
-    - depguard          # no allowlist policy yet
-    - exhaustruct       # zero values are fine
-    - exhaustruct_v5    # same zero-value policy for the renamed linter
-    - varnamelen        # short receiver names ok
-    - wsl              # forced empty-line rules clash with style
-    - wsl_v5
-    - nlreturn         # ditto
-    - lll              # length limits handled by reviewer eye
-    - mnd              # magic-number nitpicks for one-off CLI flags
-    - paralleltest     # no tests yet
-    - testpackage      # no tests yet
-    - gochecknoglobals # `_ = errors.New` style sentinels OK at top level
-  settings:
-    govet:
-      enable-all: true
-    gocyclo:
-      min-complexity: 25
-    cyclop:
-      max-complexity: 25
-    gocognit:
-      min-complexity: 40
-    funlen:
-      lines: 200
-      statements: 100
-    revive:
-      severity: warning
-      rules:
-        - name: exported
-        - name: unused-parameter
-          disabled: true
-    errcheck:
-      check-type-assertions: true
-      check-blank: false  # `_ = X.Close()` is the canonical intentional ignore
-    staticcheck:
-      checks:
-        - all
-    gosec:
-      excludes:
-        - G304  # we do read os.ReadFile of user-provided path; intentional
-    nakedret:
-      max-func-lines: 40
-    dupl:
-      threshold: 200
-    nestif:
-      min-complexity: 6
 
 formatters:
   enable:
     - gofmt
-    - goimports
     - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/ioplane/georoute
+
+output:
+  formats:
+    text:
+      path: stdout
+      print-linter-name: true
+      colors: false
+  show-stats: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 0
+  uniq-by-line: false
+
+linters:
+  default: all
+  disable:
+    # Framework/database linters with zero direct project inputs in georoute.
+    - arangolint
+    - clickhouselint
+    - ginkgolinter
+    - rowserrcheck
+    - spancheck
+    - sqlclosecheck
+    - testifylint
+    - unqueryvet
+    - zerologlint
+    # Deprecated or redundant linters superseded in golangci-lint v2.16.
+    - exhaustruct       # Deprecated predecessor of exhaustruct_v5.
+    - gomodguard        # Deprecated in v2.12; gomodguard_v2 is enabled.
+    - wsl               # Deprecated in v2.2; formatting owned by gofumpt.
+    - wsl_v5            # Cosmetic whitespace policy overlaps gofumpt.
+    - nlreturn          # Cosmetic blank-line policy overlaps gofumpt.
+    # Semantically conflicting cosmetic rules (documented per GoBFD standard).
+    - exhaustruct_v5    # Conflicts with idiomatic Go zero-value option structs.
+    - funcorder         # Reordering helpers away from call sites harms locality.
+    - gocyclo           # Duplicates cyclop; cyclop + gocognit enforce complexity.
+    - goheader          # Repository uses root SPDX LICENSE without per-file headers.
+    - ireturn           # Small consumer-defined interfaces are intentional boundaries.
+    - noinlineerr       # Rejects idiomatic scoped `if err := ...; err != nil`.
+    - paralleltest      # tparallel checks unsafe parallel tests; not all FS/env tests parallelize safely.
+    - testpackage       # White-box tests intentionally cover unexported routing invariants.
+    - varnamelen        # Short domain names (p, ip, v4, v6, cc, fs) follow Go style guide.
+
+  settings:
+    cyclop:
+      max-complexity: 15
+      package-average: 0.0
+    gocognit:
+      min-complexity: 20
+    gosec:
+      excludes: []
+      severity: low
+      confidence: low
+      config:
+        global:
+          audit: "true"
+          nosec: false
+          show-ignored: "false"
+        G301: "0750"
+        G302: "0600"
+        G306: "0600"
+    govet:
+      enable-all: true
+    funlen:
+      lines: 60
+      statements: 40
+    maintidx:
+      under: 20
+    nakedret:
+      max-func-lines: 0
+    exhaustive:
+      default-signifies-exhaustive: true
+    interfacebloat:
+      max: 10
+    lll:
+      line-length: 120
+      tab-width: 1
+    importas:
+      no-unaliased: false
+    depguard:
+      rules:
+        main:
+          deny:
+            - pkg: "math/rand$"
+              desc: "Use crypto/rand or math/rand/v2"
+            - pkg: "^log$"
+              desc: "Use log/slog"
+            - pkg: "io/ioutil"
+              desc: "Deprecated in Go 1.16"
+            - pkg: "unsafe"
+              desc: "Forbidden — network routing daemon handles untrusted input"
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    sloglint:
+      attr-only: false
+    loggercheck:
+      require-string-key: true
+      no-printf-like: true
+    mnd:
+      checks:
+        - condition
+        - operation
+    forbidigo:
+      forbid:
+        - pattern: '^fmt\.Print(|f|ln)$'
+          msg: "Use log/slog or explicit io.Writer output instead of fmt.Print*."
+        - pattern: '^print(ln)?$'
+          msg: "Bootstrap-only builtin; use log/slog instead."
+      exclude-godoc-examples: true
+    goconst:
+      min-len: 4
+      min-occurrences: 4
+      match-constant: true
+    godox:
+      keywords:
+        - TODO
+        - FIXME
+        - HACK
+        - XXX
+        - BUG
+        - OPTIMIZE
+    gomodguard_v2:
+      blocked:
+        - module: github.com/pkg/errors
+          recommendations:
+            - errors
+            - fmt
+          reason: Standard library covers errors.Is / errors.As since Go 1.13.
+    nestif:
+      min-complexity: 5
+    embeddedstructfieldcheck:
+      forbid-mutex: true
+    staticcheck:
+      checks:
+        - all
+    revive:
+      rules:
+        - name: context-as-argument
+        - name: context-keys-type
+        - name: error-return
+        - name: error-strings
+        - name: error-naming
+        - name: errorf
+        - name: receiver-naming
+        - name: var-naming
+        - name: exported
+        - name: indent-error-flow
+        - name: unexported-return
+        - name: modifies-value-receiver
+        - name: waitgroup-by-value
+        - name: redefines-builtin-id
+        - name: defer
+          arguments: [["loop", "call-chain", "method-call", "return"]]
+    tagliatelle:
+      case:
+        rules:
+          json: snake
+          yaml: snake
+
+  exclusions:
+    warn-unused: true
+    generated: strict
+    presets:
+      - std-error-handling
+      - common-false-positives
+    rules:
+      - path: _test\.go
+        linters:
+          - cyclop
+          - gosec
+          - funlen
+          - gocognit
+          - err113
+          - nonamedreturns
+          - maintidx
+          - containedctx
+          - forcetypeassert
+          - goconst
+          - godox
+          - dogsled
+          - nestif
+          - wrapcheck
+          - lll
+          - mnd
+
+severity:
+  default: error

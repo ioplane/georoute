@@ -1,48 +1,93 @@
-name: Release
+name: Release Tag
 
 on:
   push:
-    tags: ['v*.*.*']
+    tags:
+      - "v*"
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-tag-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build & Release
+  verify:
+    name: Pre-Release Verification Gates
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check out tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - name: Set up Go 1.27.5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.27.5"
-          cache: true
+          go-version-file: go.mod
+          check-latest: false
 
-      - name: Build matrix
-        run: |
-          mkdir -p dist
-          for arch in amd64 arm64; do
-            GOOS=linux GOARCH=$arch CGO_ENABLED=0 \
-              go build -trimpath \
-                -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
-                -o dist/georoute-linux-$arch .
-          done
+      - name: Run repository policy gate
+        run: go run ./cmd/repoquality
 
-      - name: Generate SHA256SUMS
-        run: |
-          cd dist
-          sha256sum ./* > SHA256SUMS
-          cat SHA256SUMS
+      - name: Run go vet
+        run: go vet ./...
 
-      - name: Create Release
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+      - name: Run golangci-lint v2.16.0 maximum profile
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
-          name: ${{ github.ref_name }}
-          generate_release_notes: true
-          files: |
-            dist/georoute-linux-amd64
-            dist/georoute-linux-arm64
-            dist/SHA256SUMS
+          version: v2.16.0
+          args: --timeout=10m
+
+      - name: Check Go vulnerability database with govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Run unit tests with race detector and goleak
+        run: go test -race -shuffle=on -covermode=atomic ./...
+
+  publish:
+    name: GoReleaser Publish
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - name: Check out tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go 1.27.5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+
+      - name: Install Syft for CycloneDX and SPDX SBOM generation
+        uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
+
+      - name: Set up QEMU for multi-arch OCI builds
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish release artifacts and changelog with GoReleaser
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.7
+          args: release --clean
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

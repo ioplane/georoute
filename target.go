@@ -5,33 +5,38 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
 const (
-	defaultTarget             = "frr"
-	defaultTargetMode         = "apply"
-	defaultSeqStep            = 10
-	defaultRouteMapSeq        = 10
-	defaultVRFLeakRouteMapSeq = 20
-	defaultDenySeq            = 9999
-	iosxeDenyTailSeq          = 999999
-	targetFRR                 = "frr"
-	targetFile                = "file"
-	targetGoBGPFeed           = "gobgp-feed"
-	targetIOSXE               = "iosxe"
-	targetModeApply           = "apply"
-	targetModeRender          = "render"
-	targetOutputStdout        = "-"
-	iosxePrefixListBase       = "PL-GEOROUTE-%s-V4"
-	iosxeRouteMapBase         = "RM-GEOROUTE-%s-OUT"
-	iosxeStaticRouteMapBase   = "RM-GEOROUTE-%s-STATIC"
-	iosxeStaticRouteNameBase  = "GEOROUTE_%s"
-	defaultIOSXESSHPort       = 22
-	defaultIOSXESSHTimeout    = 30 * time.Second
+	defaultTarget                = "frr"
+	defaultTargetMode            = "apply"
+	defaultSeqStep               = 10
+	defaultRouteMapSeq           = 10
+	defaultVRFLeakRouteMapSeq    = 20
+	defaultDenySeq               = 9999
+	iosxeDenyTailSeq             = 999999
+	defaultIOSXEApplyMaxPrefixes = 100
+	maxTCPPort                   = 65535
+	targetFRR                    = "frr"
+	targetFile                   = "file"
+	targetGoBGPFeed              = "gobgp-feed"
+	targetIOSXE                  = "iosxe"
+	targetModeApply              = "apply"
+	targetModeRender             = "render"
+	targetOutputStdout           = "-"
+	iosxePrefixListBase          = "PL-GEOROUTE-%s-V4"
+	iosxeRouteMapBase            = "RM-GEOROUTE-%s-OUT"
+	iosxeStaticRouteMapBase      = "RM-GEOROUTE-%s-STATIC"
+	iosxeStaticRouteNameBase     = "GEOROUTE_%s"
+	defaultIOSXESSHPort          = 22
+	defaultIOSXESSHTimeout       = 30 * time.Second
 )
 
 var (
@@ -39,6 +44,8 @@ var (
 	errUnsupportedTargetMode = errors.New("unsupported target mode")
 	errApplyPrefixLimit      = errors.New("iosxe apply prefix limit exceeded")
 	errIOSXEApplyConfig      = errors.New("iosxe apply configuration incomplete")
+	errIOSXEConfig           = errors.New("invalid iosxe configuration")
+	iosxeIdentPattern        = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
 )
 
 func renderIOSXEPrefixList(name string, prefixes []netip.Prefix, seqStep int) string {
@@ -121,24 +128,17 @@ func renderIOSXEBGPRedistributeStatic(asn, routeMap string) string {
 		return ""
 	}
 
-	return fmt.Sprintf("router bgp %s\n address-family ipv4\n  redistribute static route-map %s\n exit-address-family", asn, routeMap)
+	return fmt.Sprintf(
+		"router bgp %s\n address-family ipv4\n  redistribute static route-map %s\n exit-address-family",
+		asn,
+		routeMap,
+	)
 }
 
 func ipv4MaskDotted(bits int) string {
-	if bits <= 0 {
-		return "0.0.0.0"
-	}
-	if bits >= 32 {
-		return "255.255.255.255"
-	}
+	clamped := min(max(0, bits), ipv4Bits)
 
-	mask := uint32(0xffffffff) << (32 - bits)
-
-	return fmt.Sprintf("%d.%d.%d.%d",
-		byte((mask>>24)&0xff),
-		byte((mask>>16)&0xff),
-		byte((mask>>8)&0xff),
-		byte(mask&0xff))
+	return net.IP(net.CIDRMask(clamped, ipv4Bits)).String()
 }
 
 func renderIOSXECandidate(f cliFlags, prefixes []netip.Prefix) string {
@@ -188,6 +188,66 @@ func validateFRRTargetMode(mode string) error {
 	return fmt.Errorf("%w: target %q only supports %q", errUnsupportedTargetMode, targetFRR, targetModeApply)
 }
 
+func validateFileTargetMode(mode string) error {
+	if mode == targetModeRender {
+		return nil
+	}
+
+	return fmt.Errorf("%w: target %q only supports %q", errUnsupportedTargetMode, targetFile, targetModeRender)
+}
+
+func validateIOSXETargetFlags(f cliFlags) error {
+	if f.targetMode != targetModeRender && f.targetMode != targetModeApply {
+		return fmt.Errorf("%w: target %q supports %q or %q",
+			errUnsupportedTargetMode, targetIOSXE, targetModeRender, targetModeApply)
+	}
+	err := validateIOSXEObjectSyntax(f)
+	if err != nil {
+		return err
+	}
+	if f.targetMode == targetModeApply {
+		return validateIOSXEApplyGuard(f, 0)
+	}
+
+	return nil
+}
+
+func validateIOSXEObjectSyntax(f cliFlags) error {
+	if !iosxeIdentPattern.MatchString(f.iosxePrefixList) || !iosxeIdentPattern.MatchString(f.iosxeRouteMap) {
+		return fmt.Errorf("%w: invalid prefix-list or route-map name", errIOSXEConfig)
+	}
+	for _, optionalIdent := range []string{f.iosxeStaticRouteMap, f.iosxeStaticRouteName, f.iosxeVRFLeakRouteMap} {
+		if optionalIdent != "" && !iosxeIdentPattern.MatchString(optionalIdent) {
+			return fmt.Errorf("%w: invalid IOS XE identifier %q", errIOSXEConfig, optionalIdent)
+		}
+	}
+	if f.iosxeStaticNextHop != "" {
+		nh, err := netip.ParseAddr(f.iosxeStaticNextHop)
+		if err != nil || !nh.Is4() {
+			return fmt.Errorf("%w: --iosxe-static-next-hop %q must be an IPv4 address", errIOSXEConfig, f.iosxeStaticNextHop)
+		}
+	}
+	if f.iosxeBGPAS != "" {
+		asn, err := strconv.ParseUint(f.iosxeBGPAS, asnDecimalBase, asnBitSize)
+		if err != nil || asn == 0 {
+			return fmt.Errorf("%w: --iosxe-bgp-as %q must be a positive 32-bit ASN", errIOSXEConfig, f.iosxeBGPAS)
+		}
+	}
+
+	return validateIOSXESequences(f)
+}
+
+func validateIOSXESequences(f cliFlags) error {
+	if f.iosxeRouteMapSeq <= 0 || f.iosxeRouteMapDenySeq <= 0 || f.iosxeRouteMapSeq >= f.iosxeRouteMapDenySeq {
+		return fmt.Errorf("%w: route-map permit sequence must be positive and less than deny sequence", errIOSXEConfig)
+	}
+	if f.iosxeVRFLeakRouteMapSeq <= 0 {
+		return fmt.Errorf("%w: --iosxe-vrf-leak-route-map-seq must be positive", errIOSXEConfig)
+	}
+
+	return nil
+}
+
 func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, prefixes []netip.Prefix) error {
 	err := ctx.Err()
 	if err != nil {
@@ -197,6 +257,10 @@ func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, prefixes []
 	var candidate string
 	switch f.target {
 	case targetFile:
+		err = validateFileTargetMode(f.targetMode)
+		if err != nil {
+			return err
+		}
 		candidate = renderPrefixLines(prefixes)
 	case targetGoBGPFeed:
 		candidate, err = renderGoBGPFeed(f, prefixes)
@@ -204,12 +268,16 @@ func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, prefixes []
 			return err
 		}
 	case targetIOSXE:
+		if f.targetMode != targetModeRender && f.targetMode != targetModeApply {
+			return fmt.Errorf("%w: target %q supports %q or %q",
+				errUnsupportedTargetMode, targetIOSXE, targetModeRender, targetModeApply)
+		}
 		candidate = renderIOSXECandidate(f, prefixes)
 	default:
 		return fmt.Errorf("%w: %q", errUnsupportedTarget, f.target)
 	}
 
-	printSample(logger, "target-"+f.target, candidate)
+	printSample(logger, "target-"+f.target, candidate, f.dryRun)
 	logger.Info("target render summary",
 		slog.String("target", f.target),
 		slog.String("mode", f.targetMode),
@@ -219,7 +287,7 @@ func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, prefixes []
 	if f.dryRun {
 		return nil
 	}
-	if f.targetMode != targetModeRender {
+	if f.targetMode == targetModeApply {
 		err = validateIOSXEApplyGuard(f, len(prefixes))
 		if err != nil {
 			return err
@@ -231,13 +299,13 @@ func runTarget(ctx context.Context, f cliFlags, logger *slog.Logger, prefixes []
 	if f.manifestOut != "" {
 		return f.writeSigned(candidate)
 	}
+
 	return writeTargetOutput(f.targetOutput, candidate)
 }
 
 func validateIOSXEApplyGuard(f cliFlags, prefixCount int) error {
-	if f.targetMode != targetModeApply {
-		return fmt.Errorf("%w: target %q supports %q or %q",
-			errUnsupportedTargetMode, f.target, targetModeRender, targetModeApply)
+	if f.target != targetIOSXE || f.targetMode != targetModeApply {
+		return fmt.Errorf("%w: target %q does not support %q", errUnsupportedTargetMode, f.target, f.targetMode)
 	}
 	if f.iosxeApplyMaxPrefixes > 0 && prefixCount > f.iosxeApplyMaxPrefixes {
 		return fmt.Errorf("%w: prefixes=%d max=%d", errApplyPrefixLimit, prefixCount, f.iosxeApplyMaxPrefixes)
@@ -253,6 +321,9 @@ func validateIOSXEApplyGuard(f cliFlags, prefixCount int) error {
 	}
 	if f.iosxeKnownHostsFile == "" {
 		return fmt.Errorf("%w: --iosxe-known-hosts-file is required", errIOSXEApplyConfig)
+	}
+	if f.iosxeSSHPort < 0 || f.iosxeSSHPort > maxTCPPort {
+		return fmt.Errorf("%w: invalid --iosxe-ssh-port %d", errIOSXEApplyConfig, f.iosxeSSHPort)
 	}
 
 	return nil

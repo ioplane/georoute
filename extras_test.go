@@ -9,30 +9,26 @@ import (
 	"testing"
 )
 
-// Reusable test-prefix constants for goconst-friendly literals.
+// RFC 5737 documentation prefixes for deterministic operator-extras fixtures.
 const (
-	ddosA = "198.51.100.0/22"
-	ddosB = "192.0.2.0/22"
-	ddosC = "203.0.113.0/22"
-	ddosD = "203.0.113.0/22"
+	docExtraA = "198.51.100.0/26"
+	docExtraB = "198.51.100.64/26"
+	docExtraC = "198.51.100.128/26"
+	docExtraD = "203.0.113.0/24"
 
-	mergeA = "10.0.0.0/24"
 	mergeB = "10.0.2.0/24"
 )
 
 func TestLoadExtras(t *testing.T) {
 	t.Parallel()
 
-	// Test-table struct: field-alignment optimization left informal since the
-	// table is allocated once and freed at test exit. Reordering further would
-	// hurt readability without measurable benefit.
 	//nolint:govet // fieldalignment is informational for test-only struct
 	cases := []struct {
-		want    []string // expected prefixes (canonical form)
-		wantErr error    // sentinel to match with errors.Is; nil = no error expected
+		want    []string
+		wantErr error
 		name    string
-		content string // file contents; ignored when path overrides
-		path    string // override path; empty = use temp file with content
+		content string
+		path    string
 		family  int
 	}{
 		{
@@ -50,7 +46,7 @@ func TestLoadExtras(t *testing.T) {
 		{
 			name:   "comments-only file returns nil without error",
 			family: extrasFamilyV4,
-			content: `# Ansible managed
+			content: `# Managed prefix list
 # Sourced from inventory
 `,
 			want: nil,
@@ -58,64 +54,75 @@ func TestLoadExtras(t *testing.T) {
 		{
 			name:   "valid v4 prefixes parse and canonicalize",
 			family: extrasFamilyV4,
-			content: `# external CDN ranges
-198.51.100.0/22
-192.0.2.0/22
-203.0.113.0/22
-203.0.113.0/22
+			content: `# documentation CDN ranges
+198.51.100.0/26
+198.51.100.64/26
+198.51.100.128/26
+203.0.113.0/24
 `,
 			want: []string{
-				ddosA,
-				ddosB,
-				"203.0.113.0/22",
-				"203.0.113.0/22",
+				docExtraA,
+				docExtraB,
+				docExtraC,
+				docExtraD,
 			},
 		},
 		{
 			name:   "inline comments stripped",
 			family: extrasFamilyV4,
-			content: `198.51.100.0/22  # external A
-192.0.2.0/22# adjacent
+			content: `198.51.100.0/26  # range A
+198.51.100.64/26# adjacent
 `,
-			want: []string{ddosA, ddosB},
+			want: []string{docExtraA, docExtraB},
 		},
 		{
 			name:   "leading whitespace tolerated",
 			family: extrasFamilyV4,
-			content: `   198.51.100.0/22
-	192.0.2.0/22
+			content: `   198.51.100.0/26
+	198.51.100.64/26
 `,
-			want: []string{ddosA, ddosB},
+			want: []string{docExtraA, docExtraB},
 		},
 		{
 			name:   "blank lines skipped",
 			family: extrasFamilyV4,
 			content: `
 
-198.51.100.0/22
+198.51.100.0/26
 
-192.0.2.0/22
+198.51.100.64/26
 
 `,
-			want: []string{ddosA, ddosB},
+			want: []string{docExtraA, docExtraB},
 		},
 		{
 			name:    "duplicates preserved (downstream aggregates)",
 			family:  extrasFamilyV4,
-			content: "198.51.100.0/22\n198.51.100.0/22\n",
-			want:    []string{ddosA, ddosA},
+			content: "198.51.100.0/26\n198.51.100.0/26\n",
+			want:    []string{docExtraA, docExtraA},
 		},
 		{
-			name:   "non-canonical prefix is masked",
-			family: extrasFamilyV4,
-			// 10.0.0.1/24 should canonicalize to 10.0.0.0/24
+			name:    "non-canonical prefix is masked",
+			family:  extrasFamilyV4,
 			content: "10.0.0.1/24\n",
 			want:    []string{"10.0.0.0/24"},
 		},
 		{
 			name:    "invalid prefix surfaces sentinel and line number",
 			family:  extrasFamilyV4,
-			content: "198.51.100.0/22\nnot-a-prefix\n",
+			content: "198.51.100.0/26\nnot-a-prefix\n",
+			wantErr: errExtrasInvalidPrefix,
+		},
+		{
+			name:    "default route v4 rejected fail-closed",
+			family:  extrasFamilyV4,
+			content: "0.0.0.0/0\n",
+			wantErr: errExtrasInvalidPrefix,
+		},
+		{
+			name:    "default route v6 rejected fail-closed",
+			family:  extrasFamilyV6,
+			content: "::/0\n",
 			wantErr: errExtrasInvalidPrefix,
 		},
 		{
@@ -127,7 +134,7 @@ func TestLoadExtras(t *testing.T) {
 		{
 			name:    "v4 in v6 file rejected",
 			family:  extrasFamilyV6,
-			content: "198.51.100.0/22\n",
+			content: "198.51.100.0/26\n",
 			wantErr: errExtrasFamilyMismatch,
 		},
 		{
@@ -139,7 +146,7 @@ func TestLoadExtras(t *testing.T) {
 		{
 			name:    "unknown family yields family mismatch",
 			family:  99,
-			content: "198.51.100.0/22\n",
+			content: "198.51.100.0/26\n",
 			wantErr: errExtrasFamilyMismatch,
 		},
 		{
@@ -151,14 +158,14 @@ func TestLoadExtras(t *testing.T) {
 		{
 			name:    "UTF-8 BOM at file start is stripped",
 			family:  extrasFamilyV4,
-			content: "\xef\xbb\xbf198.51.100.0/22\n",
-			want:    []string{ddosA},
+			content: "\xef\xbb\xbf198.51.100.0/26\n",
+			want:    []string{docExtraA},
 		},
 		{
 			name:    "CRLF line endings tolerated",
 			family:  extrasFamilyV4,
-			content: "198.51.100.0/22\r\n192.0.2.0/22\r\n",
-			want:    []string{ddosA, ddosB},
+			content: "198.51.100.0/26\r\n198.51.100.64/26\r\n",
+			want:    []string{docExtraA, docExtraB},
 		},
 	}
 
@@ -171,8 +178,6 @@ func TestLoadExtras(t *testing.T) {
 			case "<unset>":
 				path = ""
 			case "<missing>":
-				// t.TempDir is cleaned up at test exit and isolated per
-				// subtest, so this name is guaranteed absent under -parallel.
 				path = filepath.Join(t.TempDir(), "missing-extras.list")
 			case "":
 				path = writeTempExtras(t, c.content)
@@ -205,36 +210,26 @@ func TestLoadExtras(t *testing.T) {
 	}
 }
 
-// TestLoadExtras_BoundsTooLarge verifies the per-file byte cap kicks in
-// before we allocate per-prefix. We construct a file just over the limit
-// to ensure the boundary is rejected, then a file at the limit to ensure
-// it's accepted.
 func TestLoadExtras_BoundsTooLarge(t *testing.T) {
 	t.Parallel()
 
-	// Just over the cap.
 	tooBig := writeTempExtras(t, strings.Repeat("# pad\n", (extrasMaxFileBytes/6)+1))
 	_, err := loadExtras(tooBig, extrasFamilyV4)
 	if !errors.Is(err, errExtrasTooLarge) {
 		t.Fatalf("expected errExtrasTooLarge, got %v", err)
 	}
 
-	// At/below the cap with a single valid prefix → succeeds.
-	padded := strings.Repeat("# pad\n", 1000) + "198.51.100.0/22\n"
+	padded := strings.Repeat("# pad\n", 1000) + docExtraA + "\n"
 	okFile := writeTempExtras(t, padded)
 	got, err := loadExtras(okFile, extrasFamilyV4)
 	if err != nil {
 		t.Fatalf("padded valid file: unexpected error %v", err)
 	}
-	if len(got) != 1 || got[0].String() != ddosA {
-		t.Errorf("padded valid file: got %v, want [%s]", got, ddosA)
+	if len(got) != 1 || got[0].String() != docExtraA {
+		t.Errorf("padded valid file: got %v, want [%s]", got, docExtraA)
 	}
 }
 
-// TestLoadExtras_BoundsLineTooLong verifies the per-line byte cap fires
-// with a line-numbered error (no bare "token too long"). The line is
-// constructed from a comment string of cap+1 bytes so it's syntactically
-// reasonable input that just happens to exceed the buffer.
 func TestLoadExtras_BoundsLineTooLong(t *testing.T) {
 	t.Parallel()
 
@@ -246,17 +241,9 @@ func TestLoadExtras_BoundsLineTooLong(t *testing.T) {
 	}
 }
 
-// TestAggregate_AbsorbsExtras verifies that loadExtras output flows into
-// aggregate the same way RIPE-fed prefixes do: append + aggregate. The
-// call site at run() in main.go relies on this composition. We don't drive
-// run() itself here because that would require stubbing the RIPE HTTP
-// fetch; the test covers the merge semantics that the wiring depends on.
 func TestAggregate_AbsorbsExtras(t *testing.T) {
 	t.Parallel()
 
-	// RIPE feed has 10.0.0.0/24 and 10.0.1.0/24 — these merge to 10.0.0.0/23.
-	// Operator extras add 10.0.0.0/24 (duplicate) plus 10.0.2.0/24 — the final
-	// aggregate should contain just 10.0.0.0/23 + 10.0.2.0/24.
 	ripe := []netip.Prefix{
 		netip.MustParsePrefix("10.0.0.0/24"),
 		netip.MustParsePrefix("10.0.1.0/24"),
@@ -282,9 +269,6 @@ func TestAggregate_AbsorbsExtras(t *testing.T) {
 	}
 }
 
-// writeTempExtras creates a temp file with content and registers cleanup.
-// Returns the path. Failures abort the test via t.Fatalf — caller does not
-// need to check.
 func writeTempExtras(t *testing.T, content string) string {
 	t.Helper()
 

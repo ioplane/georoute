@@ -8,8 +8,15 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/ioplane/georoute/internal/manifest"
 	"golang.org/x/sys/unix"
+
+	"github.com/ioplane/georoute/internal/manifest"
+)
+
+const (
+	secretKeyFileMode    = 0o600
+	maxManifestKeyBytes  = 65
+	maxManifestFileBytes = 4096
 )
 
 type artifactFlags struct {
@@ -37,7 +44,8 @@ func (f *cliFlags) artifacts(fs *flag.FlagSet) (bool, int) {
 			return
 		}
 		switch opt.Name {
-		case "manifest-out", "manifest-key-file", "verify-manifest", "verify-feed", "diff-prev", "diff-next", "max-drop-ratio", "gobgp-family":
+		case "manifest-out", "manifest-key-file", "verify-manifest", "verify-feed",
+			"diff-prev", "diff-next", "max-drop-ratio", "gobgp-family":
 			if opt.Value.String() == "" {
 				err = fmt.Errorf("%w: empty --%s", errFeed, opt.Name)
 			}
@@ -51,6 +59,7 @@ func (f *cliFlags) artifacts(fs *flag.FlagSet) (bool, int) {
 		err = runErr
 	}
 	_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
+
 	return true, 1
 }
 
@@ -59,26 +68,43 @@ func (f *cliFlags) processArtifacts() (bool, error) {
 	verify := f.verifyManifest != "" || f.verifyFeed != ""
 	switch {
 	case diff:
-		if verify || f.manifestOut != "" || f.keyFile != "" || f.diffPrev == "" || f.diffNext == "" {
-			return true, fmt.Errorf("%w: expected only a pair of CIDR files and optional limit", errFeed)
-		}
-		return true, f.runDiff()
+		return true, f.executeDiffArtifacts(verify)
 	case verify:
-		if f.manifestOut != "" || f.verifyManifest == "" || f.verifyFeed == "" {
-			return true, fmt.Errorf("%w: expected manifest and feed", errFeed)
-		}
-		return true, f.verify()
+		return true, f.executeVerifyArtifacts()
 	case f.manifestOut != "":
-		if f.target != targetGoBGPFeed || f.manifestOut == "-" {
-			return true, fmt.Errorf("%w: expected a separate GoBGP manifest path", errFeed)
-		}
-		err := f.checkPaths()
-		if err != nil {
-			return true, err
-		}
+		return f.validateManifestOutputFlags()
 	case f.keyFile != "":
 		return true, fmt.Errorf("%w: missing manifest operation", errFeed)
+	default:
+		return false, nil
 	}
+}
+
+func (f *cliFlags) executeDiffArtifacts(verify bool) error {
+	if verify || f.manifestOut != "" || f.keyFile != "" || f.diffPrev == "" || f.diffNext == "" {
+		return fmt.Errorf("%w: expected only a pair of CIDR files and optional limit", errFeed)
+	}
+
+	return f.runDiff()
+}
+
+func (f *cliFlags) executeVerifyArtifacts() error {
+	if f.manifestOut != "" || f.verifyManifest == "" || f.verifyFeed == "" {
+		return fmt.Errorf("%w: expected manifest and feed", errFeed)
+	}
+
+	return f.verify()
+}
+
+func (f *cliFlags) validateManifestOutputFlags() (bool, error) {
+	if f.target != targetGoBGPFeed || f.manifestOut == "-" {
+		return true, fmt.Errorf("%w: expected a separate GoBGP manifest path", errFeed)
+	}
+	err := f.checkPaths()
+	if err != nil {
+		return true, err
+	}
+
 	return false, nil
 }
 
@@ -101,6 +127,7 @@ func (f *cliFlags) checkPaths() error {
 		}
 		seen[name] = true
 	}
+
 	return nil
 }
 
@@ -109,12 +136,12 @@ func readArtifact(path string, limit int64, secret bool) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open artifact: %w", err)
 	}
-	defer func() { _ = file.Close() }() // fail-silent-ok: read-only file
+	defer closeBestEffort(file)
 	stat, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat artifact: %w", err)
 	}
-	if secret && stat.Mode() != 0o600 {
+	if secret && stat.Mode() != secretKeyFileMode {
 		return nil, fmt.Errorf("%w: expected regular 0600 key file", errFeed)
 	}
 	if !stat.Mode().IsRegular() || stat.Size() > limit {
@@ -123,12 +150,15 @@ func readArtifact(path string, limit int64, secret bool) ([]byte, error) {
 	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
 	if err != nil {
 		clear(raw)
+
 		return nil, fmt.Errorf("read artifact: %w", err)
 	}
 	if int64(len(raw)) != stat.Size() {
 		clear(raw)
+
 		return nil, fmt.Errorf("%w: file size changed", errFeed)
 	}
+
 	return raw, nil
 }
 
@@ -136,7 +166,7 @@ func (f *artifactFlags) key() (*manifest.Key, error) {
 	var raw []byte
 	if f.keyFile != "" {
 		var err error
-		raw, err = readArtifact(f.keyFile, 65, true)
+		raw, err = readArtifact(f.keyFile, maxManifestKeyBytes, true)
 		if err != nil {
 			return nil, err
 		}
@@ -148,6 +178,7 @@ func (f *artifactFlags) key() (*manifest.Key, error) {
 	if err != nil {
 		return nil, fmt.Errorf("manifest key: %w", err)
 	}
+
 	return k, nil
 }
 
@@ -161,7 +192,7 @@ func (f *artifactFlags) verify() error {
 	if err != nil {
 		return fmt.Errorf("read feed: %w", err)
 	}
-	raw, err := readArtifact(f.verifyManifest, 4096, false)
+	raw, err := readArtifact(f.verifyManifest, maxManifestFileBytes, false)
 	if err != nil {
 		return fmt.Errorf("read manifest: %w", err)
 	}
@@ -169,6 +200,7 @@ func (f *artifactFlags) verify() error {
 	if err != nil {
 		return fmt.Errorf("verify: %w", err)
 	}
+
 	return nil
 }
 
@@ -189,5 +221,6 @@ func (f *cliFlags) writeSigned(candidate string) error {
 	if err != nil {
 		return err
 	}
+
 	return writeTargetOutput(f.manifestOut, string(raw))
 }

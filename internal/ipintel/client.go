@@ -23,6 +23,18 @@ import (
 	"github.com/ioplane/georoute/internal/cover"
 )
 
+const (
+	defaultMaxBodyBytes   = 4 << 20
+	defaultMaxPages       = 1000
+	defaultPageLimit      = 1000
+	defaultTLSHandshake   = 5 * time.Second
+	defaultRespHdrTimeout = 10 * time.Second
+	defaultIdleTimeout    = 30 * time.Second
+	defaultClientTimeout  = 30 * time.Second
+	decimalBase           = 10
+	portBitSize           = 16
+)
+
 var (
 	// ErrBodyTooLarge indicates a response beyond the configured byte limit.
 	ErrBodyTooLarge = errors.New("response body too large")
@@ -55,53 +67,77 @@ type Client struct {
 
 // NewClient accepts only HTTPS origins or explicitly enabled local HTTP.
 func NewClient(cfg Config) (*Client, error) {
-	u, err := url.Parse(cfg.BaseURL)
-	if err != nil || u.Hostname() == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawPath != "" || strings.ContainsAny(cfg.BaseURL, "?#") || strings.HasSuffix(u.Host, ":") {
-		return nil, errConfig
+	normalizedURL, err := validateOrigin(cfg.BaseURL, cfg.AllowInsecureLoopback)
+	if err != nil {
+		return nil, err
 	}
-	if u.Port() != "" {
-		port, parseErr := strconv.ParseUint(u.Port(), 10, 16)
-		if parseErr != nil || port == 0 {
-			return nil, errConfig
-		}
-	}
-	if u.Scheme != "https" {
-		if !cfg.AllowInsecureLoopback || u.Scheme != "http" {
-			return nil, errConfig
-		}
-		switch u.Hostname() {
-		case "localhost":
-			u.Host = "127.0.0.1" + strings.TrimPrefix(u.Host, "localhost")
-		case "127.0.0.1", "::1":
-		default:
-			return nil, errConfig
-		}
-	}
-	cfg.BaseURL = u.Scheme + "://" + u.Host
+	cfg.BaseURL = normalizedURL
 	if cfg.MaxBodyBytes < 0 || cfg.MaxBodyBytes == math.MaxInt64 || cfg.MaxPages < 0 || cfg.Limit < 0 {
 		return nil, errConfig
 	}
 	if cfg.MaxBodyBytes == 0 {
-		cfg.MaxBodyBytes = 4 << 20
+		cfg.MaxBodyBytes = defaultMaxBodyBytes
 	}
 	if cfg.MaxPages == 0 {
-		cfg.MaxPages = 1000
+		cfg.MaxPages = defaultMaxPages
 	}
 	if cfg.Limit == 0 {
-		cfg.Limit = 1000
+		cfg.Limit = defaultPageLimit
 	}
 	transport := &http.Transport{
 		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: cfg.RootCAs},
-		TLSHandshakeTimeout:   5 * time.Second,
-		ResponseHeaderTimeout: 10 * time.Second,
-		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   defaultTLSHandshake,
+		ResponseHeaderTimeout: defaultRespHdrTimeout,
+		IdleConnTimeout:       defaultIdleTimeout,
 	}
 	client := &http.Client{
-		Transport:     transport,
-		Timeout:       30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: transport,
+		Timeout:   defaultClientTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 	}
+
 	return &Client{cfg: cfg, http: client}, nil
+}
+
+func validateOrigin(rawURL string, allowInsecureLoopback bool) (string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawPath != "" {
+		return "", errConfig
+	}
+	if (u.Path != "" && u.Path != "/") || strings.ContainsAny(rawURL, "?#") || strings.HasSuffix(u.Host, ":") {
+		return "", errConfig
+	}
+	if u.Port() != "" {
+		port, parseErr := strconv.ParseUint(u.Port(), decimalBase, portBitSize)
+		if parseErr != nil || port == 0 {
+			return "", errConfig
+		}
+	}
+	if u.Scheme != "https" {
+		host, loopErr := validateLoopbackHost(u, allowInsecureLoopback)
+		if loopErr != nil {
+			return "", loopErr
+		}
+		u.Host = host
+	}
+
+	return u.Scheme + "://" + u.Host, nil
+}
+
+func validateLoopbackHost(u *url.URL, allow bool) (string, error) {
+	if !allow || u.Scheme != "http" {
+		return "", errConfig
+	}
+	switch u.Hostname() {
+	case "localhost":
+		return "127.0.0.1" + strings.TrimPrefix(u.Host, "localhost"), nil
+	case "127.0.0.1", "::1":
+		return u.Host, nil
+	default:
+		return "", errConfig
+	}
 }
 
 // ProblemError carries RFC 9457 fields. Error omits server-controlled text.
@@ -144,6 +180,7 @@ func parseProblem(resp *http.Response, body []byte, secret string) (ProblemError
 			*field = strings.ReplaceAll(*field, secret, redaction)
 		}
 	}
+
 	return p, true
 }
 
@@ -157,6 +194,7 @@ func problem(resp *http.Response, body []byte, secret string) error {
 	if snippet == "" || !strings.HasPrefix(string(body), snippet) {
 		snippet = redaction
 	}
+
 	return fmt.Errorf("%w: HTTP %d %.64s", errRequest, resp.StatusCode, snippet)
 }
 
@@ -168,12 +206,14 @@ func (c *Client) Close() {
 // Healthz checks process health without credentials.
 func (c *Client) Healthz(ctx context.Context) error {
 	_, err := c.get(ctx, "/healthz", nil)
+
 	return err
 }
 
 // Readyz checks snapshot readiness without credentials.
 func (c *Client) Readyz(ctx context.Context) error {
 	_, err := c.get(ctx, "/readyz", nil)
+
 	return err
 }
 
@@ -182,6 +222,7 @@ func (c *Client) FetchPrefixes(ctx context.Context, country string) ([]netip.Pre
 	if !countryCode.MatchString(country) {
 		return nil, errConfig
 	}
+
 	return c.fetch(ctx, "/v1/prefixes", url.Values{"country": {country}})
 }
 
@@ -190,6 +231,7 @@ func (c *Client) FetchBlocklists(ctx context.Context, list string) ([]netip.Pref
 	if strings.TrimSpace(list) == "" {
 		return nil, errConfig
 	}
+
 	return c.fetch(ctx, "/v1/blocklists", url.Values{"list": {list}})
 }
 
@@ -213,25 +255,29 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("request: %w", ctx.Err())
 		}
+
 		return nil, errRequest
 	}
-	defer func() { _ = resp.Body.Close() }() // fail-silent-ok: read errors are checked separately
+	defer closeBodyQuietly(resp.Body)
 	body, err := io.ReadAll(io.LimitReader(resp.Body, c.cfg.MaxBodyBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("request: %w", ctx.Err())
 		}
+
 		return nil, errRequest
 	}
 	if int64(len(body)) > c.cfg.MaxBodyBytes {
 		return nil, fmt.Errorf("HTTP %d: %w", resp.StatusCode, ErrBodyTooLarge)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return nil, problem(resp, body, secret)
 	}
+
 	return body, nil
 }
 
+//nolint:tagliatelle // External IP intelligence API wire schema uses nextCursor.
 type page struct {
 	Items []jsontext.Value `json:"items"`
 	Next  jsontext.Value   `json:"nextCursor"`
@@ -272,6 +318,7 @@ func (c *Client) fetch(ctx context.Context, path string, q url.Values) ([]netip.
 		seen[cursor] = struct{}{}
 		q.Set("cursor", cursor)
 	}
+
 	return nil, ErrMaxPagesExceeded
 }
 
@@ -296,9 +343,10 @@ func parseItem(item jsontext.Value, country string) (netip.Prefix, error) {
 		}
 	}
 	p, err := netip.ParsePrefix(raw)
-	if err != nil || p != p.Masked() || p.String() != raw {
+	if err != nil || p != p.Masked() || p.Addr().Is4In6() || p.String() != raw {
 		return netip.Prefix{}, errPage
 	}
+
 	return p, nil
 }
 

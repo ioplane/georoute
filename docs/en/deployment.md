@@ -1,0 +1,127 @@
+---
+owner: "@dantte-lp"
+last_reviewed: "2026-12-26"
+status: "active"
+---
+
+# Deployment guide
+
+This guide walks an operator through installing `georoute` on a Linux exit node from scratch, configuring `nftables` policy routing and FRR BGP markers, and choosing between systemd timer and daemon operation.
+
+## Prerequisites
+
+- Linux kernel 5.10 or newer with `nftables` enabled.
+- FRRouting (`frr`) 10.1 or newer with integrated `/etc/frr/frr.conf`, `bgpd`, and `frr-reload.py`.
+- Established BGP sessions to peer nodes or route reflectors.
+
+## Step 1 — Install `georoute`
+
+Install from the release `.deb` or `.rpm` package on [GitHub Releases](https://github.com/ioplane/georoute/releases/latest), or install from a release archive:
+
+```bash
+curl -fsSLO https://github.com/ioplane/georoute/releases/latest/download/georoute_2.1.0_linux_amd64.tar.gz
+curl -fsSLO https://github.com/ioplane/georoute/releases/latest/download/SHA256SUMS
+grep georoute_2.1.0_linux_amd64.tar.gz SHA256SUMS | sha256sum -c -
+tar -xzf georoute_2.1.0_linux_amd64.tar.gz
+sudo install -m 0755 georoute /usr/local/bin/georoute
+```
+
+## Step 2 — Load the `nftables` policy-routing scaffold
+
+Install [../../deploy/nftables/pbr.nft](../../deploy/nftables/pbr.nft) once. The script flushes only the `prerouting` and `output` chains on reload while preserving dynamically populated `<cc>_v4` and `<cc>_v6` interval sets.
+
+```bash
+sudo install -d -m 0755 /etc/nft.d
+sudo install -m 0644 deploy/nftables/pbr.nft /etc/nft.d/pbr.nft
+sudo nft -f /etc/nft.d/pbr.nft
+sudo nft list table inet pbr
+```
+
+## Step 3 — Configure kernel `ip rule` and routing table `100`
+
+Point `fwmark 0x201` traffic at routing table `100`, where the default route exits via the local country uplink (replace RFC 5737 / RFC 3849 example addresses with your local gateway):
+
+```bash
+sudo ip -4 rule add fwmark 0x201 lookup 100 priority 100
+sudo ip -6 rule add fwmark 0x201 lookup 100 priority 100
+sudo ip -4 route add default via 192.0.2.1 dev eth0 table 100
+sudo ip -6 route add default via 2001:db8::1 dev eth0 table 100
+```
+
+## Step 4 — Prepare FRR markers and `no bgp network import-check`
+
+Merge [../../deploy/examples/frr-snippet.conf](../../deploy/examples/frr-snippet.conf) into `/etc/frr/frr.conf`:
+
+1. Enable `no bgp network import-check` under `router bgp <ASN>` so FRR originates country prefixes without matching Zebra static routes.
+2. Place two-space-indented `! BEGIN-RU-FEED-V4` / `! END-RU-FEED-V4` and `! BEGIN-RU-FEED-V6` / `! END-RU-FEED-V6` markers inside their respective `address-family` blocks.
+3. Permit `CL-RU-EXIT` (`64512:201`) on outbound peer route-maps (RFC 8212).
+
+Validate and reload FRR:
+
+```bash
+sudo /usr/lib/frr/frr-reload.py --test /etc/frr/frr.conf
+sudo /usr/lib/frr/frr-reload.py --reload /etc/frr/frr.conf
+```
+
+## Step 5 — Verify with `--dry-run` and run the initial sync
+
+```bash
+sudo georoute --country=RU --dry-run
+sudo georoute --country=RU
+```
+
+Confirm populated sets and BGP advertisements:
+
+```bash
+sudo nft list set inet pbr ru_v4 | head -n 20
+sudo vtysh -c 'show bgp ipv4 unicast summary'
+```
+
+## Step 6 — Enable systemd oneshot timer or long-lived daemon
+
+### Option A: Oneshot timer (`georoute@<cc>.timer`, recommended default)
+
+```bash
+sudo install -d -m 0750 /etc/georoute
+sudo install -m 0640 deploy/systemd/georoute.env.example /etc/georoute/ru.env
+sudo install -m 0644 deploy/systemd/georoute@.service /etc/systemd/system/georoute@.service
+sudo install -m 0644 deploy/systemd/georoute@.timer /etc/systemd/system/georoute@.timer
+sudo systemctl daemon-reload
+sudo systemctl enable --now georoute@ru.timer
+```
+
+To add a second country (`UZ`) on the same node, create `/etc/georoute/uz.env` with `GEOROUTE_COUNTRY=UZ`, add `uz_v4`/`uz_v6` sets and `UZ-FEED` markers, and run `sudo systemctl enable --now georoute@uz.timer`.
+
+### Option B: Long-lived daemon with Prometheus `/metrics`
+
+1. Disable the timer for that country instance:
+
+   ```bash
+   sudo systemctl disable --now georoute@ru.timer
+   ```
+
+2. Add loopback observability and ticker settings to `/etc/georoute/ru.env`:
+
+   ```ini
+   GEOROUTE_COUNTRY=RU
+   GEOROUTE_HTTP_ADDR=127.0.0.1:9090
+   GEOROUTE_REFRESH_INTERVAL=12h
+   GEOROUTE_LOG_FORMAT=json
+   ```
+
+3. Use a systemd drop-in (`sudo systemctl edit georoute@ru.service`) to switch to `Type=simple`:
+
+   ```ini
+   [Service]
+   Type=simple
+   Restart=on-failure
+   RestartSec=5s
+   TimeoutStopSec=15s
+   ```
+
+4. Start the daemon and check readiness:
+
+   ```bash
+   sudo systemctl enable --now georoute@ru.service
+   curl -fsS http://127.0.0.1:9090/ready
+   ```

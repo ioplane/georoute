@@ -6,7 +6,7 @@ services:
     image: localhost/georoute-dev:go1.27.5-trixie
     working_dir: /workspace
     environment:
-      CGO_ENABLED: "0"
+      CGO_ENABLED: "1"
       GOCACHE: /cache/go-build
       GOMODCACHE: /cache/go-mod
       GOTOOLCHAIN: local
@@ -14,7 +14,7 @@ services:
       - .:/workspace:Z
       - go-build-cache:/cache/go-build:Z
       - go-mod-cache:/cache/go-mod:Z
-    command: ["make", "test"]
+    command: ["make", "ci"]
 
 volumes:
   go-build-cache: {}

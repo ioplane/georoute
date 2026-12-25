@@ -8,6 +8,8 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 // Family-specific error values let callers errors.Is on parser failures
@@ -19,52 +21,23 @@ var (
 	errExtrasLineTooLong    = errors.New("extras line exceeds maximum length")
 )
 
-// extrasFamilyV4 and extrasFamilyV6 select which address family the parser
-// expects. Caller-side typed constants avoid the bool-blindness of a flag.
 const (
-	extrasFamilyV4 = 4
-	extrasFamilyV6 = 6
-
-	// extrasMaxFileBytes caps the on-disk size of an extras list to bound
-	// memory regardless of operator misconfiguration (huge file fed by
-	// mistake). 1 MiB holds ~30 000 prefixes — well above any realistic
-	// operator-maintained extension list.
+	extrasFamilyV4     = 4
+	extrasFamilyV6     = 6
 	extrasMaxFileBytes = 1 << 20
-
-	// extrasMaxLineBytes caps individual line length. Real prefix lines fit
-	// in ~50 bytes; this leaves headroom for inline comments while
-	// surfacing pathological input early instead of OOM'ing the scanner.
 	extrasMaxLineBytes = 4096
-
-	// utf8BOM is the byte-order mark some editors prepend to UTF-8 files.
-	// Stripping it on the first scanned line avoids a confusing
-	// netip.ParsePrefix error on what looks like a valid prefix.
-	// Escaped because Go source files reject a literal BOM mid-file.
-	utf8BOM = "\xef\xbb\xbf"
+	utf8BOM            = "\xef\xbb\xbf"
 )
 
 // loadExtras reads a plain-text prefix list and returns the validated
-// netip.Prefix values for the requested family.
-//
-// File format: one prefix per line. `#` starts a comment that runs to the
-// end of the line. Blank / whitespace-only lines are skipped. Each prefix
-// is parsed with netip.ParsePrefix and canonicalized with .Masked().
-//
-// Semantics:
-//   - path == ""                    → nil, nil  (flag unset, no extras).
-//   - file present, no prefixes     → nil, nil  (comments / empty file).
-//   - file missing                  → error (operator misconfig).
-//   - prefix wrong family for flag  → error (rejects v6 entries in --extras-v4-file).
-//   - parse error on any line       → error tagged with the line number.
-//
-// The returned slice carries duplicates as-is — the merge step downstream
-// (parsePrefixes → aggregate) deduplicates and sorts canonically.
+// netip.Prefix values for the requested family. Default routes (/0) and
+// IPv4-mapped IPv6 addresses are rejected fail-closed.
 func loadExtras(path string, family int) ([]netip.Prefix, error) {
 	if path == "" {
 		return nil, nil
 	}
 
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("extras file %s: %w", path, err)
@@ -72,37 +45,34 @@ func loadExtras(path string, family int) ([]netip.Prefix, error) {
 
 		return nil, fmt.Errorf("open extras %s: %w", path, err)
 	}
-	defer func() { _ = f.Close() }()
+	defer closeBestEffort(f)
 
-	// Bound on-disk size before reading. Stat returns -1 for streams; we
-	// only reject when size is known and exceeds the limit (regular files).
 	info, err := f.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat extras %s: %w", path, err)
 	}
-	if info.Mode().IsRegular() && info.Size() > extrasMaxFileBytes {
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%w: %s: must be a regular file", errExtrasInvalidPrefix, path)
+	}
+	if info.Size() > extrasMaxFileBytes {
 		return nil, fmt.Errorf("%w: %s: %d > %d bytes",
 			errExtrasTooLarge, path, info.Size(), extrasMaxFileBytes)
 	}
 
+	return scanExtrasLines(f, path, family)
+}
+
+func scanExtrasLines(f *os.File, path string, family int) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	scanner := bufio.NewScanner(f)
-	// Default bufio.Scanner caps lines at 64 KiB and surfaces a bare
-	// "token too long" without line context. Explicit buffer keeps the cap
-	// predictable and lets us return a file-line-aware error below.
-	scanner.Buffer(make([]byte, 0, 4096), extrasMaxLineBytes)
+	scanner.Buffer(make([]byte, 0, extrasMaxLineBytes), extrasMaxLineBytes)
 	lineNo := 0
 	for scanner.Scan() {
 		lineNo++
 		raw := scanner.Text()
-		// First line may carry a UTF-8 BOM; strip it so the prefix parser
-		// sees a clean address. Subsequent lines never start with a BOM in
-		// well-formed UTF-8.
 		if lineNo == 1 {
 			raw = strings.TrimPrefix(raw, utf8BOM)
 		}
-
-		// Strip inline comments: everything after the first `#` is comment.
 		if i := strings.IndexByte(raw, '#'); i >= 0 {
 			raw = raw[:i]
 		}
@@ -111,20 +81,13 @@ func loadExtras(path string, family int) ([]netip.Prefix, error) {
 			continue
 		}
 
-		prefix, parseErr := netip.ParsePrefix(clean)
+		prefix, parseErr := parseExtraPrefix(clean, path, lineNo, family)
 		if parseErr != nil {
-			return nil, fmt.Errorf("%w: %s:%d: %q: %w",
-				errExtrasInvalidPrefix, path, lineNo, clean, parseErr)
+			return nil, parseErr
 		}
-
-		if !matchesFamily(prefix, family) {
-			return nil, fmt.Errorf("%w: %s:%d: %q: want v%d",
-				errExtrasFamilyMismatch, path, lineNo, clean, family)
-		}
-
-		out = append(out, prefix.Masked())
+		out = append(out, prefix)
 	}
-	err = scanner.Err()
+	err := scanner.Err()
 	if err != nil {
 		if errors.Is(err, bufio.ErrTooLong) {
 			return nil, fmt.Errorf("%w: %s:%d (limit %d bytes)",
@@ -137,16 +100,33 @@ func loadExtras(path string, family int) ([]netip.Prefix, error) {
 	return out, nil
 }
 
-// matchesFamily reports whether prefix is in the requested address family.
-// extras files are family-specific (operators maintain a v4 list and a v6
-// list separately) so mixing families is a misconfiguration to surface
-// loudly rather than silently routing the wrong family.
+func parseExtraPrefix(clean, path string, lineNo, family int) (netip.Prefix, error) {
+	prefix, err := netip.ParsePrefix(clean)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("%w: %s:%d: %q: %w",
+			errExtrasInvalidPrefix, path, lineNo, clean, err)
+	}
+	if !matchesFamily(prefix, family) {
+		return netip.Prefix{}, fmt.Errorf("%w: %s:%d: %q: want v%d",
+			errExtrasFamilyMismatch, path, lineNo, clean, family)
+	}
+	if prefix.Bits() == 0 {
+		return netip.Prefix{}, fmt.Errorf("%w: %s:%d: default route %s is forbidden",
+			errExtrasInvalidPrefix, path, lineNo, clean)
+	}
+
+	return prefix.Masked(), nil
+}
+
 func matchesFamily(p netip.Prefix, family int) bool {
+	if !p.IsValid() || p.Addr().Is4In6() {
+		return false
+	}
 	switch family {
 	case extrasFamilyV4:
 		return p.Addr().Is4()
 	case extrasFamilyV6:
-		return p.Addr().Is6() && !p.Addr().Is4In6()
+		return p.Addr().Is6()
 	default:
 		return false
 	}

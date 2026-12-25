@@ -17,49 +17,41 @@ var (
 
 const testFilePerm os.FileMode = 0o600
 
-// fakeFrrEnv installs stub frrSyntaxCheck + frrReload that record calls
-// and return injected errors. Restored automatically via t.Cleanup.
-// fieldalignment is informal for a test-only stub.
-//
 //nolint:govet // fieldalignment is informal for test-only stubs
 type fakeFrrEnv struct {
-	reloadErrs    []error // consumed in order; each reload call pops one
+	reloadErrs    []error
 	reloadedPaths []string
 	syntaxErr     error
 	syntaxCalls   int
 	reloadCalls   int
 }
 
-func installFakeFRR(t *testing.T, env *fakeFrrEnv) {
-	t.Helper()
-	prevSyntax := frrSyntaxCheck
-	prevReload := frrReload
-	frrSyntaxCheck = func(_ context.Context, _ string) error {
-		env.syntaxCalls++
+func (env *fakeFrrEnv) opts(skipReload bool) applyOpts {
+	return applyOpts{
+		skipReload:       skipReload,
+		frrReloadScript:  defaultFrrReloadScript,
+		vtyshBinary:      defaultVtyshBinary,
+		frrReloadTimeout: time.Second,
+		syntaxCheck: func(_ context.Context, _, _ string) error {
+			env.syntaxCalls++
 
-		return env.syntaxErr
-	}
-	frrReload = func(_ context.Context, path, _ string, _ time.Duration) error {
-		env.reloadCalls++
-		env.reloadedPaths = append(env.reloadedPaths, path)
-		if env.reloadCalls-1 < len(env.reloadErrs) {
-			return env.reloadErrs[env.reloadCalls-1]
-		}
+			return env.syntaxErr
+		},
+		reload: func(_ context.Context, path, _ string, _ time.Duration) error {
+			env.reloadCalls++
+			env.reloadedPaths = append(env.reloadedPaths, path)
+			if env.reloadCalls-1 < len(env.reloadErrs) {
+				return env.reloadErrs[env.reloadCalls-1]
+			}
 
-		return nil
+			return nil
+		},
 	}
-	t.Cleanup(func() {
-		frrSyntaxCheck = prevSyntax
-		frrReload = prevReload
-	})
 }
 
-// TestApplyFRRConfig_HappyPath — syntax check passes, write succeeds,
-// frr-reload returns 0. Live file ends up with the new contents and no
-// rollback artifacts remain.
 func TestApplyFRRConfig_HappyPath(t *testing.T) {
+	t.Parallel()
 	env := &fakeFrrEnv{}
-	installFakeFRR(t, env)
 
 	dir := t.TempDir()
 	live := filepath.Join(dir, "frr.conf")
@@ -68,9 +60,9 @@ func TestApplyFRRConfig_HappyPath(t *testing.T) {
 		t.Fatalf("seed live config: %v", err)
 	}
 
-	err = applyFRRConfig(context.Background(), live, "new contents\n")
+	err = applyFRRConfigOpts(context.Background(), live, "new contents\n", env.opts(false))
 	if err != nil {
-		t.Fatalf("applyFRRConfig: %v", err)
+		t.Fatalf("applyFRRConfigOpts: %v", err)
 	}
 
 	got, err := os.ReadFile(live)
@@ -85,12 +77,9 @@ func TestApplyFRRConfig_HappyPath(t *testing.T) {
 	}
 }
 
-// TestApplyFRRConfig_SyntaxFailureLeavesLiveUntouched — vtysh -C fails
-// on the candidate temp file before the live file is replaced, so the
-// running config never changes.
 func TestApplyFRRConfig_SyntaxFailureLeavesLiveUntouched(t *testing.T) {
+	t.Parallel()
 	env := &fakeFrrEnv{syntaxErr: errTestSyntax}
-	installFakeFRR(t, env)
 
 	dir := t.TempDir()
 	live := filepath.Join(dir, "frr.conf")
@@ -99,7 +88,7 @@ func TestApplyFRRConfig_SyntaxFailureLeavesLiveUntouched(t *testing.T) {
 		t.Fatalf("seed live config: %v", err)
 	}
 
-	err = applyFRRConfig(context.Background(), live, "bogus contents\n")
+	err = applyFRRConfigOpts(context.Background(), live, "bogus contents\n", env.opts(false))
 	if !errors.Is(err, errTestSyntax) {
 		t.Fatalf("expected errTestSyntax wrapped, got %v", err)
 	}
@@ -116,13 +105,9 @@ func TestApplyFRRConfig_SyntaxFailureLeavesLiveUntouched(t *testing.T) {
 	}
 }
 
-// TestApplyFRRConfig_ReloadFailureRestoresBackup — vtysh -C passes,
-// atomic-write succeeds, frr-reload returns non-zero. We must restore
-// the pre-change live contents AND run frr-reload a second time to
-// resync the in-memory state.
 func TestApplyFRRConfig_ReloadFailureRestoresBackup(t *testing.T) {
-	env := &fakeFrrEnv{reloadErrs: []error{errTestReloadPrimary, nil}} // first fails, rollback succeeds
-	installFakeFRR(t, env)
+	t.Parallel()
+	env := &fakeFrrEnv{reloadErrs: []error{errTestReloadPrimary, nil}}
 
 	dir := t.TempDir()
 	live := filepath.Join(dir, "frr.conf")
@@ -131,15 +116,14 @@ func TestApplyFRRConfig_ReloadFailureRestoresBackup(t *testing.T) {
 		t.Fatalf("seed live config: %v", err)
 	}
 
-	err = applyFRRConfig(context.Background(), live, "new contents\n")
+	err = applyFRRConfigOpts(context.Background(), live, "new contents\n", env.opts(false))
 	if err == nil {
 		t.Fatal("expected error when frr-reload fails")
 	}
-	if !errors.Is(err, errTestReloadPrimary) {
-		t.Errorf("expected errTestReloadPrimary wrapped, got %v", err)
+	if !errors.Is(err, errTestReloadPrimary) || !errors.Is(err, errFRRRolledBack) {
+		t.Errorf("expected errTestReloadPrimary + errFRRRolledBack wrapped, got %v", err)
 	}
 
-	// Live should be restored to the pre-attempt contents.
 	got, err := os.ReadFile(live)
 	if err != nil {
 		t.Fatalf("read live: %v", err)
@@ -147,20 +131,14 @@ func TestApplyFRRConfig_ReloadFailureRestoresBackup(t *testing.T) {
 	if string(got) != "good contents\n" {
 		t.Errorf("backup not restored: %q", got)
 	}
-
-	// frr-reload should have been called twice: once for the candidate
-	// (failing), once for the rollback (succeeding).
 	if env.reloadCalls != 2 {
 		t.Errorf("expected 2 reload calls (apply + rollback), got %d", env.reloadCalls)
 	}
 }
 
-// TestApplyFRRConfig_DoubleReloadFailureJoinsErrors — both the initial
-// reload and the rollback reload fail. The returned error must carry
-// both underlying causes so an operator post-mortem can see what hit.
 func TestApplyFRRConfig_DoubleReloadFailureJoinsErrors(t *testing.T) {
+	t.Parallel()
 	env := &fakeFrrEnv{reloadErrs: []error{errTestReloadPrimary, errTestReloadSecond}}
-	installFakeFRR(t, env)
 
 	dir := t.TempDir()
 	live := filepath.Join(dir, "frr.conf")
@@ -169,7 +147,7 @@ func TestApplyFRRConfig_DoubleReloadFailureJoinsErrors(t *testing.T) {
 		t.Fatalf("seed live config: %v", err)
 	}
 
-	err = applyFRRConfig(context.Background(), live, "new contents\n")
+	err = applyFRRConfigOpts(context.Background(), live, "new contents\n", env.opts(false))
 	if err == nil {
 		t.Fatal("expected error on double failure")
 	}
@@ -181,12 +159,9 @@ func TestApplyFRRConfig_DoubleReloadFailureJoinsErrors(t *testing.T) {
 	}
 }
 
-// TestApplyFRRConfig_SkipsReloadWhenDisabled — when reloadOK is false
-// (test/manual use) we still write the new file (so subsequent reloads
-// can pick it up) but never call frrReload nor frrSyntaxCheck.
 func TestApplyFRRConfig_SkipsReloadWhenDisabled(t *testing.T) {
+	t.Parallel()
 	env := &fakeFrrEnv{}
-	installFakeFRR(t, env)
 
 	dir := t.TempDir()
 	live := filepath.Join(dir, "frr.conf")
@@ -195,7 +170,7 @@ func TestApplyFRRConfig_SkipsReloadWhenDisabled(t *testing.T) {
 		t.Fatalf("seed: %v", err)
 	}
 
-	err = applyFRRConfigOpts(context.Background(), live, "new\n", applyOpts{skipReload: true})
+	err = applyFRRConfigOpts(context.Background(), live, "new\n", env.opts(true))
 	if err != nil {
 		t.Fatalf("applyFRRConfigOpts: %v", err)
 	}

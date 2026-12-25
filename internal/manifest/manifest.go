@@ -17,7 +17,16 @@ import (
 	"strconv"
 )
 
-const domain = "georoute-gobgp-manifest-v1"
+const (
+	domain            = "georoute-gobgp-manifest-v1"
+	hexDigitsPerByte  = 2
+	manifestSaltBytes = 16
+	safeJSONIntBits   = 53
+	decimalBase       = 10
+	int64BitSize      = 64
+	maxSafeJSONInt    = int64(1)<<safeJSONIntBits - 1
+	minSafeJSONInt    = -maxSafeJSONInt
+)
 
 var (
 	errKey     = errors.New("expected a 32-byte manifest key in hex")
@@ -37,23 +46,25 @@ func (Key) GoString() string { return "[redacted]" }
 
 // Zero erases the key buffer and disables this key.
 func (k Key) Zero() {
-	if k.keyMaterial != nil {
-		clear(k.secret)
-		k.secret = nil
+	if km := k.keyMaterial; km != nil {
+		clear(km.secret)
+		km.secret = nil
 	}
 }
 
 // ParseKey accepts exactly 64 hexadecimal digits.
 func ParseKey(raw []byte) (*Key, error) {
-	if len(raw) != 2*sha256.Size {
+	if len(raw) != hexDigitsPerByte*sha256.Size {
 		return nil, errKey
 	}
 	k := &Key{&keyMaterial{secret: make([]byte, sha256.Size)}}
 	_, err := hex.Decode(k.secret, raw)
 	if err != nil {
 		k.Zero()
+
 		return nil, errKey
 	}
+
 	return k, nil
 }
 
@@ -69,8 +80,8 @@ func Canonical(raw []byte) ([]byte, error) {
 			return nil, fmt.Errorf("read JSON: %w", err)
 		}
 		if tok.Kind() == '0' {
-			n, parseErr := strconv.ParseInt(tok.String(), 10, 64)
-			if parseErr != nil || n <= -(1<<53) || n >= 1<<53 {
+			n, parseErr := strconv.ParseInt(tok.String(), decimalBase, int64BitSize)
+			if parseErr != nil || n < minSafeJSONInt || n > maxSafeJSONInt {
 				return nil, errNumber
 			}
 		}
@@ -80,9 +91,11 @@ func Canonical(raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("canonical JSON: %w", err)
 	}
+
 	return v, nil
 }
 
+//nolint:tagliatelle // External manifest v1 wire schema uses hmacSha256.
 type envelope struct {
 	Digest string `json:"sha256"`
 	Salt   string `json:"salt"`
@@ -94,6 +107,7 @@ func (e envelope) encode() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("encode manifest: %w", err)
 	}
+
 	return Canonical(raw)
 }
 
@@ -104,7 +118,7 @@ func (k Key) Sign(feed []byte) ([]byte, error) {
 		return nil, err
 	}
 	digest := sha256.Sum256(payload)
-	var salt [16]byte
+	var salt [manifestSaltBytes]byte
 	_, err = rand.Read(salt[:])
 	if err != nil {
 		return nil, fmt.Errorf("generate salt: %w", err)
@@ -113,7 +127,12 @@ func (k Key) Sign(feed []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return envelope{Digest: hex.EncodeToString(digest[:]), Salt: hex.EncodeToString(salt[:]), MAC: hex.EncodeToString(tag)}.encode()
+
+	return envelope{
+		Digest: hex.EncodeToString(digest[:]),
+		Salt:   hex.EncodeToString(salt[:]),
+		MAC:    hex.EncodeToString(tag),
+	}.encode()
 }
 
 // Verify authenticates the complete canonical payload and strict envelope.
@@ -135,7 +154,7 @@ func (k Key) Verify(feed, raw []byte) error {
 		return errInvalid
 	}
 	salt, err := hex.DecodeString(e.Salt)
-	if err != nil || len(salt) != 16 || hex.EncodeToString(salt) != e.Salt {
+	if err != nil || len(salt) != manifestSaltBytes || hex.EncodeToString(salt) != e.Salt {
 		return errInvalid
 	}
 	payload, err := Canonical(feed)
@@ -153,6 +172,7 @@ func (k Key) Verify(feed, raw []byte) error {
 	if subtle.ConstantTimeCompare([]byte(e.MAC), []byte(hex.EncodeToString(tag))) != 1 {
 		return errInvalid
 	}
+
 	return nil
 }
 
@@ -167,5 +187,6 @@ func (k Key) tag(digest [sha256.Size]byte, salt []byte, info string) ([]byte, er
 	defer clear(derived)
 	mac := hmac.New(sha256.New, derived)
 	_, _ = mac.Write(digest[:]) // fail-silent-ok: hash.Hash.Write never fails.
+
 	return mac.Sum(nil), nil
 }

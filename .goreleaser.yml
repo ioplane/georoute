@@ -1,0 +1,169 @@
+version: 2
+
+project_name: georoute
+
+builds:
+  - id: georoute
+    main: .
+    binary: georoute
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+
+archives:
+  - id: default
+    ids:
+      - georoute
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - CHANGELOG.md
+      - src: deploy/systemd/georoute@.service
+        dst: usr/lib/systemd/system/georoute@.service
+      - src: deploy/systemd/georoute@.timer
+        dst: usr/lib/systemd/system/georoute@.timer
+      - src: deploy/systemd/georoute.env.example
+        dst: etc/georoute/georoute.env.example
+      - src: deploy/nftables/pbr.nft
+        dst: etc/nft.d/pbr.nft.example
+      - src: deploy/examples/frr-snippet.conf
+        dst: usr/share/doc/georoute/frr-snippet.conf
+
+checksum:
+  name_template: SHA256SUMS
+  algorithm: sha256
+
+sboms:
+  - id: cyclonedx
+    artifacts: archive
+    cmd: syft
+    args:
+      - "$artifact"
+      - "--output"
+      - "cyclonedx-json=$document"
+    documents:
+      - "{{ .ArtifactName }}.cdx.json"
+  - id: spdx
+    artifacts: archive
+    cmd: syft
+    args:
+      - "$artifact"
+      - "--output"
+      - "spdx-json=$document"
+    documents:
+      - "{{ .ArtifactName }}.spdx.json"
+
+nfpms:
+  - id: packages
+    ids:
+      - georoute
+    package_name: georoute
+    vendor: ioplane
+    homepage: https://github.com/ioplane/georoute
+    maintainer: Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com>
+    description: Country prefix feed aggregator and FRR, nftables, GoBGP and IOS XE policy-routing controller.
+    license: MIT
+    formats:
+      - deb
+      - rpm
+    bindir: /usr/local/bin
+    contents:
+      - src: deploy/systemd/georoute@.service
+        dst: /usr/lib/systemd/system/georoute@.service
+      - src: deploy/systemd/georoute@.timer
+        dst: /usr/lib/systemd/system/georoute@.timer
+      - src: deploy/systemd/georoute.env.example
+        dst: /etc/georoute/georoute.env.example
+        type: config|noreplace
+      - src: deploy/nftables/pbr.nft
+        dst: /etc/nft.d/pbr.nft.example
+        type: config|noreplace
+      - src: deploy/examples/frr-snippet.conf
+        dst: /usr/share/doc/georoute/frr-snippet.conf
+    overrides:
+      deb:
+        dependencies:
+          - systemd
+      rpm:
+        dependencies:
+          - systemd
+
+dockers_v2:
+  - id: georoute-oci
+    dockerfile: deploy/docker/Containerfile.release
+    ids:
+      - georoute
+    disable: "{{ .IsSnapshot }}"
+    images:
+      - ghcr.io/ioplane/georoute
+    tags:
+      - "v{{ .Version }}"
+      - "{{ .Version }}"
+      - "{{ if not .IsPrerelease }}latest{{ end }}"
+    platforms:
+      - linux/amd64
+      - linux/arm64
+    labels:
+      org.opencontainers.image.title: georoute
+      org.opencontainers.image.description: Country prefix feed aggregator and FRR, nftables, GoBGP and IOS XE policy-routing controller
+      org.opencontainers.image.url: https://github.com/ioplane/georoute
+      org.opencontainers.image.source: https://github.com/ioplane/georoute
+      org.opencontainers.image.vendor: ioplane
+      org.opencontainers.image.licenses: MIT
+      org.opencontainers.image.version: "{{ .Version }}"
+      org.opencontainers.image.revision: "{{ .FullCommit }}"
+      org.opencontainers.image.created: "{{ .Date }}"
+      org.opencontainers.image.base.name: scratch
+    sbom: true
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^chore:"
+      - "^ci:"
+      - "^test:"
+  groups:
+    - title: Added
+      regexp: '^.*?feat(\([[:word:]]+\))??!?:.+$'
+      order: 0
+    - title: Fixed
+      regexp: '^.*?fix(\([[:word:]]+\))??!?:.+$'
+      order: 1
+    - title: Security
+      regexp: '^.*?sec(\([[:word:]]+\))??!?:.+$'
+      order: 2
+    - title: Performance
+      regexp: '^.*?perf(\([[:word:]]+\))??!?:.+$'
+      order: 3
+    - title: Changed
+      regexp: '^.*?refactor(\([[:word:]]+\))??!?:.+$'
+      order: 4
+    - title: Documentation
+      regexp: '^.*?docs(\([[:word:]]+\))??!?:.+$'
+      order: 5
+    - title: Other
+      order: 999
+
+release:
+  github:
+    owner: ioplane
+    name: georoute
+  draft: false
+  prerelease: auto
+  make_latest: true
+  mode: keep-existing
+  replace_existing_artifacts: true

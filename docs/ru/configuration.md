@@ -1,0 +1,116 @@
+---
+owner: "@dantte-lp"
+last_reviewed: "2026-12-26"
+status: "active"
+---
+
+# Справочник конфигурации и CLI
+
+Документ описывает все флаги командной строки, переменные окружения `GEOROUTE_*`, HTTP-эндпоинты, метрики Prometheus и коды возврата `georoute`.
+
+## Приоритет параметров
+
+1. Явно переданные флаги CLI (`--<flag>=<value>`) имеют высший приоритет.
+2. Для неуказанных флагов читаются переменные `GEOROUTE_<FLAG_NAME>` (дефисы заменяются на подчёркивания, верхний регистр). Пустые значения (`""`) игнорируются, поэтому шаблоны systemd `EnvironmentFile` не затирают встроенные значения по умолчанию.
+3. Зависящие от страны имена выводятся автоматически из `--country` (`<CC>` в верхнем регистре, `<cc>` в нижнем).
+
+## Основные флаги, выбор страны, FRR и nftables
+
+| Флаг | Переменная окружения | По умолчанию | Назначение |
+|---|---|---|---|
+| `--version` | — | `false` | Вывести версию сборки и завершиться с кодом 0. |
+| `--country` | `GEOROUTE_COUNTRY` | `RU` | Двухбуквенный код ISO-3166 alpha-2 (`^[A-Za-z]{2}$`). |
+| `--source` | `GEOROUTE_SOURCE` | `ripe` | Источник префиксов: `ripe` или `ipintel`. |
+| `--feed-url` | `GEOROUTE_FEED_URL` | URL RIPE Stat для `<CC>` | HTTPS-адрес `country-resource-list` RIPE Stat. |
+| `--frr-conf` | `GEOROUTE_FRR_CONF` | `/etc/frr/frr.conf` | Путь к конфигурации FRR с маркерами блоков. |
+| `--frr-reload-mode` | `GEOROUTE_FRR_RELOAD_MODE` | `reload` | Режим применения FRR: `reload`, `incremental` или `none`. |
+| `--reload` | `GEOROUTE_RELOAD` | `true` | Применять изменения в демоне FRR при отличии блока. |
+| `--frr-reload-script` | `GEOROUTE_FRR_RELOAD_SCRIPT` | `/usr/lib/frr/frr-reload.py` | Путь к `frr-reload.py` (автоопределение `/usr/libexec/frr/frr-reload.py`). |
+| `--vtysh-binary` | `GEOROUTE_VTYSH_BINARY` | `/usr/bin/vtysh` | Путь к `vtysh` для проверки `-C` и дельт `incremental`. |
+| `--route-map` | `GEOROUTE_ROUTE_MAP` | `MARK-<CC>-EXIT` | Имя route-map в генерируемых строках `network`. |
+| `--marker-prefix` | `GEOROUTE_MARKER_PREFIX` | `<CC>-FEED` | Префикс маркеров (`! BEGIN-<STEM>-V4` / `! END-<STEM>-V4`). |
+| `--nft` | `GEOROUTE_NFT` | `true` | Атомарно заменять сеты `inet pbr` через `nft -f -`. |
+| `--nft-binary` | `GEOROUTE_NFT_BINARY` | `/usr/sbin/nft` | Путь к бинарному файлу `nft`. |
+| `--nft-set-v4` | `GEOROUTE_NFT_SET_V4` | `<cc>_v4` | Имя IPv4-сета в таблице `inet pbr` (отличается от v6). |
+| `--nft-set-v6` | `GEOROUTE_NFT_SET_V6` | `<cc>_v6` | Имя IPv6-сета в таблице `inet pbr` (отличается от v4). |
+| `--lock-file` | `GEOROUTE_LOCK_FILE` | `/run/georoute-<cc>.lock` | Путь к неблокирующему `flock(2)` для конкретного инстанса страны. |
+| `--dry-run` | `GEOROUTE_DRY_RUN` | `false` | Загрузить, проверить и агрегировать фид без записи на диск и в ядро. |
+| `--force` | `GEOROUTE_FORCE` | `false` | Принудительно применить FRR даже при совпадении `frr.conf`. |
+
+## Кэш, списки extras, IP intelligence и `bgp.tools`
+
+| Флаг | Переменная окружения | По умолчанию | Назначение |
+|---|---|---|---|
+| `--cache-file` | `GEOROUTE_CACHE_FILE` | `/var/lib/georoute/feed-<cc>.json.gz` | Gzip-кэш ответа RIPE с проверкой CRC32 для резерва при `5xx`/`408`/`429`. |
+| `--cache-max-age` | `GEOROUTE_CACHE_MAX_AGE` | `168h` (7 сут) | Предельный возраст кэша при недоступности RIPE Stat. |
+| `--extras-v4-file` | `GEOROUTE_EXTRAS_V4_FILE` | `""` | Дополнительные IPv4 CIDR оператора (`#` комментарии, <= 1 МиБ, без `/0`). |
+| `--extras-v6-file` | `GEOROUTE_EXTRAS_V6_FILE` | `""` | Дополнительные IPv6 CIDR оператора (`#` комментарии, <= 1 МиБ, без `/0`). |
+| `--ipintel-url` | `GEOROUTE_IPINTEL_URL` | `""` | Базовый HTTPS URL при `--source=ipintel`. |
+| `--ipintel-token-file` | `GEOROUTE_IPINTEL_TOKEN_FILE` | `""` | Обычный файл `0600` с bearer-токеном (перечитывается на каждом цикле). |
+| `--ipintel-ca-file` | `GEOROUTE_IPINTEL_CA_FILE` | `""` | Опциональный PEM-файл корневых сертификатов для `--source=ipintel`. |
+| `--ipintel-blocklists` | `GEOROUTE_IPINTEL_BLOCKLISTS` | `""` | Список блок-листов через запятую для вычитания из покрытия страны. |
+| `--bgptools-asns` | `GEOROUTE_BGPTOOLS_ASNS` | `""` | Номера origin ASN через запятую для сверки с таблицей `bgp.tools`. |
+| `--bgptools-user-agent` | `GEOROUTE_BGPTOOLS_USER_AGENT` | `""` | Контактный `User-Agent` (обязан содержать `@` или `https://`). |
+| `--bgptools-cache-dir` | `GEOROUTE_BGPTOOLS_CACHE_DIR` | `""` | Выделенный каталог кэша `asns.csv` (24ч) и `table.jsonl` (2ч). |
+| `--bgptools-output` | `GEOROUTE_BGPTOOLS_OUTPUT` | `""` | Файл записи найденных префиксов-кандидатов. |
+| `--bgptools-merge` | `GEOROUTE_BGPTOOLS_MERGE` | `false` | Включать кандидаты `bgp.tools` напрямую в маршрутизируемое покрытие. |
+
+## Таймауты, режим демона и наблюдаемость
+
+| Флаг | Переменная окружения | По умолчанию | Назначение |
+|---|---|---|---|
+| `--run-timeout` | `GEOROUTE_RUN_TIMEOUT` | `5m` | Бюджет времени на один цикл обновления (в oneshot и daemon режимах). |
+| `--http-timeout` | `GEOROUTE_HTTP_TIMEOUT` | `60s` | Таймаут одного HTTP-запроса к RIPE Stat и `bgp.tools`. |
+| `--frr-reload-timeout` | `GEOROUTE_FRR_RELOAD_TIMEOUT` | `3m` | Таймаут выполнения `frr-reload.py` или `vtysh -f`. |
+| `--nft-timeout` | `GEOROUTE_NFT_TIMEOUT` | `30s` | Таймаут транзакции `nft -f -`. |
+| `--retry-attempts` | `GEOROUTE_RETRY_ATTEMPTS` | `3` | Число попыток загрузки RIPE Stat перед переходом на кэш. |
+| `--retry-base-delay` | `GEOROUTE_RETRY_BASE_DELAY` | `2s` | Базовая пауза линейного повтора (`(attempt-1) * delay`). |
+| `--refresh-interval` | `GEOROUTE_REFRESH_INTERVAL` | `0` | Интервал внутреннего тикера демона (`0` — однократный запуск). |
+| `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Адрес HTTP-сервера `/live`, `/ready`, `/metrics` (рекомендуется `127.0.0.1:<port>`). |
+| `--enable-pprof` | `GEOROUTE_ENABLE_PPROF` | `false` | Включить `/debug/pprof/*` на `--http-addr` (по умолчанию выключено). |
+| `--last-success-file` | `GEOROUTE_LAST_SUCCESS_FILE` | `/var/lib/georoute/last-success-<cc>` | Маркер времени успешного цикла для пробы `/ready`. |
+| `--ready-max-age` | `GEOROUTE_READY_MAX_AGE` | `24h` | Максимальный возраст `last-success`, после которого `/ready` отдаёт `503`. |
+| `--log-format` | `GEOROUTE_LOG_FORMAT` | `text` | Формат логов в stderr: `text` или `json`. |
+| `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Уровень логирования: `debug`, `info`, `warn` или `error`. |
+
+## Целевые адаптеры, манифесты GoBGP, сравнение CIDR и Cisco IOS XE
+
+| Флаг | По умолчанию | Целевой режим | Назначение |
+|---|---|---|---|
+| `--target` | `frr` | `frr`, `file`, `gobgp-feed`, `iosxe` | Выбор целевого адаптера. |
+| `--mode` / `--target-mode` | `apply` | `frr`: `apply`; `file`/`gobgp-feed`: `render`; `iosxe`: `render\|apply` | Режим работы (проверяется fail-closed при старте). |
+| `--target-output` | `-` | цели `render` | Путь атомарной записи артефакта или `-` для stdout. |
+| `--gobgp-community` | `""` | `gobgp-feed` | Канонические BGP community `uint16:uint16` через запятую. |
+| `--gobgp-local-pref` | `""` | `gobgp-feed` | Десятичное `uint32` значение `local_pref`. |
+| `--gobgp-next-hop` | `""` | `gobgp-feed` | IPv4 или IPv6 next-hop, согласованный с `--gobgp-family`. |
+| `--gobgp-family` | `all` | `gobgp-feed` | Фильтр адресного семейства: `all`, `ipv4` или `ipv6`. |
+| `--gobgp-exclude-file` | `""` | `gobgp-feed` | Обязательный список защищённых CIDR для вычитания. |
+| `--manifest-out` | `""` | `gobgp-feed` | Путь записи подписанного манифеста RFC 8785 + HKDF-SHA-256. |
+| `--manifest-key-file` | `""` | подпись / проверка | Файл `0600` с 64 hex-символами ключа (приоритетнее `GEOROUTE_MANIFEST_KEY_HEX`). |
+| `--verify-manifest` / `--verify-feed` | `""` | офлайн-проверка | Проверить подлинность JSON-фида по манифесту и завершиться. |
+| `--diff-prev` / `--diff-next` / `--max-drop-ratio` | `""` | офлайн-сравнение | Вывести канонический JSON разности CIDR и проверить порог потерь `num/den`. |
+| `--iosxe-prefix-list` / `--iosxe-route-map` | производные | `iosxe` | Имена объектов `ip prefix-list` и `route-map` IOS XE. |
+| `--iosxe-replace-prefix-list` | `false` | `iosxe` | Добавлять `no ip prefix-list <name>` перед списком префиксов. |
+| `--iosxe-route-map-seq` / `--iosxe-route-map-deny-seq` | `10` / `9999` | `iosxe` | Номера `permit` и `deny` правил в `route-map` (`permit < deny`). |
+| `--iosxe-static-next-hop` / `--iosxe-bgp-as` | `""` | `iosxe` | Генерация `ip route` и блока `redistribute static` в BGP. |
+| `--iosxe-static-route-map` / `--iosxe-static-route-name` / `--iosxe-static-tag` | производные / `0` | `iosxe` | Имя route-map статики, имя маршрута и числовой тег. |
+| `--iosxe-vrf-leak-route-map` / `--iosxe-vrf-leak-route-map-seq` | `""` / `20` | `iosxe` | Опциональное правило `permit` для импорта маршрутов в VRF. |
+| `--iosxe-apply-max-prefixes` | `100` | `iosxe` (`apply`) | Защитный предел числа IPv4-префиксов при применении по SSH. |
+| `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` (`apply`) | Адрес, порт и пользователь SSH маршрутизатора IOS XE. |
+| `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Обязательный ключ `0600` и файл `known_hosts` для проверки ключа узла. |
+| `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | Таймаут SSH-сессии и сохранение `write memory` после пост-проверки. |
+
+## Метрики Prometheus и коды возврата
+
+При заданном `--http-addr` эндпоинт `/metrics` публикует:
+
+- `georoute_runs_total{country, result}` (`success` | `error`)
+- `georoute_fetches_total{country, source, result}` (`fresh` | `cache` | `ipintel`)
+- `georoute_nft_applies_total{country, result}`
+- `georoute_frr_reloads_total{country, result}` (`success` | `error` | `rolled_back`)
+- `georoute_skipped_overlap_total{country}`
+- `georoute_prefixes{country, family, source}` (`ripe` | `ipintel` | `extras` | `merged`)
+- `georoute_last_success_unixtime{country}` и `georoute_cache_age_seconds{country}`
+- гистограммы `georoute_fetch_duration_seconds`, `georoute_nft_apply_duration_seconds`, `georoute_frr_reload_duration_seconds`
+
+Коды возврата: `0` — успешное выполнение, `1` — ошибка выполнения или валидации, `2` — синтаксическая ошибка флагов CLI.

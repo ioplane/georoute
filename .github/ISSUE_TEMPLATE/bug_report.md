@@ -8,7 +8,7 @@ assignees: []
 
 ## Summary
 
-<!-- One sentence: what is happening and what did you expect? -->
+<!-- State in one sentence what happens and what you expected. -->
 
 ## Reproduction
 
@@ -23,33 +23,35 @@ assignees: []
 
 ## Environment
 
-- georoute version (`georoute --version`):
-- Go version (`go version`):
-- OS / kernel (`uname -a`):
+- `georoute --version`:
+- `go version`:
+- OS and kernel (`uname -a`):
 - FRR version (`vtysh -c 'show version'`):
 - nftables version (`nft --version`):
 
-## Relevant output
+## Diagnostic output
 
 <details><summary>Redacted FRR config between markers</summary>
 
+```text
+  ! BEGIN-RU-FEED-V4
+  ! END-RU-FEED-V4
 ```
-<-- ! BEGIN-RU-FEED-V4 ... ! END-RU-FEED-V4 -->
-```
+
 </details>
 
 <details><summary><code>nft list table inet pbr</code></summary>
 
+```text
+table inet pbr { ... }
 ```
 
-```
 </details>
 
-<details><summary>journal: <code>journalctl -u georoute --no-pager -n 200</code></summary>
+<details><summary><code>journalctl -u georoute@ru.service --no-pager -n 100</code></summary>
 
+```text
+...
 ```
 
-```
 </details>
-
-## Anything else worth knowing?

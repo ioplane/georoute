@@ -46,11 +46,13 @@ type ipintelPrefixItem struct {
 	Policy  string `json:"policy"`
 }
 
+//nolint:tagliatelle // External IP intelligence API wire schema uses nextCursor.
 type ipintelPrefixPage struct {
 	Next  *string             `json:"nextCursor"`
 	Items []ipintelPrefixItem `json:"items"`
 }
 
+//nolint:tagliatelle // External IP intelligence API wire schema uses nextCursor.
 type ipintelBlocklistPage struct {
 	Next  *string  `json:"nextCursor"`
 	Items []string `json:"items"`
@@ -211,7 +213,7 @@ func TestLoadCertPoolRejectsTrailingGarbageAndSymlink(t *testing.T) {
 	garbage := make([]byte, 0, len(data)+len("trailing-garbage"))
 	garbage = append(garbage, data...)
 	garbage = append(garbage, "trailing-garbage"...)
-	err = os.WriteFile(garbagePath, garbage, 0o600) //nolint:gosec // test temp dir
+	err = os.WriteFile(garbagePath, garbage, 0o600)
 	if err != nil {
 		t.Fatalf("write garbage.pem: %v", err)
 	}
@@ -232,7 +234,7 @@ func TestLoadCertPoolRejectsTrailingGarbageAndSymlink(t *testing.T) {
 
 	leadingPath := filepath.Join(dir, "leading.pem")
 	leading := append([]byte("leading-garbage\n"), data...)
-	err = os.WriteFile(leadingPath, leading, 0o600) //nolint:gosec // test temp dir
+	err = os.WriteFile(leadingPath, leading, 0o600)
 	if err != nil {
 		t.Fatalf("write leading.pem: %v", err)
 	}

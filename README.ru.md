@@ -1,198 +1,142 @@
-# georoute
+<div align="center">
+  <img src="docs/assets/logo.png" alt="GeoRoute mascot logo" width="220" />
+  <h1>GeoRoute</h1>
+  <p><strong>Контроллер страновых BGP-анонсов, policy routing на базе nftables и генератор верифицированных префиксных фидов на Go</strong></p>
+  <p><em>GeoRoute — часть экосистемы <strong>ioplane</strong>.</em></p>
+  <p>
+    <a href="https://github.com/ioplane/georoute/actions/workflows/ci.yml"><img src="https://github.com/ioplane/georoute/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/ioplane/georoute/actions/workflows/codeql.yml"><img src="https://github.com/ioplane/georoute/actions/workflows/codeql.yml/badge.svg" alt="CodeQL" /></a>
+    <a href="https://github.com/ioplane/georoute/releases/latest"><img src="https://img.shields.io/github/v/release/ioplane/georoute" alt="Latest Release" /></a>
+    <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go" alt="Go 1.27.5" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" /></a>
+  </p>
+  <p>
+    <a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <a href="docs/ru/index.md">Документация</a> · <a href="CHANGELOG.ru.md">Изменения</a>
+  </p>
+</div>
 
-> Синхронизация BGP-анонсов и nftables PBR по странам для гео-разделённых exit-нод.
+---
 
-`georoute` — небольшой Go-демон, который держит в согласии control-plane (BGP)
-и data-plane (nftables), когда вы маршрутизируете по стране назначения.
-Тянет каноничный список префиксов страны из RIPE Stat, агрегирует его до
-минимального покрывающего набора CIDR и атомарно обновляет:
+`georoute` синхронизирует плоскость управления BGP и плоскость данных Linux `nftables` на гео-разделённых пограничных узлах без засорения основной таблицы маршрутизации ядра (FIB). Из одного проверенного источника префиксов ([RIPE Stat](https://stat.ripe.net/docs/data_api) или сервиса IP intelligence поверх TLS 1.3) утилита строит точное минимальное покрытие CIDR и атомарно применяет изменения в локальный FRR + `nftables`, JSON-фиды GoBGP, текстовые списки CIDR или маршрутизаторы Cisco IOS XE.
 
-1. **FRR** — вставляет строки `network X.X.X.X/Y route-map MARK-RU-EXIT`
-   между специальными маркерами в `frr.conf` и затем триггерит
-   `frr-reload.py` *(no-op, если диф пустой)*.
-2. **nftables** — атомарно заменяет содержимое сетов `inet pbr ru_v4` и
-   `inet pbr ru_v6` одной транзакцией `nft -f -`.
+## Ключевые возможности
 
-Дефолтный target остаётся локальным FRR + nftables apply-path. Экспериментальный
-target-rendering может выдавать кандидаты prefix/policy-конфигурации для
-маршрутизаторов, включая IOS XE; route origin, протокольные сессии и forwarding
-остаются зоной ответственности целевого маршрутизатора.
+- **Разделение control plane и data plane:** анонсирует префиксы страны соседям через FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`) и перенаправляет трафик за O(log n) через interval-сеты `nftables` (`inet pbr <cc>_v4`, `<cc>_v6`) и `fwmark` policy routing.
+- **Безопасный порядок транзакций:** проверяет синтаксис кандидата FRR (`vtysh -C`) до изменения `nftables`, атомарно обновляет `nft -f -` до BGP-анонса, сериализует параллельные страны (`georoute@ru`, `georoute@uz`) через `.georoute-frr.lock` и поддерживает инкрементальные дельты `vtysh -f`.
+- **Fail-closed защита входных данных:** отклоняет пустые фиды, маршруты по умолчанию `/0`, неканонические маски, символьные ссылки (`O_NOFOLLOW`) и превышение лимитов памяти; при временных сбоях (`5xx`, `408`, `429`) использует проверенный по CRC32 gzip-кэш.
+- **Аутентифицированные целевые артефакты:** формирует детерминированные JSON-фиды GoBGP с криптографическим манифестом RFC 8785 JCS + HKDF-SHA-256, вычисляет точную разность наборов CIDR (`--max-drop-ratio`) и генерирует конфигурации Cisco IOS XE с проверкой `known_hosts` по SSH.
+- **Наблюдаемость в эксплуатации:** поддерживает режим демона (`--refresh-interval`) и локальный HTTP-сервер (`--http-addr`) с эндпоинтами `/live`, `/ready`, `/metrics` (Prometheus) и корреляцией циклов по `run_id` в JSON-логах.
 
-Отдельное `ip rule fwmark 0x201 lookup 100` + выделенная таблица 100
-заставляют совпавший трафик выходить через локальный uplink, а не через
-дефолтный маршрут от BGP-пира. Главная FIB остаётся компактной (никаких
-8 000+ статических маршрутов), а BGP продолжает анонсировать страновые
-префиксы партнёру, чтобы тот завернул соответствующий трафик в этот узел.
+## Схема работы
 
-## Почему не статические маршруты
+```mermaid
+flowchart TD
+    Source["Источник префиксов (RIPE Stat HTTPS или TLS 1.3 IP Intelligence)"] --> Validate["Строгий разбор, защита от /0, extras и вычитание блок-листов"]
+    Validate --> Cover["Точное минимальное покрытие CIDR (IPv4 + IPv6)"]
+    Cover --> Target{"--target"}
+    Target -->|"frr (по умолчанию)"| Stage["Проверка синтаксиса vtysh -C (.georoute-frr.lock)"]
+    Stage --> Nft["Атомарная замена сетов nft -f - (inet pbr <cc>_v4 / <cc>_v6)"]
+    Nft --> FRR["Атомарная запись frr.conf + frr-reload.py или дельта vtysh"]
+    Target -->|"gobgp-feed"| GoBGP["Детерминированный JSON-фид + манифест RFC 8785 HMAC"]
+    Target -->|"iosxe"| IOSXE["Кандидат Cisco IOS XE или применение по SSH с пост-проверкой"]
+    Target -->|"file"| FileOut["Канонический текстовый список префиксов"]
+```
 
-Static-route + `redistribute static` — очевидный подход, но он засоряет
-основной FIB тысячами записей и смешивает «вот путь для данных» с «вот
-что я хочу, чтобы узнали пиры». `georoute` строго разводит эти два:
+## Установка
 
-| Что | Чем |
-|---|---|
-| Анонсить префиксы BGP-пирам | FRR `network X` + `no bgp network import-check` |
-| Форвардить локально-порождённые пакеты | nftables interval-set + `fwmark` + policy routing |
-| Форвардить транзитные пакеты | то же — chain цепляется и за `prerouting`, и за `output` |
-| Пережить отказ BGP | локальный kernel-маршрут в выделенной таблице независим |
+### Готовые сборки, пакеты и OCI-образы
 
-nftables interval-set индексирован деревом (O(log n) на lookup), так что
-стоимость data-plane постоянна вне зависимости от размера фида.
+Архивы `.tar.gz`, пакеты `.deb` и `.rpm`, контрольные суммы `SHA256SUMS` и SBOM (CycloneDX и SPDX) публикуются в [GitHub Releases](https://github.com/ioplane/georoute/releases/latest). Мультиархитектурный образ (`linux/amd64`, `linux/arm64`) доступен в GHCR:
 
-## Статус
+```bash
+docker pull ghcr.io/ioplane/georoute:latest
+```
 
-**`v2.1.0` — стабилен, наблюдаемость + опциональный daemon-режим.**
+### Сборка из исходного кода
 
-Ядро: multi-country, шаблонная systemd-юнит-инстанс на ISO-код.
-Обратно совместим с v2.0 / v1: каждый новый флаг по умолчанию
-выставлен в pre-existing значение — `.env` переписывать не нужно.
-
-Разворачивается операторской Ansible-ролью как long-lived daemon
-с `/metrics` на localhost.
-
-С v2.0:
-- 8 новых операторских флагов покрывают всё, что раньше было
-  hard-coded (таймауты, пути к утилитам, число попыток ретрая).
-- `--refresh-interval=N` включает daemon-режим: long-lived
-  `Type=simple` юнит, внутренний тикер, паркуется на SIGTERM.
-  Systemd-таймер в этом режиме не используется.
-- `/metrics` добавил `georoute_skipped_overlap_total` —
-  диагностика длительных циклов.
-- Sync HTTP bind: при ошибке `--http-addr` процесс выходит с
-  кодом 1, а не паркуется в `goroutine`-leak.
-- Per-cycle `run_id` в daemon-логах.
-
-Подробности в [`CHANGELOG.ru.md`](CHANGELOG.ru.md).
+```bash
+make build
+sudo make install
+sudo make install-systemd INSTANCE=ru
+```
 
 ## Быстрый старт
 
-Сборка (нужен Go ≥ 1.26):
+1. **Проверочный прогон без записи на диск (`--dry-run`):**
+
+   ```bash
+   georoute --country=UZ --dry-run
+   ```
+
+2. **Периодическая синхронизация через шаблон systemd** (`/etc/georoute/ru.env` достаточно одной строки `GEOROUTE_COUNTRY=RU`):
+
+   ```bash
+   sudo install -d -m 0750 /etc/georoute
+   sudo cp deploy/systemd/georoute.env.example /etc/georoute/ru.env
+   sudo systemctl enable --now georoute@ru.timer
+   ```
+
+3. **Генерация и подпись фида GoBGP** с вычитанием защищённых префиксов:
+
+   ```bash
+   georoute \
+     --country=UZ \
+     --target=gobgp-feed \
+     --mode=render \
+     --gobgp-community=64512:201,64512:202 \
+     --gobgp-local-pref=200 \
+     --gobgp-next-hop=192.0.2.1 \
+     --gobgp-exclude-file=/etc/georoute/protected.txt \
+     --target-output=/var/lib/georoute/uz-feed.json \
+     --manifest-out=/var/lib/georoute/uz-feed.manifest \
+     --manifest-key-file=/etc/georoute/manifest.key
+   ```
+
+4. **Проверка подписи фида и контроль доли удаляемых адресов:**
+
+   ```bash
+   georoute --verify-manifest=/var/lib/georoute/uz-feed.manifest --verify-feed=/var/lib/georoute/uz-feed.json --manifest-key-file=/etc/georoute/manifest.key
+   georoute --diff-prev=prev-v4.txt --diff-next=next-v4.txt --max-drop-ratio=1/10
+   ```
+
+5. **Генерация кандидата Cisco IOS XE:**
+
+   ```bash
+   georoute \
+     --country=RU \
+     --target=iosxe \
+     --mode=render \
+     --iosxe-replace-prefix-list \
+     --iosxe-route-map=RM-RU-GEOROUTE-OUT \
+     --iosxe-route-map-seq=20 \
+     --iosxe-static-next-hop=192.0.2.1 \
+     --iosxe-bgp-as=65536 \
+     --target-output=iosxe-ru.cfg
+   ```
+
+## Проверка качества в контейнере
+
+Форматирование, статический анализ (`golangci-lint` v2.16.0 на максимальном профиле), политики репозитория (`cmd/repoquality`), проверка уязвимостей (`govulncheck`) и тесты с `-race` и `goleak` запускаются в контейнере:
 
 ```bash
-make build              # собирает ./georoute
-make install            # ставит в /usr/local/bin/georoute
-make install-systemd    # ставит service + timer в /etc/systemd/system
-```
-
-Однократный запуск (идемпотентный, FRR не трогает если ничего не изменилось):
-
-```bash
-georoute
-```
-
-Dry-run (тянет и агрегирует, печатает сэмпл, ничего не пишет):
-
-```bash
-georoute --dry-run
-```
-
-Принудительная запись/reload, даже если хеши блоков BGP не поменялись:
-
-```bash
-georoute --force
-```
-
-Фид для инжектора GoBGP поддерживает только режим `render`.
-
-```console
-georoute --country=UZ --target=gobgp-feed --target-mode=render --gobgp-community=64512:201 --gobgp-local-pref=100 --gobgp-next-hop=192.0.2.1 --gobgp-exclude-file=protected.txt --target-output=uz.json
-```
-
-Обязательны все четыре параметра GoBGP. Укажите сети PL-PROTECTED и
-PL-CORP-EDGE по одной на строку в обычном файле до 1 МиБ. Допустимы
-комментарии `#`. Пустой список, символьная ссылка, неверный CIDR или
-пустой результат прерывают запись. Файл JSON заменяется атомарно.
-Без `--target-output` результат поступает в stdout.
-SHA-256 охватывает минимальное покрытие после вычитания, сначала IPv4,
-затем IPv6, с LF между строками. Для воспроизводимого времени UTC задайте
-`SOURCE_DATE_EPOCH` в секундах Unix.
-
-Другие варианты вывода вне FRR:
-
-```bash
-georoute --country=RU --target=file --mode=render --target-output=ru-prefixes.txt
-georoute --country=RU --target=iosxe --mode=render --target-output=iosxe-ru.cfg
-georoute --country=RU --target=iosxe --mode=render --iosxe-replace-prefix-list --target-output=iosxe-ru.cfg
-georoute --country=RU --target=iosxe --mode=render --iosxe-replace-prefix-list --iosxe-route-map=RM-RU-GEOROUTE-OUT --iosxe-route-map-seq=20 --target-output=iosxe-ru-c8000v.cfg
-georoute --country=RU --target=iosxe --mode=render --iosxe-replace-prefix-list --iosxe-route-map=RM-RU-GEOROUTE-OUT --iosxe-route-map-seq=20 --iosxe-static-next-hop=198.51.100.25 --iosxe-bgp-as=64512 --iosxe-vrf-leak-route-map=RM-GLOBAL-TO-TRANSIT --iosxe-vrf-leak-route-map-seq=20 --target-output=iosxe-ru-c8000v-static-origin.cfg
-```
-
-Для C8000V используйте `--iosxe-replace-prefix-list`, если сгенерированный
-кандидат является авторитетным состоянием объекта. Режим удаляет устаревшие
-IOS XE prefix-list entries перед созданием актуального списка из feed.
-`--iosxe-route-map-seq` позволяет добавить созданный prefix-list в существующий
-route-map без замены текущей sequence. Для origin маршрутов на C8000V
-используйте `--iosxe-static-next-hop` и `--iosxe-bgp-as`: renderer создаёт
-static routes и stanza `redistribute static route-map`. Если generated global
-BGP prefixes должны попасть в service VRF, используйте
-`--iosxe-vrf-leak-route-map`.
-
-Контейнерная разработка через Podman:
-
-```bash
-make podman-build
-make podman-test
 make podman-ci
-```
-
-Полный список флагов — в [docs/CONFIGURATION.ru.md](docs/CONFIGURATION.ru.md);
-остальное по инфраструктуре (nftables-каркас, `ip rule`, FRR-маркеры) —
-в [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
-
-## Модель работы
-
-```
-                   RIPE Stat (HTTPS)
-                         │
-                         ▼
-                    ┌──────────┐
-                    │ georoute │  ── триггерится таймером, OnUnitActiveSec=12h
-                    └──────────┘
-                       │      │
-              ┌────────┘      └─────────┐
-              ▼                          ▼
-     ┌─────────────────┐         ┌──────────────────┐
-     │  /etc/frr/      │         │  nft set         │
-     │  frr.conf       │         │  inet pbr ru_v4  │
-     │  (маркеры)      │         │  inet pbr ru_v6  │
-     └─────────────────┘         └──────────────────┘
-              │                          │
-              ▼                          ▼
-     frr-reload.py             ядро (data plane)
-              │                          │
-              ▼                          ▼
-     BGP UPDATE пиру           mark 0x201 → table 100
-                                         │
-                                         ▼
-                              default через локальный uplink
-```
-
-## Структура репозитория
-
-```
-.
-├── main.go               # всё содержимое утилиты, осознанно один файл
-├── go.mod
-├── Makefile
-├── deploy/
-│   ├── systemd/          # service + timer
-│   ├── nftables/         # каркас для `inet pbr`
-│   └── examples/         # сниппет frr.conf с маркерами
-├── docs/
-│   ├── ARCHITECTURE.md   # control vs. data plane, почему nftables+PBR
-│   ├── DEPLOYMENT.md     # системные пререквизиты, ip rule, table 100, timer
-│   ├── CONFIGURATION.md  # каждый флаг, маркер, exit code
-│   └── RUNBOOK.md        # day-2: ротация ключей, восстановление после дрейфа
-└── .github/              # CI, шаблоны issues, dependabot
 ```
 
 ## Документация
 
-- 🇬🇧 English (источник правды): см. файлы выше.
-- 🇷🇺 Русский (канонический перевод): теми же именами с суффиксом `.ru.md`
-  (например, [README.md](README.md)).
+| Раздел | Русский | English |
+|---|---|---|
+| Карта документации | [docs/ru/index.md](docs/ru/index.md) | [docs/en/index.md](docs/en/index.md) |
+| Архитектура и порядок транзакций | [docs/ru/architecture/overview.md](docs/ru/architecture/overview.md) | [docs/en/architecture/overview.md](docs/en/architecture/overview.md) |
+| Справочник флагов и переменных | [docs/ru/configuration.md](docs/ru/configuration.md) | [docs/en/configuration.md](docs/en/configuration.md) |
+| Руководство по развёртыванию | [docs/ru/deployment.md](docs/ru/deployment.md) | [docs/en/deployment.md](docs/en/deployment.md) |
+| Эксплуатационный регламент (Runbook) | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) |
+| Клиент IP intelligence (TLS 1.3) | [docs/ru/ipintel-client.md](docs/ru/ipintel-client.md) | [docs/en/ipintel-client.md](docs/en/ipintel-client.md) |
+| Подпись манифестов и сравнение CIDR | [docs/ru/manifest-and-diff.md](docs/ru/manifest-and-diff.md) | [docs/en/manifest-and-diff.md](docs/en/manifest-and-diff.md) |
+| Модель угроз безопасности | [docs/ru/security/threat-model.md](docs/ru/security/threat-model.md) | [docs/en/security/threat-model.md](docs/en/security/threat-model.md) |
+| Стандарты именования и стиля Go | [docs/ru/standards/naming.md](docs/ru/standards/naming.md) | [docs/en/standards/naming.md](docs/en/standards/naming.md) |
+| Архитектурные решения (ADR) | [docs/ru/adr/](docs/ru/adr/) | [docs/en/adr/](docs/en/adr/) |
 
 ## Лицензия
 
-Proprietary. См. [LICENSE](LICENSE).
+Проект распространяется под лицензией [MIT](LICENSE).

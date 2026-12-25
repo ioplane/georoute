@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"errors"
 	"io"
 	"net/http"
@@ -13,24 +15,22 @@ import (
 )
 
 const (
-	testPrefix1 = "1.2.3.0/24"
-	testPrefix2 = "1.2.4.0/24"
+	testPrefix1 = "192.0.2.0/24"
+	testPrefix2 = "198.51.100.0/24"
 )
 
-// minimalRipeBody is a syntactically-valid RIPE Stat response with two
-// prefixes — enough to verify the fetch+cache+aggregate pipeline.
+// minimalRipeBody is a syntactically valid RIPE Stat response using RFC 5737 /
+// RFC 3849 documentation prefixes.
 const minimalRipeBody = `{
   "status": "ok",
   "data": {
     "resources": {
-      "ipv4": ["1.2.3.0/24", "1.2.4.0/24"],
+      "ipv4": ["192.0.2.0/24", "198.51.100.0/24"],
       "ipv6": ["2001:db8::/32"]
     }
   }
 }`
 
-// TestCache_RoundTrip — write a cache file from a known RIPE response,
-// read it back, verify the contents survive the gzip+JSON serialization.
 func TestCache_RoundTrip(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -52,15 +52,11 @@ func TestCache_RoundTrip(t *testing.T) {
 	if got.Status != "ok" || len(got.Data.Resources.IPv4) != 1 || got.Data.Resources.IPv4[0] != testPrefix1 {
 		t.Errorf("roundtrip lost data: %+v", got)
 	}
-	// Just-written cache should be near-zero age.
 	if age > 5*time.Second {
 		t.Errorf("age too large for fresh cache: %v", age)
 	}
 }
 
-// TestCache_StaleRefusal — cache older than the operator-configured max
-// age must be refused with errCacheStale so the operator gets visibility
-// instead of silent stale-state propagation.
 func TestCache_StaleRefusal(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -73,7 +69,6 @@ func TestCache_StaleRefusal(t *testing.T) {
 		t.Fatalf("writeCachedFeed: %v", err)
 	}
 
-	// Backdate by setting mtime to 14 days ago, then read with 7-day max.
 	old := time.Now().Add(-14 * 24 * time.Hour)
 	err = os.Chtimes(path, old, old)
 	if err != nil {
@@ -86,9 +81,7 @@ func TestCache_StaleRefusal(t *testing.T) {
 	}
 }
 
-// TestCache_CorruptRefusal — a corrupt cache file must return an error
-// rather than silently producing empty data downstream.
-func TestCache_CorruptRefusal(t *testing.T) {
+func TestCache_CorruptAndSymlinkRefusal(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "feed-ru.json.gz")
@@ -99,17 +92,40 @@ func TestCache_CorruptRefusal(t *testing.T) {
 	}
 
 	_, _, err = readCachedFeed(path, time.Hour)
-	if err == nil {
-		t.Fatal("expected error on corrupt cache, got nil")
+	if err == nil || errors.Is(err, errCacheStale) {
+		t.Fatalf("expected non-stale error on corrupt cache, got %v", err)
 	}
-	// Must not be the stale sentinel — that would mask the corruption.
-	if errors.Is(err, errCacheStale) {
-		t.Errorf("corrupt cache mis-tagged as stale: %v", err)
+
+	// Corrupt gzip CRC32 trailer must fail closed.
+	var gzBuf bytes.Buffer
+	gz := gzip.NewWriter(&gzBuf)
+	_, _ = gz.Write([]byte(minimalRipeBody))
+	_ = gz.Close()
+	rawGz := gzBuf.Bytes()
+	rawGz[len(rawGz)-5] ^= 0xff // flip CRC32 byte in gzip trailer
+	if err := os.WriteFile(path, rawGz, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readCachedFeed(path, time.Hour); err == nil {
+		t.Fatal("accepted cache file with corrupted gzip CRC32 trailer")
+	}
+
+	// Symlink cache path must be rejected (O_NOFOLLOW).
+	realCache := filepath.Join(dir, "real.json.gz")
+	seed := &ripeResp{Status: "ok"}
+	seed.Data.Resources.IPv4 = []string{testPrefix1}
+	if err := writeCachedFeed(realCache, seed); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "symlink.json.gz")
+	if err := os.Symlink(realCache, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readCachedFeed(linkPath, time.Hour); err == nil {
+		t.Fatal("accepted symlinked cache file")
 	}
 }
 
-// TestCache_MissingFile — readCachedFeed must distinguish "no cache yet"
-// from real errors so first-run callers can proceed without complaint.
 func TestCache_MissingFile(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -121,8 +137,6 @@ func TestCache_MissingFile(t *testing.T) {
 	}
 }
 
-// TestFetchWithCache_FreshSuccess — happy path: RIPE returns 200, cache
-// is written, downstream gets the freshly-fetched feed.
 func TestFetchWithCache_FreshSuccess(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -144,50 +158,41 @@ func TestFetchWithCache_FreshSuccess(t *testing.T) {
 	if len(resp.Data.Resources.IPv4) != 2 {
 		t.Errorf("expected 2 v4 prefixes, got %d", len(resp.Data.Resources.IPv4))
 	}
-
-	// Cache should have been written.
-	_, err = os.Stat(path)
-	if err != nil {
+	if _, err := os.Stat(path); err != nil {
 		t.Errorf("cache not written: %v", err)
 	}
 }
 
-// TestFetchWithCache_5xxFallsBackToCache — RIPE returns 503 and the
-// retry pipeline exhausts; if a fresh cache exists, downstream gets it
-// with source=cache instead of an error.
-func TestFetchWithCache_5xxFallsBackToCache(t *testing.T) {
+func TestFetchWithCache_5xxAnd429FallBackToCache(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "upstream busy", http.StatusServiceUnavailable)
-	}))
-	t.Cleanup(srv.Close)
+	for _, code := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusRequestTimeout} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "upstream transient failure", code)
+		}))
+		t.Cleanup(srv.Close)
 
-	dir := t.TempDir()
-	path := filepath.Join(dir, "feed-ru.json.gz")
+		dir := t.TempDir()
+		path := filepath.Join(dir, "feed-ru.json.gz")
 
-	// Seed a cache.
-	seed := &ripeResp{Status: "ok"}
-	seed.Data.Resources.IPv4 = []string{prefix10v24}
-	err := writeCachedFeed(path, seed)
-	if err != nil {
-		t.Fatalf("seed cache: %v", err)
-	}
+		seed := &ripeResp{Status: "ok"}
+		seed.Data.Resources.IPv4 = []string{prefix10v24}
+		if err := writeCachedFeed(path, seed); err != nil {
+			t.Fatalf("seed cache: %v", err)
+		}
 
-	resp, source, err := fetchWithCache(t.Context(), srv.URL, path, time.Hour, 1, 10*time.Millisecond, 5*time.Second)
-	if err != nil {
-		t.Fatalf("fetchWithCache: %v", err)
-	}
-	if source != feedSourceCache {
-		t.Errorf("expected cache source, got %v", source)
-	}
-	if len(resp.Data.Resources.IPv4) != 1 || resp.Data.Resources.IPv4[0] != prefix10v24 {
-		t.Errorf("unexpected cache payload: %+v", resp.Data.Resources)
+		resp, source, err := fetchWithCache(t.Context(), srv.URL, path, time.Hour, 2, 5*time.Millisecond, 2*time.Second)
+		if err != nil {
+			t.Fatalf("HTTP %d fetchWithCache: %v", code, err)
+		}
+		if source != feedSourceCache {
+			t.Errorf("HTTP %d expected cache source, got %v", code, source)
+		}
+		if len(resp.Data.Resources.IPv4) != 1 || resp.Data.Resources.IPv4[0] != prefix10v24 {
+			t.Errorf("HTTP %d unexpected cache payload: %+v", code, resp.Data.Resources)
+		}
 	}
 }
 
-// TestFetchWithCache_4xxDoesNotFallBack — operator-error responses
-// (400/404/etc) should bubble up. Falling back to cache would mask the
-// real bug.
 func TestFetchWithCache_4xxDoesNotFallBack(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -198,15 +203,13 @@ func TestFetchWithCache_4xxDoesNotFallBack(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "feed-ru.json.gz")
 
-	// Cache present but should be ignored on 4xx.
 	seed := &ripeResp{Status: "ok"}
 	seed.Data.Resources.IPv4 = []string{prefix10v24}
-	err := writeCachedFeed(path, seed)
-	if err != nil {
+	if err := writeCachedFeed(path, seed); err != nil {
 		t.Fatalf("seed cache: %v", err)
 	}
 
-	_, _, err = fetchWithCache(t.Context(), srv.URL, path, time.Hour, 1, 10*time.Millisecond, 5*time.Second)
+	_, _, err := fetchWithCache(t.Context(), srv.URL, path, time.Hour, 1, 10*time.Millisecond, 5*time.Second)
 	if err == nil {
 		t.Fatal("expected error on 4xx, got nil")
 	}
@@ -215,9 +218,6 @@ func TestFetchWithCache_4xxDoesNotFallBack(t *testing.T) {
 	}
 }
 
-// TestFetchWithCache_5xxWithStaleCache — RIPE 5xx + cache too old =
-// hard error. We refuse to push stale data forever; operator should be
-// alerted.
 func TestFetchWithCache_5xxWithStaleCache(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -230,17 +230,15 @@ func TestFetchWithCache_5xxWithStaleCache(t *testing.T) {
 
 	seed := &ripeResp{Status: "ok"}
 	seed.Data.Resources.IPv4 = []string{prefix10v24}
-	err := writeCachedFeed(path, seed)
-	if err != nil {
+	if err := writeCachedFeed(path, seed); err != nil {
 		t.Fatalf("seed cache: %v", err)
 	}
 	old := time.Now().Add(-14 * 24 * time.Hour)
-	err = os.Chtimes(path, old, old)
-	if err != nil {
+	if err := os.Chtimes(path, old, old); err != nil {
 		t.Fatalf("chtimes: %v", err)
 	}
 
-	_, _, err = fetchWithCache(t.Context(), srv.URL, path, 7*24*time.Hour, 1, 10*time.Millisecond, 5*time.Second)
+	_, _, err := fetchWithCache(t.Context(), srv.URL, path, 7*24*time.Hour, 1, 10*time.Millisecond, 5*time.Second)
 	if err == nil {
 		t.Fatal("expected error when fetch fails and cache is stale, got nil")
 	}

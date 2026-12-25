@@ -23,10 +23,10 @@ import (
 )
 
 const (
-	sourceRIPE    = "ripe"
-	sourceIPIntel = "ipintel"
-
-	maxCAFileBytes = 1 << 20
+	sourceRIPE             = "ripe"
+	sourceIPIntel          = "ipintel"
+	maxCAFileBytes         = 1 << 20
+	boundaryCandidateCount = 4
 )
 
 var (
@@ -53,6 +53,7 @@ func validateCountry(country string) error {
 	if !asciiCountryPattern.MatchString(country) {
 		return fmt.Errorf("%w: %q (must match ^[A-Za-z]{2}$)", errInvalidCountry, country)
 	}
+
 	return nil
 }
 
@@ -62,6 +63,7 @@ func validateSourceFlags(f cliFlags) error {
 		if f.ipintelURL != "" || f.ipintelTokenFile != "" || f.ipintelCAFile != "" || f.ipintelBlocklists != "" {
 			return fmt.Errorf("%w: --ipintel-* flags require --source=%s", errInvalidIPIntel, sourceIPIntel)
 		}
+
 		return nil
 	case sourceIPIntel:
 		if f.ipintelURL == "" {
@@ -71,6 +73,7 @@ func validateSourceFlags(f cliFlags) error {
 			return fmt.Errorf("%w: --ipintel-token-file is required", errInvalidIPIntel)
 		}
 		_, err := parseBlocklistNames(f.ipintelBlocklists)
+
 		return err
 	default:
 		return fmt.Errorf("%w: %q (want %s or %s)", errInvalidSource, f.source, sourceRIPE, sourceIPIntel)
@@ -94,15 +97,26 @@ func parseBlocklistNames(raw string) ([]string, error) {
 		seen[name] = struct{}{}
 		out = append(out, name)
 	}
+
 	return out, nil
 }
 
 func loadCertPool(path string) (*x509.CertPool, error) {
+	data, err := readCABundleBytes(path)
+	if err != nil {
+		return nil, err
+	}
+
+	return parseStrictPEMCertPool(data, path)
+}
+
+func readCABundleBytes(path string) ([]byte, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, fmt.Errorf("%w: open %s: %w", errInvalidCAFile, path, err)
 	}
-	defer func() { _ = file.Close() }() // fail-silent-ok: read-only descriptor
+	defer closeBestEffort(file)
+
 	info, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("%w: stat %s: %w", errInvalidCAFile, path, err)
@@ -117,6 +131,11 @@ func loadCertPool(path string) (*x509.CertPool, error) {
 	if int64(len(data)) > maxCAFileBytes {
 		return nil, fmt.Errorf("%w: %s exceeds %d bytes", errInvalidCAFile, path, maxCAFileBytes)
 	}
+
+	return data, nil
+}
+
+func parseStrictPEMCertPool(data []byte, path string) (*x509.CertPool, error) {
 	pool := x509.NewCertPool()
 	rest := data
 	count := 0
@@ -146,12 +165,12 @@ func loadCertPool(path string) (*x509.CertPool, error) {
 	if count == 0 {
 		return nil, fmt.Errorf("%w: no certificates in %s", errInvalidCAFile, path)
 	}
+
 	return pool, nil
 }
 
 // fetchIPIntel loads the bearer token inside the per-cycle call so daemon ticks
-// pick up rotated files without a restart. tok.Zero() erases the shared token
-// buffer on return; Go HTTP Authorization header strings remain until GC.
+// pick up rotated files without a restart.
 func fetchIPIntel(ctx context.Context, f cliFlags) (ipintelSnapshot, error) {
 	var snap ipintelSnapshot
 	blocklists, err := parseBlocklistNames(f.ipintelBlocklists)
@@ -181,7 +200,17 @@ func fetchIPIntel(ctx context.Context, f cliFlags) (ipintelSnapshot, error) {
 	}
 	defer client.Close()
 
-	prefixes, err := client.FetchPrefixes(ctx, strings.ToUpper(f.country))
+	return fetchIPIntelData(ctx, client, strings.ToUpper(f.country), blocklists)
+}
+
+func fetchIPIntelData(
+	ctx context.Context,
+	client *ipintel.Client,
+	country string,
+	blocklists []string,
+) (ipintelSnapshot, error) {
+	var snap ipintelSnapshot
+	prefixes, err := client.FetchPrefixes(ctx, country)
 	if err != nil {
 		return snap, fmt.Errorf("fetch prefixes: %w", err)
 	}
@@ -208,6 +237,7 @@ func fetchIPIntel(ctx context.Context, f cliFlags) (ipintelSnapshot, error) {
 		snap.blocksV4 = append(snap.blocksV4, blV4...)
 		snap.blocksV6 = append(snap.blocksV6, blV6...)
 	}
+
 	return snap, nil
 }
 
@@ -226,6 +256,7 @@ func partitionIPIntelPrefixes(ps []netip.Prefix, rejectDefaultRoute bool) ([]net
 			v6 = append(v6, p)
 		}
 	}
+
 	return v4, v6, nil
 }
 
@@ -238,6 +269,7 @@ func rejectZeroLengthPrefixes(ps []netip.Prefix, label string) error {
 			return fmt.Errorf("%w: %s: default route %s is forbidden", errInvalidPrefix, label, p)
 		}
 	}
+
 	return nil
 }
 
@@ -267,12 +299,15 @@ func subtractAndVerifyFamily(src, blocks []netip.Prefix) ([]netip.Prefix, error)
 	if err != nil {
 		return nil, err
 	}
+
 	return out, nil
 }
 
 func validateSameFamily(a, b []netip.Prefix) error {
-	var hasFamily bool
-	var wantV4 bool
+	var (
+		hasFamily bool
+		wantV4    bool
+	)
 	for _, group := range [][]netip.Prefix{a, b} {
 		for _, p := range group {
 			if !p.IsValid() || p != p.Masked() || p.Addr().Is4In6() {
@@ -286,6 +321,7 @@ func validateSameFamily(a, b []netip.Prefix) error {
 			}
 		}
 	}
+
 	return nil
 }
 
@@ -301,6 +337,7 @@ func verifyDifferenceOracle(src, blocks, out []netip.Prefix) error {
 			}
 		}
 	}
+
 	return nil
 }
 
@@ -308,7 +345,7 @@ func verifyPrefixBoundaries(src, blocks, out []netip.Prefix, p netip.Prefix) err
 	is4 := p.Addr().Is4()
 	first := p.Addr()
 	last := lastAddr(p)
-	candidates := [4]netip.Addr{first, last, first.Prev(), last.Next()}
+	candidates := [boundaryCandidateCount]netip.Addr{first, last, first.Prev(), last.Next()}
 	for _, addr := range candidates {
 		if !addr.IsValid() || addr.Is4() != is4 {
 			continue
@@ -319,14 +356,15 @@ func verifyPrefixBoundaries(src, blocks, out []netip.Prefix, p netip.Prefix) err
 			return fmt.Errorf("%w: %s (got=%t want=%t)", errOracleMismatch, addr, got, want)
 		}
 	}
+
 	return nil
 }
 
-// containsAddrSorted requires ps to be sorted and disjoint (cover.Aggregate output).
 func containsAddrSorted(ps []netip.Prefix, addr netip.Addr) bool {
 	idx := sort.Search(len(ps), func(i int) bool {
 		return lastAddr(ps[i]).Compare(addr) >= 0
 	})
+
 	return idx < len(ps) && ps[idx].Contains(addr)
 }
 
@@ -353,68 +391,65 @@ func runIPIntel(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics
 		slog.String("source", sourceIPIntel),
 		slog.Duration("duration", time.Since(fetchStart)))
 
-	extrasV4, err := loadExtras(f.extrasV4File, extrasFamilyV4)
+	v4Agg, v6Agg, extrasV4Count, extrasV6Count, err := buildIPIntelAggregates(ctx, f, logger, snap)
 	if err != nil {
-		return fmt.Errorf("load extras v4: %w", err)
-	}
-	extrasV6, err := loadExtras(f.extrasV6File, extrasFamilyV6)
-	if err != nil {
-		return fmt.Errorf("load extras v6: %w", err)
-	}
-	if f.extrasV4File != "" {
-		logger.Info("extras loaded", slog.String("family", "v4"), slog.Int("count", len(extrasV4)), slog.String("file", f.extrasV4File))
-	}
-	if f.extrasV6File != "" {
-		logger.Info("extras loaded", slog.String("family", "v6"), slog.Int("count", len(extrasV6)), slog.String("file", f.extrasV6File))
+		return err
 	}
 
+	if m != nil {
+		m.setPrefixCount("v4", sourceIPIntel, len(snap.v4))
+		m.setPrefixCount("v6", sourceIPIntel, len(snap.v6))
+		m.setPrefixCount("v4", "extras", extrasV4Count)
+		m.setPrefixCount("v6", "extras", extrasV6Count)
+		m.setPrefixCount("v4", "merged", len(v4Agg))
+		m.setPrefixCount("v6", "merged", len(v6Agg))
+	}
+
+	return dispatchTarget(ctx, f, logger, m, v4Agg, v6Agg)
+}
+
+func buildIPIntelAggregates(
+	ctx context.Context,
+	f cliFlags,
+	logger *slog.Logger,
+	snap ipintelSnapshot,
+) ([]netip.Prefix, []netip.Prefix, int, int, error) {
+	extrasV4, extrasV6, err := loadAndLogExtras(f, logger)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
 	candidates, err := bgpToolsExtras(ctx, f, snap.v4, snap.v6)
 	if err != nil {
-		return fmt.Errorf("bgp.tools: %w", err)
+		return nil, nil, 0, 0, fmt.Errorf("bgp.tools: %w", err)
 	}
 	extrasV4, extrasV6 = appendCandidates(extrasV4, extrasV6, candidates)
 
 	err = rejectZeroLengthPrefixes(extrasV4, "extras v4")
 	if err != nil {
-		return err
+		return nil, nil, 0, 0, err
 	}
 	err = rejectZeroLengthPrefixes(extrasV6, "extras v6")
 	if err != nil {
-		return err
+		return nil, nil, 0, 0, err
 	}
 
 	v4Agg, err := subtractAndVerifyFamily(append(slices.Clone(snap.v4), extrasV4...), snap.blocksV4)
 	if err != nil {
-		return fmt.Errorf("subtract v4: %w", err)
+		return nil, nil, 0, 0, fmt.Errorf("subtract v4: %w", err)
 	}
 	v6Agg, err := subtractAndVerifyFamily(append(slices.Clone(snap.v6), extrasV6...), snap.blocksV6)
 	if err != nil {
-		return fmt.Errorf("subtract v6: %w", err)
+		return nil, nil, 0, 0, fmt.Errorf("subtract v6: %w", err)
 	}
 	if len(v4Agg)+len(v6Agg) == 0 {
-		return errEmptyFeed
+		return nil, nil, 0, 0, errEmptyFeed
 	}
 	if f.target != targetFRR && f.target != targetGoBGPFeed && len(v4Agg) == 0 {
-		return errEmptyFeed
+		return nil, nil, 0, 0, errEmptyFeed
 	}
 	logger.Info("aggregated",
 		slog.Int("v4_count", len(v4Agg)),
 		slog.Int("v6_count", len(v6Agg)))
 
-	if m != nil {
-		m.setPrefixCount("v4", sourceIPIntel, len(snap.v4))
-		m.setPrefixCount("v6", sourceIPIntel, len(snap.v6))
-		m.setPrefixCount("v4", "extras", len(extrasV4))
-		m.setPrefixCount("v6", "extras", len(extrasV6))
-		m.setPrefixCount("v4", "merged", len(v4Agg))
-		m.setPrefixCount("v6", "merged", len(v6Agg))
-	}
-
-	if f.target != targetFRR {
-		if f.target == targetGoBGPFeed {
-			return runTarget(ctx, f, logger, slices.Concat(v4Agg, v6Agg))
-		}
-		return runTarget(ctx, f, logger, v4Agg)
-	}
-	return runFRR(ctx, f, logger, m, v4Agg, v6Agg)
+	return v4Agg, v6Agg, len(extrasV4), len(extrasV6), nil
 }

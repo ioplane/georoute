@@ -1,73 +1,43 @@
-# Contributing
+# Contributing to GeoRoute
 
-This is a private internal-infra project, so the contributor pool is small —
-but the bar for changes is the same as for any production tool that touches
-BGP and kernel routing tables.
+GeoRoute controls BGP route origination and kernel policy-routing tables on production edge nodes. Every change must preserve fail-closed behavior, deterministic output, and atomic rollback guarantees.
 
-## Ground rules
+## Engineering rules
 
-1. **Atomicity matters.** Any change to feed-application logic must keep both
-   updates (nftables set and `frr.conf` splice) order-correct and rollback-safe.
-   The current order is: nft first, then FRR; rationale is in
-   [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#update-ordering).
-2. **Zero lint findings.** Run `make lint`. We use golangci-lint v2 with
-   `default: all`. New code must clear it without `//nolint` directives unless
-   the suppression is explained in a same-line comment.
-3. **Single-file as long as possible.** Resist the urge to package-split until
-   the file grows beyond ~600 lines or a logical sub-system (e.g. a second feed
-   source) clearly justifies its own package.
-4. **No external runtime dependencies.** Standard library only. Tests may use
-   `testing`; benchmarks may use `testing.B`. That's it.
-5. **No reflection, no codegen.** This is a 200-line tool. Keep it boring.
+1. **Order-correct and rollback-safe updates.** Local FRR updates (`--target=frr`) pre-validate candidate syntax via `vtysh -C` before touching nftables, update `inet pbr` sets atomically via `nft -f -` before advertising BGP prefixes, and hold `.georoute-frr.lock` across the entire `frr.conf` transaction. See [docs/en/architecture/overview.md](docs/en/architecture/overview.md).
+2. **Fail-closed input handling.** Bound all external reads, reject symlinks (`O_NOFOLLOW`), forbid `/0` default routes and IPv4-mapped IPv6 prefixes, and return typed errors that halt publication on failure.
+3. **Zero lint, policy, or vulnerability findings.** Code must pass `golangci-lint` v2.16.0 (`default: all`, `severity.default: error`), `govulncheck`, `go test -race` with `goleak`, and `go run ./cmd/repoquality`.
+4. **Container-only verification.** Run builds, formatters, linters, and tests inside the pinned `Containerfile.dev` image (`make podman-ci`). Do not add `.sh` shell scripts or multi-command CI `run:` steps.
+5. **Bilingual documentation parity.** Update both `docs/en/` and `docs/ru/` in the same pull request whenever flags, metrics, or operational procedures change.
 
-## Development loop
+## Containerized workflow
 
 ```bash
-make fmt        # gofmt + goimports
-make lint       # golangci-lint run
-make build      # produces ./georoute
-make test       # unit tests
-make test-race  # unit tests with -race
+make podman-build
+make podman-test
+make podman-ci
 ```
 
-Before opening a PR, run the full chain:
+`make podman-ci` runs the exact non-mutating check chain enforced by GitHub Actions.
 
-```bash
-make ci
+## Commit messages and releases
+
+Follow [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/) so Release Please computes SemVer bumps and updates [CHANGELOG.md](CHANGELOG.md) automatically:
+
+```text
+feat(ipintel): verify set-difference boundary points after blocklist subtraction
+fix(frr): hold shared frr.conf lock across multi-country reload transactions
+docs(runbook): document incremental vtysh rollback verification
 ```
 
-`make ci` is the exact command CI runs.
+Allowed types: `feat`, `fix`, `perf`, `sec`, `refactor`, `docs`, `test`, `build`, `ci`, `chore`.
 
-## Commit messages
+## Pull request checklist
 
-Conventional Commits, scope-prefixed by area:
-
-```
-feat(feed): allow country code via --country flag
-fix(nft): handle empty v6 prefix set without leaving stale elements
-docs(arch): clarify why we mark in output chain with type=route
-```
-
-Allowed types: `feat`, `fix`, `refactor`, `perf`, `docs`, `test`, `chore`,
-`ci`, `build`.
-
-## Pull request flow
-
-1. Branch from `main`. Branch names: `topic/<short-slug>`.
-2. Open a draft PR early. CI must be green before review.
-3. One reviewer minimum. The reviewer should run the new code in dry-run mode
-   against a real frr.conf and confirm the diff is what was intended.
-4. Squash-merge with a single Conventional Commit subject. The body of the
-   merge commit must reference any related infra change (e.g. a node config
-   update) so the operational context is recoverable from `git log`.
-
-## Reporting bugs and ideas
-
-- Bugs: use the bug report template; include the exact `frr.conf` marker block
-  contents (with secrets redacted) and the relevant `nft list table inet pbr`
-  output.
-- Feature ideas: use the feature request template; argue for or against the
-  change against the "ground rules" above.
+1. Create a topic branch from `main` (see [docs/en/standards/naming.md](docs/en/standards/naming.md)).
+2. Include unit tests (and negative failure-branch tests for every new guard).
+3. Ensure `make podman-ci` exits 0 with zero diagnostics.
+4. Use only RFC 5737 / RFC 3849 / RFC 5398 addresses and ASNs in examples and fixtures.
 
 ## Code of conduct
 

@@ -9,7 +9,13 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+
+	"go.uber.org/goleak"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 func TestRFC5869A1(t *testing.T) {
 	ikm := bytes.Repeat([]byte{0x0b}, 22)

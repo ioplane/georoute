@@ -3,11 +3,12 @@ module github.com/ioplane/georoute
 go 1.27.5
 
 require (
-	github.com/AOzhogin/healthcheck v1.4.0
+	github.com/AOzhogin/healthcheck v1.6.0
 	github.com/google/uuid v1.6.0
 	github.com/prometheus/client_golang v1.25.0
-	golang.org/x/crypto v0.58.0
-	golang.org/x/sys v0.49.0
+	go.uber.org/goleak v1.3.0
+	golang.org/x/crypto v0.62.0
+	golang.org/x/sys v0.51.0
 )
 
 require (

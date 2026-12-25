@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -14,8 +15,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func mustLookPath(t *testing.T, name string) string {
+	t.Helper()
+	p, err := exec.LookPath(name)
+	if err != nil {
+		t.Fatalf("LookPath(%q): %v", name, err)
+	}
+
+	return p
+}
+
 func TestPrefixDiffAlgebra(t *testing.T) {
-	universe := []netip.Prefix{netip.MustParsePrefix("10.0.0.1/24"), netip.MustParsePrefix("10.0.0.0/25"), netip.MustParsePrefix("::/0"), netip.MustParsePrefix("2001:db8::1/64")}
+	t.Parallel()
+	universe := []netip.Prefix{
+		netip.MustParsePrefix("10.0.0.1/24"),
+		netip.MustParsePrefix("10.0.0.0/25"),
+		netip.MustParsePrefix("::/0"),
+		netip.MustParsePrefix("2001:db8::1/64"),
+	}
 	subset := func(mask int) []netip.Prefix {
 		var set []netip.Prefix
 		for i, p := range universe {
@@ -23,6 +40,7 @@ func TestPrefixDiffAlgebra(t *testing.T) {
 				set = append(set, p, p.Masked())
 			}
 		}
+
 		return set
 	}
 	for a := range 16 {
@@ -34,7 +52,8 @@ func TestPrefixDiffAlgebra(t *testing.T) {
 			for i, p := range universe {
 				inserted, removed := slices.Contains(add, p.Masked()), slices.Contains(del, p.Masked())
 				old, next := a&(1<<i) != 0, b&(1<<i) != 0
-				if inserted && removed || ((old && !removed) || inserted) != next || inserted != (next && !old) || removed != (old && !next) {
+				if inserted && removed || ((old && !removed) || inserted) != next ||
+					inserted != (next && !old) || removed != (old && !next) {
 					t.Fatalf("%d -> %d: %v %v", a, b, add, del)
 				}
 			}
@@ -57,7 +76,9 @@ exit
 `
 
 func TestIncrementalRollback(t *testing.T) {
-	f := cliFlags{country: "RU", frrConf: filepath.Join(t.TempDir(), "frr.conf"), vtyshBinary: "/bin/false"}
+	t.Parallel()
+	falseBin := mustLookPath(t, "false")
+	f := cliFlags{country: "RU", frrConf: filepath.Join(t.TempDir(), "frr.conf"), vtyshBinary: falseBin}
 	f.applyDefaults()
 	err := os.WriteFile(f.frrConf, []byte(oldConfig), 0o600)
 	if err != nil {
@@ -96,9 +117,19 @@ exit
 	if err == nil {
 		t.Fatal("accepted foreign statement")
 	}
+
+	// Verify FRR VRF router bgp header support.
+	vrfCfg := strings.Replace(oldConfig, "router bgp 65001", "router bgp 65001 vrf transit", 1)
+	vrfBatch, err := incrementalBatch(vrfCfg, f, []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}, nil)
+	if err != nil || !strings.HasPrefix(vrfBatch, "router bgp 65001 vrf transit\n") {
+		t.Fatalf("vrf incrementalBatch failed: err=%v batch=%q", err, vrfBatch)
+	}
 }
 
 func TestIncrementalRun(t *testing.T) {
+	t.Parallel()
+	trueBin := mustLookPath(t, "true")
+	falseBin := mustLookPath(t, "false")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, err := io.WriteString(w, minimalRipeBody)
 		if err != nil {
@@ -108,9 +139,14 @@ func TestIncrementalRun(t *testing.T) {
 	t.Cleanup(srv.Close)
 	dir := t.TempDir()
 	f := cliFlags{
-		country: "RU", feedURL: srv.URL, cacheFile: filepath.Join(dir, "cache"),
-		frrConf: filepath.Join(dir, "frr.conf"), frrReloadMode: "incremental",
-		reloadOK: true, vtyshBinary: "/bin/true",
+		country:       "RU",
+		feedURL:       srv.URL,
+		cacheFile:     filepath.Join(dir, "cache"),
+		frrConf:       filepath.Join(dir, "frr.conf"),
+		frrReloadMode: "incremental",
+		reloadOK:      true,
+		updateNft:     false,
+		vtyshBinary:   trueBin,
 	}
 	f.applyDefaults()
 	err := os.WriteFile(f.frrConf, []byte(oldConfig), 0o600)
@@ -121,15 +157,20 @@ func TestIncrementalRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := strings.Replace(oldConfig, "10.1.2.3/8", "1.2.3.0/24 route-map MARK-RU-EXIT\n  network 1.2.4.0/24", 1)
+	want := strings.Replace(
+		oldConfig,
+		"10.1.2.3/8",
+		testPrefix1+" route-map MARK-RU-EXIT\n  network "+testPrefix2,
+		1,
+	)
 	want = strings.Replace(want, "  ! END-RU-FEED-V6", "  network 2001:db8::/32 route-map MARK-RU-EXIT\n  ! END-RU-FEED-V6", 1)
 	got, err := os.ReadFile(f.frrConf)
 	if err != nil || string(got) != want {
-		t.Fatal("unexpected configuration", err)
+		t.Fatalf("unexpected configuration: err=%v\ngot:\n%s\nwant:\n%s", err, got, want)
 	}
 	// Without --force, identical feed is a true no-op (vtysh is not invoked).
 	f.force = false
-	f.vtyshBinary = "/bin/false"
+	f.vtyshBinary = falseBin
 	err = run(t.Context(), f, slogDiscard(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +181,7 @@ func TestIncrementalRun(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected forced incremental resync to invoke vtysh")
 	}
-	f.vtyshBinary = "/bin/true"
+	f.vtyshBinary = trueBin
 	err = run(t.Context(), f, slogDiscard(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -153,6 +194,7 @@ func benchmarkFeed() []netip.Prefix {
 		addr := netip.AddrFrom4([4]byte{10, byte(i >> 8), byte(i & 255), 0})
 		ps[i] = netip.PrefixFrom(addr, 25)
 	}
+
 	return ps
 }
 
@@ -211,6 +253,7 @@ func BenchmarkIncremental10k(b *testing.B) {
 }
 
 func TestAggregateMinimalCover(t *testing.T) {
+	t.Parallel()
 	for mask := range 256 {
 		var input []netip.Prefix
 		for i := range 8 {
@@ -218,14 +261,14 @@ func TestAggregateMinimalCover(t *testing.T) {
 				input = append(input, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, 0, byte(i)}), 32))
 			}
 		}
-		cover := aggregate(input)
-		if !slices.Equal(cover, aggregate(slices.Clone(cover))) {
+		minimal := aggregate(input)
+		if !slices.Equal(minimal, aggregate(slices.Clone(minimal))) {
 			t.Fatal("aggregation changed the cover twice")
 		}
 		var covered int
-		for i, p := range cover {
-			if p.Bits() < 29 || i > 0 && (canMerge(cover[i-1], p) || cover[i-1].Overlaps(p)) {
-				t.Fatal("nonminimal cover", cover)
+		for i, p := range minimal {
+			if p.Bits() < 29 || i > 0 && (canMerge(minimal[i-1], p) || minimal[i-1].Overlaps(p)) {
+				t.Fatal("nonminimal cover", minimal)
 			}
 			for j := range 8 {
 				if p.Contains(netip.AddrFrom4([4]byte{10, 0, 0, byte(j)})) {
@@ -234,7 +277,7 @@ func TestAggregateMinimalCover(t *testing.T) {
 			}
 		}
 		if covered != mask {
-			t.Fatal("coverage changed", mask, cover)
+			t.Fatal("coverage changed", mask, minimal)
 		}
 	}
 }

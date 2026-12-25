@@ -1,195 +1,57 @@
 # Changelog
 
-All notable changes to this project are documented here.
+All notable changes to GeoRoute are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-versioning follows [SemVer](https://semver.org/spec/v2.0.0.html).
+and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+- Migrate repository module and OCI publishing namespace to `github.com/ioplane/georoute` (`ghcr.io/ioplane/georoute`).
+- Bounded TLS 1.3 IP intelligence source (`--source=ipintel`, `--ipintel-url`, `--ipintel-token-file`, `--ipintel-ca-file`, `--ipintel-blocklists`) with per-cycle `0600` token reload, memory zeroization, cursor-cycle detection, RFC 9457 problem redaction, and boundary-point difference oracle verification.
+- GoBGP JSON feed renderer (`--target=gobgp-feed --mode=render`) with family filtering (`all|ipv4|ipv6`), protected-CIDR subtraction, minimal-cover verification, and reproducible `SOURCE_DATE_EPOCH` timestamps.
+- Offline RFC 8785 canonical JSON + HKDF-SHA-256 / HMAC-SHA-256 manifest signing and verification (`--manifest-out`, `--manifest-key-file`, `--verify-manifest`, `--verify-feed`) and arbitrary-precision IPv4/IPv6 CIDR set diffing (`--diff-prev`, `--diff-next`, `--max-drop-ratio`).
+- Incremental FRR BGP delta mode (`--frr-reload-mode=incremental`, `--vtysh-binary`, `--run-timeout`) with make-before-break prefix ordering, VRF header support, and compensating batch rollback.
+- Optional `bgp.tools` ASN cross-check (`--bgptools-asns`, `--bgptools-user-agent`, `--bgptools-cache-dir`, `--bgptools-output`, `--bgptools-merge`) with strict JSONL/CSV limits and atomic cache staging.
+- Cisco IOS XE candidate renderer and bounded SSH apply workflow (`--target=iosxe`, `--mode=render|apply`, static-origin, VRF-leak permit sequence, `known_hosts` verification, and state-aware postchecks).
+- Native `GEOROUTE_*` environment variable binding for all CLI flags (ignoring empty optional variables in systemd `EnvironmentFile` units) and explicit `--enable-pprof` gate (disabled by default).
+- Automated Release Please + GoReleaser v2 pipelines producing multi-arch `linux/amd64` and `linux/arm64` static binaries, `.deb`/`.rpm` packages, `SHA256SUMS`, CycloneDX 1.6 and SPDX 2.3 SBOMs, and `ghcr.io/ioplane/georoute` OCI images.
+- Repository policy analyzer (`cmd/repoquality`), `go.uber.org/goleak` goroutine leak enforcement across all test suites, and Go fuzz targets for CIDR difference, extras parsing, and RFC 8785 manifests.
+
 ### Fixed
-- Synchronize refresh-loop tick tests with completed work so intentional overlap
-  drops do not produce intermittent CI failures.
+- Prevent empty or malformed RIPE Stat responses and `/0` default routes from overwriting the on-disk cache or wiping FRR and nftables prefix sets.
+- Bound gzip cache decompression to 32 MiB, verify gzip CRC32 trailers, reject symlinks (`O_NOFOLLOW`), and allow cache fallback on transient HTTP `408` and `429` statuses.
+- Serialize concurrent multi-country instances (`georoute@ru`, `georoute@uz`) sharing `/etc/frr/frr.conf` under `.georoute-frr.lock`, run `vtysh -C` staging syntax checks before mutating `nft`, preserve file permissions/ownership in `atomicWrite`, and detach live commit/rollback from premature signal cancellation.
+- Reject invalid `--target` x `--mode` combinations (including `--target=file` with `apply`), skip lock/cache/`last-success` writes during `--dry-run`, apply `--run-timeout` per daemon refresh cycle, and fix `cover.CanMerge` on identical prefixes.
+- Fix IOS XE SSH handshake cancellation on unresponsive endpoints, synchronize session output buffers, reject echoed `show` commands during postchecks, and redact secret lines in error excerpts.
 
 ### Security
-- Build with Go 1.26.10 and golang.org/x/crypto v0.58.0 to address reachable
-  standard-library and SSH vulnerabilities.
-- Run the official govulncheck scanner in CI and `make ci`; keep the race
-  detector enabled in the local CI target.
-
-### Added
-- Experimental target rendering mode for non-FRR routers:
-  - `--target=file --mode=render` writes one aggregated IPv4 prefix per line.
-  - `--target=iosxe --mode=render` writes deterministic IOS XE `ip prefix-list`
-    and `route-map` candidate configuration.
-  - `--target-output` writes the rendered candidate to a file; `-` keeps stdout.
-  - `--iosxe-prefix-list` and `--iosxe-route-map` override derived IOS XE
-    object names.
-  - `--iosxe-route-map-seq` and `--iosxe-route-map-deny-seq` control generated
-    IOS XE route-map sequences, allowing feed prefixes to be added to an
-    existing route-map without replacing its current permit sequence.
-  - `--iosxe-replace-prefix-list` renders an idempotent IOS XE prefix-list
-    replacement candidate for C8000V-style controlled loads.
-  - `--iosxe-static-next-hop`, `--iosxe-static-route-map`,
-    `--iosxe-static-route-name`, `--iosxe-static-tag`, and `--iosxe-bgp-as`
-    render optional IOS XE static-route origin and `redistribute static`
-    candidate configuration.
-  - `--iosxe-apply-max-prefixes` adds a safety guard for future IOS XE apply
-    mode; full feeds must raise the limit explicitly after diff/postcheck
-    support exists.
-  - `--iosxe-ssh-host`, `--iosxe-ssh-port`, `--iosxe-ssh-user`,
-    `--iosxe-ssh-key-file`, `--iosxe-known-hosts-file`, `--iosxe-ssh-timeout`,
-    and `--iosxe-save-config` add a public-key SSH apply path for bounded IOS XE
-    candidate loads with host-key verification and show-based postchecks.
-  - `--iosxe-vrf-leak-route-map` and `--iosxe-vrf-leak-route-map-seq` render an
-    optional permit sequence for leaking generated global BGP prefixes into a
-    service VRF without replacing existing route-map sequences.
-- Podman development flow:
-  - `Containerfile.dev` builds a Go 1.26 development image with pinned
-    `golangci-lint`.
-  - `.containerignore` keeps build context small.
-  - `compose.dev.yaml` and `make podman-*` targets provide reproducible
-    test and CI runs with named Go caches.
-- Target rendering is opt-in. The default `--target=frr` path keeps the existing
-  FRR + nftables behavior.
-- SemVer impact: MINOR when released, because the feature adds a backward
-  compatible target interface.
-
-### Changed
-
-- Pin development and CI to Go 1.27.3 and golangci-lint 2.15.0;
-  use Debian Trixie for the development image.
-- Update the Prometheus client to 1.25.0 and pin workflow actions to release commits.
-- IOS XE rendering now adds explicit prefix-list and route-map deny tails, making
-  generated policy intent visible in router configuration.
-
-[Unreleased]: https://github.com/ioplane/georoute/compare/v2.1.0...HEAD
+- Upgrade toolchain to Go `1.27.5` (`golang:1.27.5-trixie`), `golangci-lint` `v2.16.0` maximum profile, `govulncheck` `v1.11.0`, `golang.org/x/crypto` `v0.62.0`, `golang.org/x/sys` `v0.51.0`, and `github.com/AOzhogin/healthcheck` `v1.6.0`.
+- Disable `/debug/pprof/` by default behind `--enable-pprof` and drop unnecessary capabilities from `deploy/systemd/georoute@.service`.
 
 ## [2.1.0] - 2026-06-27
 
 ### Added
-- Daemon mode via `--refresh-interval=N` (`GEOROUTE_REFRESH_INTERVAL`).
-  When set + `--http-addr` is set, the process runs the work pipeline
-  on an internal ticker instead of exiting after one cycle. SIGTERM
-  cancels the loop and drains any in-flight cycle (no nft / frr-reload
-  is left mid-transaction).
-- Eight new operator-tunable flags, matching `GEOROUTE_*` env vars:
-  - `--http-timeout` (default `60s`)
-  - `--frr-reload-timeout` (default `3m`)
-  - `--nft-timeout` (default `30s`)
-  - `--retry-attempts` (default `3`)
-  - `--retry-base-delay` (default `2s`)
-  - `--frr-reload-script` (default `/usr/lib/frr/frr-reload.py`)
-  - `--nft-binary` (default `/usr/sbin/nft`)
-  - `--refresh-interval` (default `0` = oneshot semantics)
-- New Prometheus counter `georoute_skipped_overlap_total{country}` —
-  bumps when a refresh tick fires while the previous cycle is still
-  holding the work mutex.
-- Per-cycle `run_id` in JSON logs (daemon mode). Oneshot still emits
-  exactly one id per process, identical to v2.0.
+- Daemon mode via `--refresh-interval` (`GEOROUTE_REFRESH_INTERVAL`) with graceful `SIGTERM` in-flight cycle draining.
+- Operator-tunable flags `--http-timeout`, `--frr-reload-timeout`, `--nft-timeout`, `--retry-attempts`, `--retry-base-delay`, `--frr-reload-script`, and `--nft-binary`.
+- Prometheus counter `georoute_skipped_overlap_total{country}` and per-cycle `run_id` correlation in structured logs.
 
 ### Changed
-- `realMain` now synchronously binds the HTTP listener via the new
-  `healthServer.preBind()` before any work starts. Previously the
-  listener was opened inside a goroutine, so `EADDRINUSE` / `EACCES`
-  leaked silently into the log and the parent still parked; systemd
-  saw the unit as UP while `/metrics` was dead. The bind error now
-  exits the process with status 1.
-- `applyFRRConfigOpts` accepts the FRR-reload script path + timeout
-  via the `applyOpts` struct rather than reading package constants.
-- `fetch`/`fetchWithRetry`/`fetchWithCache` thread the HTTP timeout,
-  retry count, and base delay from `cliFlags` instead of constants.
-- `applyNft` reads the nft binary path + timeout from `cliFlags`.
-
-### Fixed
-- Daemon-mode shutdown: `refreshLoop` now `sync.WaitGroup`-drains
-  in-flight work before returning, so SIGTERM is properly ordered.
-
-### Operations
-- Ansible role example: `georoute_mode: oneshot | daemon` toggle plus
-  env vars matching the new flags. Operators picking up the daemon
-  shape should bind `127.0.0.1:<port>` and make sure the port is free
-  per host — `:9090` is the team convention but is commonly occupied
-  by adjacent observability services.
-
-[2.1.0]: https://github.com/ioplane/georoute/releases/tag/v2.1.0
+- Synchronously bind `--http-addr` via `healthServer.preBind()` before entering the work loop so port conflicts fail fast with exit code 1.
 
 ## [2.0.0] - 2026-06-27
 
-Umbrella release for PRs #5/6/7/8/10/11 between v1.0 and this tag.
-Every new feature is opt-in — empty flag values preserve v1 behavior
-— so existing `.env` files keep working without changes.
-
-### Added — Operator extras (#6)
-- `--extras-v4-file` / `--extras-v6-file` merge operator-maintained
-  prefix lists with the RIPE response before aggregation. Strict
-  `netip.ParsePrefix` validation; bad lines fail with a line-numbered
-  error.
-
-### Added — Cache fallback + FRR rollback (#7)
-- `--cache-file` (`/var/lib/georoute/feed-<cc>.json.gz`) — gzip+JSON
-  snapshot of the last successful RIPE response. On 5xx exhaustion
-  the binary falls back to the cache if it's still fresh.
-- `--cache-max-age` (default 7 days).
-- FRR rollback: `vtysh -C` pre-validates the staged config; on
-  reload failure the previous known-good `frr.conf` is restored
-  byte-exactly and `frr-reload.py` is re-run to resync.
-
-### Added — Healthcheck HTTP server (#8)
-- Optional `--http-addr=:port` starts an embedded HTTP server with
-  `/live`, `/ready`, and `/debug/pprof/*`.
-- `--last-success-file` records the cycle timestamp; `/ready` reports
-  503 when missing or older than `--ready-max-age` (default 24h).
-
-### Added — Prometheus /metrics (#10)
-- `/metrics` endpoint sharing one `*prometheus.Registry` between the
-  healthcheck library, Go runtime collectors, and the app series:
-  - `georoute_runs_total{country, result}`
-  - `georoute_fetches_total{country, source, result}`
-  - `georoute_nft_applies_total{country, result}`
-  - `georoute_frr_reloads_total{country, result}`
-  - `georoute_prefixes{country, family, source}`
-  - `georoute_last_success_unixtime{country}`
-  - `georoute_cache_age_seconds{country}`
-  - `georoute_fetch_duration_seconds{country, source}`
-  - `georoute_nft_apply_duration_seconds{country}`
-  - `georoute_frr_reload_duration_seconds{country}`
-
-### Added — Structured logs + run_id (#11)
-- `--log-format=text|json` (default `text`).
-- `--log-level=debug|info|warn|error` (default `info`).
-- Every record carries `country`; cycle-scoped records carry a
-  per-cycle `run_id` (UUIDv4).
-
-### Added — Multi-country (#5)
-- `--country=<ISO2>` flag (default `RU`). All `<cc>` defaults derive
-  from it. Existing RU deploys keep working unchanged.
-
-### Changed
-- systemd template: `RuntimeDirectoryPreserve=yes` for stable flock
-  path, `StateDirectory=georoute` for the cache + last-success
-  marker, `ReadWritePaths=/run/frr` for frr-reload's temp file under
-  `ProtectSystem=strict`.
-
-[2.0.0]: https://github.com/ioplane/georoute/releases/tag/v2.0.0
+### Added
+- Multi-country `--country=<ISO2>` flag deriving FRR route-map, marker comments, nftables set names, cache paths, and lock files automatically.
+- Operator prefix extensions (`--extras-v4-file`, `--extras-v6-file`), gzipped RIPE feed cache fallback (`--cache-file`, `--cache-max-age`), and `vtysh -C` pre-validation with automatic `frr.conf` rollback.
+- Embedded health and Prometheus observability server (`--http-addr`, `/live`, `/ready`, `/metrics`) and structured `log/slog` logging (`--log-format=text|json`, `--log-level`).
 
 ## [1.0.0] - 2026-06-15
 
 ### Added
-- Initial implementation: fetch RIPE Stat country list, CIDR aggregate, atomic
-  splice into FRR `frr.conf` between marker comments, atomic `nft -f -` update
-  of `inet pbr` v4/v6 prefix sets.
-- `--dry-run`, `--force`, `--nft=false`, `--reload=false`, `--frr-conf=PATH`
-  CLI flags.
-- Strict golangci-lint v2 configuration; zero outstanding issues at first
-  release.
-- systemd `georoute.service` (oneshot) + `georoute.timer`
-  (`OnBootSec=30s`, `OnUnitActiveSec=12h`, `RandomizedDelaySec=30min`).
-- nftables `inet pbr` table scaffold (interval sets, prerouting + output hooks).
-- FRR snippet under `deploy/examples/frr-snippet.conf`.
+- Initial release: RIPE Stat country prefix fetch, minimal CIDR aggregation, atomic `frr.conf` marker splicing, atomic `nft -f -` `inet pbr` interval set updates, systemd units, and nftables/FRR deployment examples.
 
-### Known limitations
-- Country and feed source hard-coded to `RU` / RIPE Stat (lifted in v2).
-- Single-binary deployment only.
-- nft set names hard-coded (lifted in v2).
-
+[Unreleased]: https://github.com/ioplane/georoute/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/ioplane/georoute/releases/tag/v2.1.0
+[2.0.0]: https://github.com/ioplane/georoute/releases/tag/v2.0.0
 [1.0.0]: https://github.com/ioplane/georoute/releases/tag/v1.0.0

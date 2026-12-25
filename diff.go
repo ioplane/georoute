@@ -21,9 +21,11 @@ func addressCount(ps []netip.Prefix) *big.Int {
 	total := new(big.Int)
 	var size big.Int
 	for _, p := range ps {
+		hostBits := max(0, p.Addr().BitLen()-p.Bits())
 		size.SetInt64(1)
-		total.Add(total, size.Lsh(&size, uint(p.Addr().BitLen()-p.Bits())))
+		total.Add(total, size.Lsh(&size, uint(hostBits)))
 	}
+
 	return total
 }
 
@@ -51,20 +53,33 @@ func Diff(prev, next []netip.Prefix) (Changes, error) {
 			return Changes{}, err
 		}
 	}
-	d := Changes{Added: added, Removed: removed, PrevAddrCount: addressCount(a), NextAddrCount: addressCount(b), AddedAddrCount: addressCount(added), RemovedAddrCount: addressCount(removed), DropRatio: new(big.Rat)}
+	d := Changes{
+		Added:            added,
+		Removed:          removed,
+		PrevAddrCount:    addressCount(a),
+		NextAddrCount:    addressCount(b),
+		AddedAddrCount:   addressCount(added),
+		RemovedAddrCount: addressCount(removed),
+		DropRatio:        new(big.Rat),
+	}
 	d.UnchangedCount = new(big.Int).Sub(d.PrevAddrCount, d.RemovedAddrCount)
 	if d.PrevAddrCount.Sign() != 0 {
 		d.DropRatio.SetFrac(d.RemovedAddrCount, d.PrevAddrCount)
 	}
+
 	return d, nil
 }
 
 func (d Changes) canonical() ([]byte, error) {
 	raw, err := json.Marshal(map[string]any{
-		"added": d.Added, "removed": d.Removed, "unchanged_count": d.UnchangedCount.String(),
-		"prev_addr_count": d.PrevAddrCount.String(), "next_addr_count": d.NextAddrCount.String(),
-		"added_addr_count": d.AddedAddrCount.String(), "removed_addr_count": d.RemovedAddrCount.String(),
-		"drop_ratio": d.DropRatio.String(),
+		"added":              d.Added,
+		"removed":            d.Removed,
+		"unchanged_count":    d.UnchangedCount.String(),
+		"prev_addr_count":    d.PrevAddrCount.String(),
+		"next_addr_count":    d.NextAddrCount.String(),
+		"added_addr_count":   d.AddedAddrCount.String(),
+		"removed_addr_count": d.RemovedAddrCount.String(),
+		"drop_ratio":         d.DropRatio.String(),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("encode changes: %w", err)
@@ -73,6 +88,7 @@ func (d Changes) canonical() ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("canonical changes: %w", err)
 	}
+
 	return data, nil
 }
 
@@ -111,5 +127,6 @@ func (f *cliFlags) runDiff() error {
 	if f.maxDrop != "" && d.DropRatio.Cmp(&limit) > 0 {
 		return fmt.Errorf("%w: drop ratio %s exceeds %s", errFeed, d.DropRatio, &limit)
 	}
+
 	return nil
 }

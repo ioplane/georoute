@@ -1,407 +1,142 @@
-# georoute
+<div align="center">
+  <img src="docs/assets/logo.png" alt="GeoRoute mascot logo" width="220" />
+  <h1>GeoRoute</h1>
+  <p><strong>Country-based BGP route origination, nftables policy-routing controller, and verified prefix feed renderer in Go</strong></p>
+  <p><em>GeoRoute is part of <strong>ioplane</strong>.</em></p>
+  <p>
+    <a href="https://github.com/ioplane/georoute/actions/workflows/ci.yml"><img src="https://github.com/ioplane/georoute/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/ioplane/georoute/actions/workflows/codeql.yml"><img src="https://github.com/ioplane/georoute/actions/workflows/codeql.yml/badge.svg" alt="CodeQL" /></a>
+    <a href="https://github.com/ioplane/georoute/releases/latest"><img src="https://img.shields.io/github/v/release/ioplane/georoute" alt="Latest Release" /></a>
+    <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27.5-00ADD8?logo=go" alt="Go 1.27.5" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue.svg" alt="MIT License" /></a>
+  </p>
+  <p>
+    <a href="README.md">English</a> · <a href="README.ru.md">Русский</a> · <a href="docs/en/index.md">Documentation</a> · <a href="CHANGELOG.md">Changelog</a>
+  </p>
+</div>
 
-> Country-based BGP advertisement + nftables PBR sync for geographically split exits.
+---
 
-`georoute` is a small Go daemon that keeps the gap between BGP control plane and
-nftables data plane closed when you route by destination country. It fetches the
-canonical country prefix list from [RIPE Stat](https://stat.ripe.net/docs/data_api),
-aggregates it down to the minimal covering set of CIDRs, and atomically updates:
+`georoute` synchronizes the BGP control plane and the Linux `nftables` data plane for country-split exit nodes without polluting the kernel's main FIB. From a single validated country snapshot ([RIPE Stat](https://stat.ripe.net/docs/data_api) or a TLS 1.3 IP intelligence service), it computes the exact minimal CIDR cover and applies updates fail-closed across local FRR + `nftables`, GoBGP JSON injectors, plain CIDR files, or Cisco IOS XE routers.
 
-1. **FRR** — splices `network X/Y route-map MARK-<CC>-EXIT` statements between
-   marker comments in `frr.conf`, then triggers `frr-reload.py`
-   *(no-op when the rendered block is byte-identical to the previous run)*.
-2. **nftables** — atomically replaces the contents of `inet pbr <cc>_v4` and
-   `inet pbr <cc>_v6` sets via a single `nft -f -` transaction (one netlink
-   batch, kernel applies atomically — see
-   [nftables wiki](https://wiki.nftables.org/wiki-nftables/index.php/Atomic_rule_replacement)).
+## Key capabilities
 
-The default target is still the local FRR + nftables apply path. Experimental
-target rendering can emit prefix/policy candidates for routers such as IOS XE,
-but the target router owns route origin, protocol sessions, and forwarding.
+- **Decoupled control and data planes:** advertises country CIDRs in FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`) while steering packets in O(log n) through `nftables` interval sets (`inet pbr <cc>_v4`, `<cc>_v6`) and `fwmark` policy routing.
+- **Make-before-break safety:** pre-validates FRR candidates (`vtysh -C`) before touching `nftables`, updates `nft -f -` atomically before BGP origination, serializes multi-country instances (`georoute@ru`, `georoute@uz`) via `.georoute-frr.lock`, and supports incremental `vtysh -f` delta batches.
+- **Fail-closed feed pipeline:** rejects empty feeds, `/0` default routes, unmasked CIDRs, symlinks (`O_NOFOLLOW`), and oversized streams; falls back to a CRC-verified gzipped cache on transient upstream failures (`5xx`, `408`, `429`).
+- **Authenticated multi-target rendering:** emits deterministic GoBGP JSON feeds with RFC 8785 JCS + HKDF-SHA-256 manifests, arbitrary-precision CIDR set diffs (`--max-drop-ratio`), and Cisco IOS XE prefix-list/route-map candidates with `known_hosts`-verified SSH apply.
+- **Production observability:** optional daemon ticker (`--refresh-interval`) and loopback HTTP server (`--http-addr`) serving `/live`, `/ready`, and Prometheus `/metrics` with per-cycle `run_id` structured JSON logs.
 
-A separate `ip rule fwmark <X> lookup <N>` + per-country routing table makes
-matched destinations exit via the *local* uplink instead of the BGP-advertised
-default. The main routing table stays compact (no 8 000-entry static dump), and
-BGP keeps advertising the country prefixes to siblings so they route matching
-traffic *into* this node.
+## Architecture overview
 
-## Multi-country
-
-A single binary handles any country. Pass `--country UZ`, `--country KZ`, etc.
-Five further flags (`--route-map`, `--nft-set-v4`, `--nft-set-v6`,
-`--marker-prefix`, `--feed-url`) are derived from the country code; override
-only when you need a non-default name (e.g. legacy `MARK-RU-EXIT`).
-
-### FRR updates
-
-`--frr-reload-mode=reload` (default) validates and reloads the full config.
-`none` or `--reload=false` writes only the file for FRR. Use
-`--frr-reload-mode=incremental` when a health prober controls neighbor policy.
-Start with matching disk and live routes. Follow the indentation in
-[the example](deploy/examples/frr-snippet.conf). Use a numeric BGP ASN,
-IPv4 and IPv6 unicast families, and only managed network statements with
-the configured route map inside each marker pair.
-
-Incremental mode atomically replaces the config and sends only removed
-and added networks to `--vtysh-binary` (default `/usr/bin/vtysh`) via
-`-f`. An empty delta skips vtysh even with `--force`. A failed batch
-restores the previous file. Check live routes and nftables before retrying.
-FRR may have accepted part of the batch. No full reload runs on failure.
-For a large initial import, size both the oneshot `--run-timeout` (5m)
-and `--frr-reload-timeout` (3m) within the service timeout.
-
-#### Incremental benchmark
-
-Run `go test -run TestAggregateMinimalCover -bench 10k -benchmem -v`.
-One Linux/amd64 Podman run used Go 1.27.5, one CPU quota, GOMAXPROCS=1
-and 3 GiB of memory. The guest reported Intel Xeon Gold 6348 at 2.60 GHz.
-The fixture uses disjoint IPv4 /25s. Diff shifts a 10,000-prefix window
-by one entry. Other cases use 10,001 prefixes.
-
-| Operation | Wall ms/op | Allocations/op | Bytes/op |
-|---|---:|---:|---:|
-| Prefix diff | 13.80 | 67 | 1,574,208 |
-| Aggregate | 1.56 | 5 | 655,464 |
-| Prepare cold batch | 12.72 | 20,084 | 5,435,331 |
-| Parse unchanged block | 27.67 | 10,087 | 3,685,461 |
-
-Process CPU time was 10.47 ms/op for cold preparation and 15.34 ms/op
-for unchanged input. Peak process RSS was 36,392 KiB. The unchanged case
-parses all existing statements and emits no commands. These measurements
-exclude downloads, file writes, nftables, vtysh and FRR convergence.
-
-### Optional bgp.tools cross-check
-
-Select numeric origin ASNs explicitly. The [ASN export](https://bgp.tools/kb/api)
-identifies networks by name and class. It does not provide country membership.
-Create a dedicated writable cache directory and use a real contact address.
-
-```text
-georoute --country=RU --bgptools-asns=64500,64501 --bgptools-user-agent="georoute ops@example.org" --bgptools-cache-dir=/var/cache/georoute/bgp --bgptools-output=/var/cache/georoute/candidates
+```mermaid
+flowchart TD
+    Source["Prefix Source (RIPE Stat HTTPS or TLS 1.3 IP Intelligence)"] --> Validate["Strict Parse, /0 Guard, Extras & Blocklist Subtraction"]
+    Validate --> Cover["Exact Minimal CIDR Cover (IPv4 + IPv6)"]
+    Cover --> Target{"--target"}
+    Target -->|"frr (default)"| Stage["vtysh -C Syntax Precheck (.georoute-frr.lock)"]
+    Stage --> Nft["Atomic nft -f - Set Replace (inet pbr <cc>_v4 / <cc>_v6)"]
+    Nft --> FRR["Atomic frr.conf Splice + frr-reload.py or Incremental vtysh"]
+    Target -->|"gobgp-feed"| GoBGP["Deterministic JSON Feed + RFC 8785 HMAC Manifest"]
+    Target -->|"iosxe"| IOSXE["Cisco IOS XE Candidate Render or Verified SSH Apply"]
+    Target -->|"file"| FileOut["Canonical Line-Delimited Prefix Artifact"]
 ```
 
-The output contains sorted unique CIDRs from selected origins absent as
-exact prefixes in the parsed RIPE feed, before aggregation or local extras.
-Review both families before use. Only `--bgptools-merge` includes candidates
-in the routing set. Dry runs may refresh caches but skip candidate output.
-Cache lifetimes are 24h for asns.csv (32 MiB) and 2h for table.jsonl
-(256 MiB). Each line is limited to 8192 bytes. At most 250,000 selected
-rows are accepted. Failed validation stops the cycle before route changes.
+## Installation
 
-### Operator extras
+### Release binaries and Linux packages
 
-Some prefixes that you want routed via the country exit are not in the RIPE
-Country Resource List feed — typically CDNs registered to a different ASN
-country (e.g. a DDoS-protection provider whose ranges serve a local CDN
-endpoint). Maintain an operator-controlled list and pass it via
-`--extras-v4-file` and/or `--extras-v6-file`:
+Download signed release archives (`.tar.gz`), `.deb`/`.rpm` packages, `SHA256SUMS`, and CycloneDX/SPDX SBOMs from [GitHub Releases](https://github.com/ioplane/georoute/releases/latest), or pull the multi-arch (`linux/amd64`, `linux/arm64`) OCI image:
 
 ```bash
-cat > /etc/georoute/extras-ru-v4.list <<'EOF'
-# Operator-maintained additions to ru_v4 set
-# Example: a CDN registered to a non-RU ASN that you want routed via RU exit
-203.0.113.0/22
-198.51.100.0/22
-EOF
-
-georoute --country=RU --extras-v4-file=/etc/georoute/extras-ru-v4.list
+docker pull ghcr.io/ioplane/georoute:latest
 ```
 
-File format: one prefix per line, `#` starts a comment to end-of-line, blank
-lines are ignored. Prefixes are merged with the RIPE feed before
-aggregation, so duplicates and adjacent-coalescing happen uniformly across
-the union. A v6 prefix in `--extras-v4-file` (or vice versa) is rejected
-with a line-numbered error to surface the operator typo loudly.
-
-When the flag is empty the feature is inert — existing deploys without
-extras files keep working unchanged.
-
-Run multiple instances on the same host with the systemd template unit:
+### Build from source
 
 ```bash
-systemctl enable --now georoute@ru.timer
-systemctl enable --now georoute@uz.timer
-systemctl list-timers georoute@*.timer
+make build
+sudo make install
+sudo make install-systemd INSTANCE=ru
 ```
-
-Each instance reads `/etc/georoute/<cc>.env`.
-
-## Why not static routes?
-
-Static-route + `redistribute static` is the obvious approach, but it pollutes
-the main FIB with thousands of entries and conflates "this is the path for the
-data plane" with "this is what I want my peers to know." `georoute` keeps the
-two strictly separated:
-
-| Concern                                          | Mechanism                                                                  |
-|--------------------------------------------------|----------------------------------------------------------------------------|
-| Advertise prefixes to BGP peers                  | FRR `network X` with `no bgp network import-check`                         |
-| Forward local-origin packets to those prefixes   | nftables interval set + `fwmark` + policy routing                          |
-| Forward transit packets to those prefixes        | same — chain hooks both `prerouting` and `output`                          |
-| Survive BGP failure                              | local kernel route in the dedicated table is independent                   |
-
-The nftables interval set is tree-indexed (O(log n) on lookup) so the data-plane
-cost is constant regardless of feed size.
 
 ## Quick start
 
-Build (requires Go ≥ 1.27.5):
+1. **Dry-run a country feed** (fetches, validates, aggregates, and logs a sample with zero disk writes):
+
+   ```bash
+   georoute --country=UZ --dry-run
+   ```
+
+2. **Enable periodic systemd sync** (`/etc/georoute/ru.env` requires only `GEOROUTE_COUNTRY=RU`):
+
+   ```bash
+   sudo install -d -m 0750 /etc/georoute
+   sudo cp deploy/systemd/georoute.env.example /etc/georoute/ru.env
+   sudo systemctl enable --now georoute@ru.timer
+   ```
+
+3. **Render and sign a GoBGP injector feed** with protected-prefix subtraction:
+
+   ```bash
+   georoute \
+     --country=UZ \
+     --target=gobgp-feed \
+     --mode=render \
+     --gobgp-community=64512:201,64512:202 \
+     --gobgp-local-pref=200 \
+     --gobgp-next-hop=192.0.2.1 \
+     --gobgp-exclude-file=/etc/georoute/protected.txt \
+     --target-output=/var/lib/georoute/uz-feed.json \
+     --manifest-out=/var/lib/georoute/uz-feed.manifest \
+     --manifest-key-file=/etc/georoute/manifest.key
+   ```
+
+4. **Verify a signed feed and enforce a maximum address-drop ratio** before rollout:
+
+   ```bash
+   georoute --verify-manifest=/var/lib/georoute/uz-feed.manifest --verify-feed=/var/lib/georoute/uz-feed.json --manifest-key-file=/etc/georoute/manifest.key
+   georoute --diff-prev=prev-v4.txt --diff-next=next-v4.txt --max-drop-ratio=1/10
+   ```
+
+5. **Render a Cisco IOS XE candidate** using RFC 5737 / RFC 5398 parameters:
+
+   ```bash
+   georoute \
+     --country=RU \
+     --target=iosxe \
+     --mode=render \
+     --iosxe-replace-prefix-list \
+     --iosxe-route-map=RM-RU-GEOROUTE-OUT \
+     --iosxe-route-map-seq=20 \
+     --iosxe-static-next-hop=192.0.2.1 \
+     --iosxe-bgp-as=65536 \
+     --target-output=iosxe-ru.cfg
+   ```
+
+## Containerized verification
+
+All formatting, static analysis (`golangci-lint` v2.16.0 maximum profile), repository policy (`cmd/repoquality`), vulnerability scanning (`govulncheck`), and race/goroutine-leak tests run reproducibly in Podman or Docker:
 
 ```bash
-make build               # produces ./georoute
-make install             # installs to /usr/local/bin/georoute
-make install-systemd     # installs georoute@.service + georoute@.timer
-```
-
-Drop a per-country env file and enable the instance:
-
-```bash
-cp deploy/systemd/georoute.env.example /etc/georoute/ru.env
-$EDITOR /etc/georoute/ru.env             # change GEOROUTE_COUNTRY if needed
-systemctl enable --now georoute@ru.timer
-```
-
-One-shot manual run (idempotent — refuses to touch FRR if the rendered block is
-unchanged):
-
-```bash
-georoute --country=RU
-```
-
-Dry run — fetches and aggregates, prints sample, writes nothing:
-
-```bash
-georoute --country=UZ --dry-run
-```
-
-Force a write/reload even when hashes match (post-recovery):
-
-```bash
-georoute --country=RU --force
-```
-
-### GoBGP injector feed
-
-```console
-georoute --country=UZ --target=gobgp-feed --target-mode=render --gobgp-community=64512:201,64512:202 --gobgp-local-pref=100 --gobgp-next-hop=192.0.2.1 --gobgp-exclude-file=protected.txt --target-output=uz.json
-```
-
-Use all four GoBGP options. Each community has two decimal uint16 fields.
-Local preference is a decimal uint32. The next hop is an IPv4 or IPv6 address.
-List PL-PROTECTED and PL-CORP-EDGE networks in a regular file up to 1 MiB,
-one network CIDR per line. Blank lines and `#` comments are allowed.
-Symlinks, host bits, an empty list, an empty result and apply mode fail
-before publication. The renderer replaces the output file atomically.
-Omit `--target-output` for stdout.
-
-Schema 1 lists minimal CIDRs in numeric order after subtraction.
-`counts.ipv4` and `counts.ipv6` count the emitted entries. To verify `sha256`,
-join `ipv4_prefixes` followed by `ipv6_prefixes` with LF, without a final LF,
-and compare the lowercase hex SHA-256. The digest covers only prefixes.
-`generated_at_utc` uses render time in RFC 3339 UTC. Set `SOURCE_DATE_EPOCH`
-to a fixed Unix second for byte-identical JSON across runs.
-
-### Other render targets
-
-```bash
-georoute --country=RU --target=file --mode=render --target-output=ru-prefixes.txt
-georoute --country=RU --target=iosxe --mode=render --target-output=iosxe-ru.cfg
-georoute --country=RU --target=iosxe --mode=render --iosxe-replace-prefix-list --target-output=iosxe-ru.cfg
-georoute --country=RU --target=iosxe --mode=render --iosxe-replace-prefix-list --iosxe-route-map=RM-RU-GEOROUTE-OUT --iosxe-route-map-seq=20 --target-output=iosxe-ru-c8000v.cfg
-georoute --country=RU --target=iosxe --mode=render --iosxe-replace-prefix-list --iosxe-route-map=RM-RU-GEOROUTE-OUT --iosxe-route-map-seq=20 --iosxe-static-next-hop=198.51.100.25 --iosxe-bgp-as=64512 --iosxe-vrf-leak-route-map=RM-GLOBAL-TO-TRANSIT --iosxe-vrf-leak-route-map-seq=20 --target-output=iosxe-ru-c8000v-static-origin.cfg
-```
-
-For C8000V loads, use `--iosxe-replace-prefix-list` when the generated
-candidate is the authoritative state. It removes stale IOS XE prefix-list
-entries before re-creating the current feed object. Use
-`--iosxe-route-map-seq` to add the generated prefix-list to an existing
-route-map without replacing its current sequence. Use
-`--iosxe-static-next-hop` plus `--iosxe-bgp-as` when the router must originate
-the feed with generated static routes and `redistribute static route-map`.
-Use `--iosxe-vrf-leak-route-map` when generated global BGP prefixes must be
-leaked into a service VRF before the outbound neighbor policy can advertise
-them.
-
-Containerized development:
-
-```bash
-make podman-build
-make podman-test
 make podman-ci
 ```
 
-## CLI flags
-
-Country + naming (since v1):
-
-```text
--country string         ISO-3166 alpha-2 country code (RU, UZ, KZ, …) (default "RU")
--route-map string       FRR route-map name                          (default MARK-<CC>-EXIT)
--nft-set-v4 string      nftables v4 set name                        (default <cc>_v4)
--nft-set-v6 string      nftables v6 set name                        (default <cc>_v6)
--marker-prefix string   marker comment prefix                       (default <CC>-FEED)
--feed-url string        RIPE Stat URL                                (default country-resource-list for <cc>)
--lock-file string       exclusive flock path                         (default /run/georoute-<cc>.lock)
--frr-conf string        path to FRR config                          (default /etc/frr/frr.conf)
--reload                 run frr-reload on change                    (default true)
--nft                    atomically replace nft set <cc>_v4 / <cc>_v6 (default true)
--dry-run                print summary without writing
--force                  force write even if unchanged
-```
-
-Operator data + state (added in v2.0):
-
-```text
--extras-v4-file string  operator-maintained IPv4 prefix list merged with RIPE feed (empty = none)
--extras-v6-file string  operator-maintained IPv6 prefix list merged with RIPE feed (empty = none)
--cache-file string      gzipped JSON cache of last successful RIPE response (default /var/lib/georoute/feed-<cc>.json.gz)
--cache-max-age duration max age of the cache before it is refused (default 7d)
--last-success-file str  timestamp marker written after each successful run (default /var/lib/georoute/last-success-<cc>)
-```
-
-Observability (added in v2.0):
-
-```text
--http-addr string       listen address for /live + /ready + /metrics + /debug/pprof (empty disables it; e.g. :9090)
--ready-max-age duration max age of last-success before /readyz returns 503 (default 24h)
--log-format string      log output format: text|json (default text)
--log-level string       minimum log level: debug|info|warn|error (default info)
-```
-
-Tunable timeouts + tool paths (added in v2.1):
-
-```text
--http-timeout duration       RIPE Stat per-request timeout (default 60s)
--frr-reload-timeout duration frr-reload.py timeout         (default 3m)
--nft-timeout duration        nft set replacement timeout   (default 30s)
--retry-attempts int          RIPE fetch attempts before cache fallback (default 3)
--retry-base-delay duration   linear retry backoff base     (default 2s)
--frr-reload-script string    path to frr-reload.py        (default /usr/lib/frr/frr-reload.py)
--nft-binary string           path to nft                   (default /usr/sbin/nft)
--refresh-interval duration   when >0 + --http-addr set: daemon ticker (default 0 = oneshot)
-```
-
-Target rendering (experimental):
-
-```text
--target string               target adapter: frr|file|iosxe|gobgp-feed (default frr)
--target-mode string          alias for -mode
--gobgp-community string      comma-separated uint16:uint16 communities
--gobgp-local-pref string     decimal uint32
--gobgp-next-hop string       IPv4 or IPv6 address
--gobgp-exclude-file string   protected IPv4 and IPv6 CIDRs
--mode string                 execution mode: apply|render   (default apply)
--target-output string        render output path, or - for stdout (default -)
--iosxe-prefix-list string    IOS XE prefix-list name (default PL-GEOROUTE-<CC>-V4)
--iosxe-route-map string      IOS XE route-map name   (default RM-GEOROUTE-<CC>-OUT)
-```
-
-Non-FRR targets are render-only in this build:
-
-```bash
-georoute --country=RU --target=file --mode=render --target-output=ru-prefixes.txt
-georoute --country=RU --target=iosxe --mode=render --target-output=iosxe-ru.cfg
-```
-
-## Safety properties
-
-| Property                                          | Mechanism                                                                              |
-|---------------------------------------------------|----------------------------------------------------------------------------------------|
-| No race between timer cycles or timer + manual    | `flock(2)` on `/run/georoute-<cc>.lock`                                                |
-| `frr.conf` write is atomic                        | `os.CreateTemp` in the same dir + `rename` — no shared `.new` suffix                   |
-| `nft` set replacement is atomic                   | single `nft -f -` invocation = one netlink batch                                       |
-| Hostile JSON can't OOM the host                   | `io.LimitReader(_, 32 MiB)` on response body                                            |
-| Transient RIPE 503/429 doesn't skip a 12-h cycle  | 3 attempts with exponential backoff                                                    |
-| `frr-reload.py` can't exceed its time budget      | dedicated 3-minute child context (parent ctx is 5 min total)                            |
-| Hostile env from a misbehaving caller can't leak  | `cmd.Env = []string{"PATH=/usr/sbin:/usr/bin:/sbin:/bin"}`                              |
-| Idempotency                                       | SHA-256 hash of rendered block — `frr.conf` rewritten only on diff (unless `--force`)  |
-
-## Operating model
-
-Two deployment shapes — pick one per host:
-
-```text
-                  RIPE Stat (HTTPS)
-                         │
-       ┌─────────────────┴─────────────────┐
-       ▼                                   ▼
-  ONESHOT mode                       DAEMON mode (since v2.1)
-  systemd timer fires unit           Type=simple, long-lived
-  every --http-addr=                 --refresh-interval ticker
-  empty, run-once-exit               --http-addr=:port serves
-                                     /live /ready /metrics
-       └─────────────────┬─────────────────┘
-                         ▼
-                    ┌──────────┐
-                    │ georoute │  ──► cache fallback (v2.0):
-                    └──────────┘      RIPE 5xx → /var/lib/georoute/feed-<cc>.json.gz
-                       │      │
-              ┌────────┘      └─────────┐
-              ▼                          ▼
-     ┌─────────────────┐         ┌────────────────────────┐
-     │  /etc/frr/      │         │  nft set               │
-     │  frr.conf       │         │  inet pbr <cc>_v4      │
-     │  (markers)      │         │  inet pbr <cc>_v6      │
-     │  + rollback     │         │                        │
-     │  on syntax err  │         │                        │
-     └─────────────────┘         └────────────────────────┘
-              │                              │
-              ▼                              ▼
-        frr-reload.py                 kernel data plane
-              │                              │
-              ▼                              ▼
-      BGP UPDATE to peer           mark 0x<x> → table <N>
-                                   → local uplink (NAT44/NAT66)
-```
-
-Optional `--http-addr` adds:
-
-```text
-GET /live       → 200 (process alive — never touches RIPE/disk)
-GET /ready      → 200 if last-success within --ready-max-age, else 503
-GET /metrics    → Prometheus exposition (app + healthcheck library + Go runtime)
-GET /debug/pprof/* → goroutine/heap/allocs/cpu/trace profiles
-```
-
-In daemon mode, every refresh tick gets a fresh `run_id` so JSON logs
-can be sliced per cycle.
-
 ## Documentation
 
-| Document                                      | Topic                                                              |
-|-----------------------------------------------|--------------------------------------------------------------------|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)  | Why this exists; FRR community split; routing table layout         |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md)| Every flag in detail; idempotency contract; failure modes          |
-| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)      | Installing on a node from scratch                                  |
-| [docs/RUNBOOK.md](docs/RUNBOOK.md)            | Day-2 procedures and incident triage                               |
-
-Russian translations are available alongside (`docs/<NAME>.ru.md`).
-
-## Status
-
-**`v2.1.0` — stable, observability + optional daemon mode.**
-
-Core: multi-country flag-driven, timer-template per ISO code. Backward
-compatible with v2.0 / v1 deploys — every new flag defaults to its
-pre-existing value, so no `.env` rewrites are required to upgrade.
-
-Deployed as a long-lived daemon by the operator's Ansible role with
-`/metrics` bound to localhost.
-
-Highlights since v2.0:
-- 8 new operator flags expose every previously hard-coded timeout / tool
-  path. Tunable per host via env vars.
-- `--refresh-interval=N` opts the binary into daemon mode: long-lived
-  `Type=simple` unit, internal ticker, parks on SIGTERM. Timer becomes
-  irrelevant in this shape.
-- `/metrics` adds `georoute_skipped_overlap_total` for diagnosing slow
-  cycles that collide with the next tick.
-- Sync HTTP bind: `--http-addr` failures now exit non-zero immediately
-  instead of leaking into a dead goroutine.
-- Per-cycle `run_id` for daemon logs.
-
-See [`CHANGELOG.md`](CHANGELOG.md) for the full v2.0 → v2.1 list.
+| Guide | English | Русский |
+|---|---|---|
+| Documentation index | [docs/en/index.md](docs/en/index.md) | [docs/ru/index.md](docs/ru/index.md) |
+| Architecture & update ordering | [docs/en/architecture/overview.md](docs/en/architecture/overview.md) | [docs/ru/architecture/overview.md](docs/ru/architecture/overview.md) |
+| Configuration & CLI reference | [docs/en/configuration.md](docs/en/configuration.md) | [docs/ru/configuration.md](docs/ru/configuration.md) |
+| Node deployment guide | [docs/en/deployment.md](docs/en/deployment.md) | [docs/ru/deployment.md](docs/ru/deployment.md) |
+| Day-2 operational runbook | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) |
+| IP intelligence TLS 1.3 client | [docs/en/ipintel-client.md](docs/en/ipintel-client.md) | [docs/ru/ipintel-client.md](docs/ru/ipintel-client.md) |
+| Signed manifests & CIDR diffing | [docs/en/manifest-and-diff.md](docs/en/manifest-and-diff.md) | [docs/ru/manifest-and-diff.md](docs/ru/manifest-and-diff.md) |
+| Security threat model | [docs/en/security/threat-model.md](docs/en/security/threat-model.md) | [docs/ru/security/threat-model.md](docs/ru/security/threat-model.md) |
+| Naming & Go style standards | [docs/en/standards/naming.md](docs/en/standards/naming.md) | [docs/ru/standards/naming.md](docs/ru/standards/naming.md) |
+| Architecture decision records | [docs/en/adr/](docs/en/adr/) | [docs/ru/adr/](docs/ru/adr/) |
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Released under the [MIT License](LICENSE).

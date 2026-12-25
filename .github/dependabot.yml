@@ -21,3 +21,14 @@ updates:
     open-pull-requests-limit: 4
     commit-message:
       prefix: "chore(ci)"
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "08:00"
+      timezone: UTC
+    open-pull-requests-limit: 4
+    commit-message:
+      prefix: "chore(oci)"

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/netip"
 	"strings"
@@ -15,6 +16,7 @@ const (
 	iosxeRUStaticRouteMapTest  = "RM-GEOROUTE-RU-STATIC"
 	iosxeRUStaticRouteNameTest = "GEOROUTE_RU"
 	iosxeGlobalToTransitTest   = "RM-GLOBAL-TO-TRANSIT"
+	docBGPASN                  = "65536"
 )
 
 func mustPrefix(t *testing.T, s string) netip.Prefix {
@@ -115,7 +117,7 @@ func TestRenderIOSXECandidateWithStaticOrigin(t *testing.T) {
 		iosxeStaticNextHop:   "192.0.2.1",
 		iosxeStaticRouteMap:  iosxeRUStaticRouteMapTest,
 		iosxeStaticRouteName: iosxeRUStaticRouteNameTest,
-		iosxeBGPAS:           "64512",
+		iosxeBGPAS:           docBGPASN,
 		iosxeRouteMapSeq:     20,
 		iosxeRouteMapDenySeq: 9999,
 		iosxeStaticTag:       65001,
@@ -131,7 +133,7 @@ func TestRenderIOSXECandidateWithStaticOrigin(t *testing.T) {
 		"route-map RM-RU-GEOROUTE-OUT permit 20\n" +
 		" match ip address prefix-list " + iosxeRUPrefixListTest + "\n" +
 		"route-map RM-RU-GEOROUTE-OUT deny 9999\n" +
-		"router bgp 64512\n" +
+		"router bgp " + docBGPASN + "\n" +
 		" address-family ipv4\n" +
 		"  redistribute static route-map " + iosxeRUStaticRouteMapTest + "\n" +
 		" exit-address-family"
@@ -173,6 +175,20 @@ func TestRenderPrefixLines(t *testing.T) {
 	want := "203.0.113.0/24\n198.51.100.0/24"
 	if got != want {
 		t.Fatalf("renderPrefixLines() = %q, want %q", got, want)
+	}
+}
+
+func TestRunTargetFileRejectsApplyMode(t *testing.T) {
+	t.Parallel()
+	flags := cliFlags{
+		target:       targetFile,
+		targetMode:   targetModeApply,
+		targetOutput: targetOutputStdout,
+	}
+	logger := slog.New(slog.DiscardHandler)
+	err := runTarget(context.Background(), flags, logger, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	if !errors.Is(err, errUnsupportedTargetMode) {
+		t.Fatalf("runTarget(target=file, mode=apply) = %v, want errUnsupportedTargetMode", err)
 	}
 }
 

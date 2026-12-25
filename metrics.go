@@ -6,27 +6,22 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 )
 
-// Reusable label / result constants to satisfy goconst and to keep
-// scrape-config writers honest about the cardinality each label
-// introduces.
+// Reusable label / result constants to keep scrape-config writers honest
+// about the cardinality each label introduces.
 const (
-	metricResultSuccess = "success"
-	metricResultError   = "error"
+	metricResultSuccess    = "success"
+	metricResultError      = "error"
+	metricResultRolledBack = "rolled_back"
 
 	metricLabelCountry = "country"
 	metricLabelResult  = "result"
 	metricLabelSource  = "source"
 	metricLabelFamily  = "family"
 
-	// Series names — repeated by test assertions and help text. Keep
-	// canonical here.
 	metricRunsTotal = "georoute_runs_total"
 )
 
-// metrics owns every Prometheus collector the binary exposes. The fields
-// are exported for tests (testutil.ToFloat64 takes the labeled child)
-// but business code should use the observe*/set* helpers — they keep
-// the country label centralized in one place.
+// metrics owns every Prometheus collector the binary exposes.
 type metrics struct {
 	runsTotal           *prometheus.CounterVec
 	fetchesTotal        *prometheus.CounterVec
@@ -45,14 +40,7 @@ type metrics struct {
 	country string
 }
 
-// newMetrics constructs every collector and registers it with reg. The
-// country label is curried in via observeRun etc. so calling code does
-// not have to thread it through every measurement.
-//
-// Panics on duplicate registration (programmer error: a second call on
-// the same registry would silently shadow the first set of
-// collectors). Callers that need to recover from this should pass a
-// fresh registry.
+// newMetrics constructs every collector and registers it with reg.
 func newMetrics(reg prometheus.Registerer, country string) *metrics {
 	m := &metrics{
 		country: country,
@@ -62,7 +50,7 @@ func newMetrics(reg prometheus.Registerer, country string) *metrics {
 		}, []string{metricLabelCountry, metricLabelResult}),
 		fetchesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "georoute_fetches_total",
-			Help: "RIPE Stat fetch attempts by source (fresh|cache) and result (success|error).",
+			Help: "Prefix feed fetch attempts by source (fresh|cache|ipintel) and result (success|error).",
 		}, []string{metricLabelCountry, metricLabelSource, metricLabelResult}),
 		nftAppliesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "georoute_nft_applies_total",
@@ -70,7 +58,7 @@ func newMetrics(reg prometheus.Registerer, country string) *metrics {
 		}, []string{metricLabelCountry, metricLabelResult}),
 		frrReloadsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "georoute_frr_reloads_total",
-			Help: "frr-reload.py invocations by result (success|error|rolled_back).",
+			Help: "FRR configuration apply/reload invocations by result (success|error|rolled_back).",
 		}, []string{metricLabelCountry, metricLabelResult}),
 		skippedOverlapTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "georoute_skipped_overlap_total",
@@ -90,7 +78,7 @@ func newMetrics(reg prometheus.Registerer, country string) *metrics {
 		}, []string{metricLabelCountry}),
 		fetchDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "georoute_fetch_duration_seconds",
-			Help:    "Duration of the RIPE Stat fetch (including retries and cache fallback).",
+			Help:    "Duration of the prefix feed fetch (including retries and cache fallback).",
 			Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120},
 		}, []string{metricLabelCountry, metricLabelSource}),
 		nftApplyDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
@@ -100,7 +88,7 @@ func newMetrics(reg prometheus.Registerer, country string) *metrics {
 		}, []string{metricLabelCountry}),
 		frrReloadDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:    "georoute_frr_reload_duration_seconds",
-			Help:    "Duration of frr-reload.py invocation.",
+			Help:    "Duration of FRR reload or incremental vtysh invocation.",
 			Buckets: []float64{0.5, 1, 2, 5, 10, 30, 60, 120, 180},
 		}, []string{metricLabelCountry}),
 	}
@@ -117,14 +105,11 @@ func newMetrics(reg prometheus.Registerer, country string) *metrics {
 }
 
 // observeRun records a completed georoute run.
-func (m *metrics) observeRun(result string, dur time.Duration) {
+func (m *metrics) observeRun(result string, _ time.Duration) {
 	m.runsTotal.WithLabelValues(m.country, result).Inc()
-	_ = dur // duration captured per-phase below; full run latency is
-	// reconstructible from fetch+nft+frr histograms.
 }
 
-// observeFetch records a RIPE Stat fetch attempt. source is "fresh"
-// or "cache"; result is "success" or "error".
+// observeFetch records a prefix feed fetch attempt.
 func (m *metrics) observeFetch(source, result string, dur time.Duration) {
 	m.fetchesTotal.WithLabelValues(m.country, source, result).Inc()
 	m.fetchDuration.WithLabelValues(m.country, source).Observe(dur.Seconds())
@@ -136,14 +121,13 @@ func (m *metrics) observeNftApply(result string, dur time.Duration) {
 	m.nftApplyDuration.WithLabelValues(m.country).Observe(dur.Seconds())
 }
 
-// observeFrrReload records a frr-reload.py invocation.
+// observeFrrReload records an FRR reload or incremental apply invocation.
 func (m *metrics) observeFrrReload(result string, dur time.Duration) {
 	m.frrReloadsTotal.WithLabelValues(m.country, result).Inc()
 	m.frrReloadDuration.WithLabelValues(m.country).Observe(dur.Seconds())
 }
 
 // setPrefixCount sets the current number of prefixes for a family.
-// family is "v4" or "v6"; source is "ripe", "extras", or "merged".
 func (m *metrics) setPrefixCount(family, source string, count int) {
 	m.prefixesCount.WithLabelValues(m.country, family, source).Set(float64(count))
 }
@@ -153,9 +137,7 @@ func (m *metrics) setLastSuccess(t time.Time) {
 	m.lastSuccessUnix.WithLabelValues(m.country).Set(float64(t.Unix()))
 }
 
-// setCacheAge records the current cache file age in seconds. A zero
-// value means "no cache" — sample as Inf would be more honest but
-// dashboards usually treat 0 as a clear signal too.
+// setCacheAge records the current cache file age in seconds.
 func (m *metrics) setCacheAge(age time.Duration) {
 	m.cacheAge.WithLabelValues(m.country).Set(age.Seconds())
 }
