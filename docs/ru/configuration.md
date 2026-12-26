@@ -34,7 +34,7 @@ status: "active"
 | `--nft-set-v4` | `GEOROUTE_NFT_SET_V4` | `<cc>_v4` | Имя IPv4-сета в таблице `inet pbr` (отличается от v6). |
 | `--nft-set-v6` | `GEOROUTE_NFT_SET_V6` | `<cc>_v6` | Имя IPv6-сета в таблице `inet pbr` (отличается от v4). |
 | `--lock-file` | `GEOROUTE_LOCK_FILE` | `/run/georoute-<cc>.lock` | Путь к неблокирующему `flock(2)` для конкретного инстанса страны. |
-| `--dry-run` | `GEOROUTE_DRY_RUN` | `false` | Загрузить, проверить и агрегировать фид без записи на диск и в ядро. |
+| `--dry-run` | `GEOROUTE_DRY_RUN` | `false` | Проверить и агрегировать фид, вывести выборку без записи на диск и в ядро. Для загрузки файлов нужен свежий кэш. |
 | `--force` | `GEOROUTE_FORCE` | `false` | Принудительно применить FRR даже при совпадении `frr.conf`. |
 
 ## Кэш, списки extras, IP intelligence и `bgp.tools`
@@ -59,10 +59,15 @@ status: "active"
 
 Таблица рангов источников и лицензионные требования приведены в [data-sources.md](data-sources.md).
 
+В режиме `--dry-run` для файловых источников используйте локальные файлы или свежие записи кэша.
+Если запись отсутствует, устарела или непригодна для чтения, `georoute` завершает работу до скачивания файла.
+Запросы без кэширования, например `--bgpkit-collectors`, тоже завершаются ошибкой. Укажите локальный дамп через `--mrt-sources`.
+Потоковые запросы к RIPE Stat и поиск ASN через IPinfo по-прежнему работают без записи на диск.
+
 | Флаг | Переменная окружения | По умолчанию | Назначение |
 |---|---|---|---|
 | `--sources` | `GEOROUTE_SOURCES` | `""` | Провайдеры через запятую: `rir`, `ripe`, `ipinfo`, `iplocate`, `dbip`, `ip2location`, `geofeed`, `mrt`, `bgptools`, `ipintel`. |
-| `--sources-cache-dir` | `GEOROUTE_SOURCES_CACHE_DIR` | `/var/lib/georoute/sources` | Каталог дискового кэша мульти-источников. |
+| `--sources-cache-dir` | `GEOROUTE_SOURCES_CACHE_DIR` | `/var/lib/georoute/sources` | Обязателен для загрузки файлов, включая загрузки без кэширования. Каждая загрузка использует отдельный закрытый подкаталог `.staging-*` (`0700`). |
 | `--rir-registries` | `GEOROUTE_RIR_REGISTRIES` | все 5 RIR | Список RIR через запятую (`ripencc,arin,apnic,lacnic,afrinic`). |
 | `--rir-sources` | `GEOROUTE_RIR_SOURCES` | `""` | Локальные пути или HTTPS URL файлов `delegated-*-extended-latest`. |
 | `--ipinfo-token-file` | `GEOROUTE_IPINFO_TOKEN_FILE` | `""` | Обычный файл `0600` с токеном IPinfo (`Bearer` авторизация). |

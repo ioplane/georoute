@@ -70,7 +70,7 @@ flowchart LR
 install -m 0600 /dev/null /etc/georoute/ipinfo.token
 # Запишите токен IPinfo в /etc/georoute/ipinfo.token
 
-# Сборка покрытия из RIR + IPinfo + IPLocate + DB-IP:
+# Для проверочного запуска нужны свежие записи кэша RIR, IPinfo, IPLocate и DB-IP.
 georoute \
   --country=UZ \
   --source=multi \
@@ -98,12 +98,15 @@ georoute \
 
 ### Дампы BGP RIB (MRT + BGPKIT Broker) и RPKI VRP
 
+Для `--dry-run` используйте локальный дамп MRT и свежие записи кэша RIR и IPinfo.
+Для поиска дампов через брокер замените `--mrt-sources` на `--bgpkit-collectors=route-views2,rrc00` и уберите `--dry-run`.
+
 ```bash
 georoute \
   --country=UZ \
   --sources=rir,ipinfo,mrt \
   --ipinfo-token-file=/etc/georoute/ipinfo.token \
-  --bgpkit-collectors=route-views2,rrc00 \
+  --mrt-sources=/var/lib/georoute/rib.mrt.gz \
   --rpki-vrp-source=/var/lib/routinator/vrps.json \
   --require-dfz-announced \
   --exclude-special-use \

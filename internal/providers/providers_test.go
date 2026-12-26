@@ -118,13 +118,13 @@ func TestIPInfoRedirectAndRedaction(t *testing.T) {
 
 	// Verify secret never leaks in transport errors when upstream fails.
 	api.Close()
-	failingFetcher := NewFetcher("", "", 2*time.Second, true, true)
+	failingFetcher := NewFetcher(t.TempDir(), "", 2*time.Second, false, true)
 	_, err = FetchIPInfo(t.Context(), failingFetcher, IPInfoConfig{
 		Token:         tok,
 		URLOrPath:     api.URL + "/data/ipinfo_lite.csv.gz",
 		TargetCountry: "UZ",
 	})
-	if err == nil || strings.Contains(err.Error(), secret) {
+	if !errors.Is(err, ErrDownload) || strings.Contains(err.Error(), secret) {
 		t.Fatalf("secret leaked or missing error: %v", err)
 	}
 }

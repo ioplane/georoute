@@ -70,7 +70,7 @@ All credentials load from regular mode-`0600` files opened with `O_NOFOLLOW`. To
 install -m 0600 /dev/null /etc/georoute/ipinfo.token
 # Write your IPinfo token into /etc/georoute/ipinfo.token
 
-# Bulk database mode + RIR + IPLocate + DB-IP:
+# Dry-run requires fresh cache entries for RIR, IPinfo, IPLocate and DB-IP.
 georoute \
   --country=UZ \
   --source=multi \
@@ -98,12 +98,15 @@ georoute \
 
 ### BGP RIBs (MRT + BGPKIT Broker) and RPKI VRPs
 
+For `--dry-run`, use a local MRT dump and fresh RIR and IPinfo cache entries.
+For live discovery, replace `--mrt-sources` with `--bgpkit-collectors=route-views2,rrc00` and omit `--dry-run`.
+
 ```bash
 georoute \
   --country=UZ \
   --sources=rir,ipinfo,mrt \
   --ipinfo-token-file=/etc/georoute/ipinfo.token \
-  --bgpkit-collectors=route-views2,rrc00 \
+  --mrt-sources=/var/lib/georoute/rib.mrt.gz \
   --rpki-vrp-source=/var/lib/routinator/vrps.json \
   --require-dfz-announced \
   --exclude-special-use \

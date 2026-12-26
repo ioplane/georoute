@@ -9,10 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -34,32 +32,33 @@ var (
 	ErrLocked = errors.New("another georoute run holds the lock")
 	// ErrArtifact indicates a non-regular, oversized, or non-0600 file.
 	ErrArtifact = errors.New("invalid file artifact")
+	// ErrPreserveOwner indicates failure to read or restore the target UID and GID.
+	ErrPreserveOwner = errors.New("cannot preserve file ownership")
 )
 
 // AtomicWrite writes data to a temporary sibling file, preserves existing file
 // permissions and ownership (or uses DefaultConfigMode), fsyncs, and renames
 // atomically over path.
 func AtomicWrite(path string, data []byte) error {
-	mode, preserveOwner, uid, gid := detectExistingFileMeta(path, DefaultConfigMode)
-
-	return atomicWriteInternal(path, data, mode, preserveOwner, uid, gid)
+	return AtomicWriteMode(path, data, DefaultConfigMode)
 }
 
 // AtomicWriteMode atomically writes data with an explicit defaultMode when path
 // does not yet exist.
 func AtomicWriteMode(path string, data []byte, defaultMode os.FileMode) error {
-	mode, preserveOwner, uid, gid := detectExistingFileMeta(path, defaultMode)
-
-	return atomicWriteInternal(path, data, mode, preserveOwner, uid, gid)
+	return atomicWriteInternal(path, data, defaultMode, (*os.File).Chown)
 }
 
 func atomicWriteInternal(
 	path string,
 	data []byte,
-	mode os.FileMode,
-	preserveOwner bool,
-	uid, gid int,
+	defaultMode os.FileMode,
+	chown func(*os.File, int, int) error,
 ) error {
+	mode, owner, err := detectExistingFileMeta(path, defaultMode)
+	if err != nil {
+		return err
+	}
 	dir := filepath.Dir(path)
 	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*")
 	if err != nil {
@@ -81,9 +80,11 @@ func atomicWriteInternal(
 
 		return fmt.Errorf("chmod tmp: %w", err)
 	}
-	if preserveOwner {
-		if chownErr := tmp.Chown(uid, gid); chownErr != nil {
-			slog.Debug("preserve owner skipped", slog.String("path", path))
+	if owner != nil {
+		if chownErr := chown(tmp, int(owner.Uid), int(owner.Gid)); chownErr != nil {
+			cleanup()
+
+			return fmt.Errorf("%w: chown %s: %w", ErrPreserveOwner, path, chownErr)
 		}
 	}
 	if err := tmp.Sync(); err != nil {
@@ -105,17 +106,20 @@ func atomicWriteInternal(
 	return nil
 }
 
-func detectExistingFileMeta(path string, fallback os.FileMode) (os.FileMode, bool, int, int) {
-	info, err := os.Stat(path)
-	if err != nil {
-		return fallback, false, 0, 0
+func detectExistingFileMeta(path string, fallback os.FileMode) (os.FileMode, *unix.Stat_t, error) {
+	var stat unix.Stat_t
+	err := unix.Lstat(path, &stat)
+	if errors.Is(err, os.ErrNotExist) {
+		return fallback, nil, nil
 	}
-	mode := info.Mode().Perm()
-	if st, ok := info.Sys().(*syscall.Stat_t); ok {
-		return mode, true, int(st.Uid), int(st.Gid)
+	if err != nil {
+		return 0, nil, fmt.Errorf("%w: lstat %s: %w", ErrPreserveOwner, path, err)
+	}
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return 0, nil, fmt.Errorf("%w: expected regular file at %s", ErrArtifact, path)
 	}
 
-	return mode, false, 0, 0
+	return os.FileMode(stat.Mode).Perm(), &stat, nil
 }
 
 // ReadRegularBounded opens path with O_NOFOLLOW | O_NONBLOCK, verifies it is a

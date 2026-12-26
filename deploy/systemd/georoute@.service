@@ -38,8 +38,10 @@ StateDirectory=georoute
 StateDirectoryMode=0750
 SupplementaryGroups=frr frrvty
 
-CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
-AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+# Group membership cannot transfer the replacement file to the frr UID.
+# The service sets the mode while it still owns the file.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN
 
 [Install]
 WantedBy=multi-user.target

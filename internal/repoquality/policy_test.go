@@ -17,6 +17,29 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
 
+func TestSystemdFRRPermissions(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("../../deploy/systemd/georoute@.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const caps = "CAP_NET_ADMIN CAP_NET_RAW CAP_CHOWN"
+	lines := strings.Split(string(raw), "\n")
+	for _, want := range []string{
+		"SupplementaryGroups=frr frrvty",
+		"CapabilityBoundingSet=" + caps,
+		"AmbientCapabilities=" + caps,
+		"PrivateTmp=true",
+		"ProtectSystem=strict",
+		"NoNewPrivileges=true",
+		"StateDirectory=georoute",
+	} {
+		if !slices.Contains(lines, want) {
+			t.Errorf("missing service setting %q", want)
+		}
+	}
+}
+
 func mustHexString(t *testing.T, hexBytes string) string {
 	t.Helper()
 	b, err := hex.DecodeString(hexBytes)

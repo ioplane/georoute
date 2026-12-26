@@ -142,6 +142,7 @@ func validateFetchURL(u *url.URL, allowLoopback bool) error {
 
 // Open resolves spec.URLOrPath from a local file or remote HTTPS origin (with
 // optional atomic disk caching) and returns a path on disk plus a cleanup func.
+// Dry runs accept only local files and fresh cache entries.
 func (f *Fetcher) Open(ctx context.Context, spec RequestSpec) (string, func(), error) {
 	if strings.TrimSpace(spec.URLOrPath) == "" {
 		return "", nil, fmt.Errorf("%w: empty source URL or path", ErrConfig)
@@ -154,21 +155,33 @@ func (f *Fetcher) Open(ctx context.Context, spec RequestSpec) (string, func(), e
 		return spec.URLOrPath, func() {}, nil
 	}
 
-	if f.CacheDir != "" && spec.CacheKey != "" && spec.CacheTTL > 0 {
-		cachedPath := filepath.Join(f.CacheDir, filepath.Base(spec.CacheKey))
+	if f.CacheDir == "" {
+		return "", nil, fmt.Errorf("%w: file downloads require a sources cache directory", ErrConfig)
+	}
+	cacheDir := filepath.Clean(f.CacheDir)
+	info, err := os.Lstat(cacheDir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", nil, fmt.Errorf("%w: inspect cache directory: %w", ErrDownload, err)
+	}
+	if info != nil && !info.IsDir() {
+		return "", nil, fmt.Errorf("%w: expected a cache directory at %s", ErrDownload, cacheDir)
+	}
+
+	var cachedPath string
+	if spec.CacheKey != "" && spec.CacheTTL > 0 {
+		cachedPath = filepath.Join(cacheDir, filepath.Base(spec.CacheKey))
 		if isFreshCacheFile(cachedPath, spec.CacheTTL, f.effectiveMaxBytes()) {
 			return cachedPath, func() {}, nil
 		}
-		if !f.DryRun {
-			if err := f.downloadToCache(ctx, spec, cachedPath); err != nil {
-				return "", nil, err
-			}
-
-			return cachedPath, func() {}, nil
-		}
+	}
+	if f.DryRun {
+		return "", nil, fmt.Errorf("%w: dry-run requires a local file or fresh cache entry", ErrDownload)
+	}
+	if err := os.MkdirAll(cacheDir, cacheDirMode); err != nil {
+		return "", nil, fmt.Errorf("%w: create cache dir: %w", ErrDownload, err)
 	}
 
-	return f.downloadToEphemeral(ctx, spec)
+	return f.download(ctx, spec, cacheDir, cachedPath)
 }
 
 // ProbeHEAD checks whether an HTTPS URL returns 200 OK without downloading its body.
@@ -201,68 +214,75 @@ func (f *Fetcher) ProbeHEAD(ctx context.Context, rawURL string) (bool, error) {
 	return false, &HTTPStatusError{Host: parsed.Host, StatusCode: resp.StatusCode}
 }
 
-func (f *Fetcher) downloadToCache(ctx context.Context, spec RequestSpec, publishPath string) error {
-	if err := os.MkdirAll(filepath.Dir(publishPath), cacheDirMode); err != nil {
-		return fmt.Errorf("%w: create cache dir: %w", ErrDownload, err)
-	}
-	tmp, err := os.CreateTemp(filepath.Dir(publishPath), ".georoute-dl-*")
+func newStagingFile(cacheDir string, createTemp func(string, string) (*os.File, error)) (*os.File, error) {
+	stage, err := os.MkdirTemp(cacheDir, ".staging-*")
 	if err != nil {
-		return fmt.Errorf("%w: create staging file: %w", ErrDownload, err)
+		return nil, fmt.Errorf("%w: create staging directory: %w", ErrDownload, err)
 	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		closeQuietly(tmp)
-		removeQuietly(tmpName)
-	}
+	tmp, err := createTemp(stage, ".georoute-dl-*")
+	if err != nil {
+		removeQuietly(stage)
 
-	if err := f.streamIntoFile(ctx, spec, tmp); err != nil {
-		cleanup()
-
-		return err
-	}
-	if err := tmp.Chmod(cacheFileMode); err != nil {
-		cleanup()
-
-		return fmt.Errorf("%w: chmod staging: %w", ErrDownload, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-
-		return fmt.Errorf("%w: sync staging: %w", ErrDownload, err)
-	}
-	if err := tmp.Close(); err != nil {
-		removeQuietly(tmpName)
-
-		return fmt.Errorf("%w: close staging: %w", ErrDownload, err)
-	}
-	if err := os.Rename(tmpName, publishPath); err != nil {
-		removeQuietly(tmpName)
-
-		return fmt.Errorf("%w: publish cache: %w", ErrDownload, err)
+		return nil, fmt.Errorf("%w: create staging file: %w", ErrDownload, err)
 	}
 
-	return nil
+	return tmp, nil
 }
 
-func (f *Fetcher) downloadToEphemeral(ctx context.Context, spec RequestSpec) (string, func(), error) {
-	tmp, err := os.CreateTemp("", "georoute-ephemeral-*")
+func (f *Fetcher) download(
+	ctx context.Context,
+	spec RequestSpec,
+	cacheDir, publishPath string,
+) (string, func(), error) {
+	tmp, err := newStagingFile(cacheDir, os.CreateTemp)
 	if err != nil {
-		return "", nil, fmt.Errorf("%w: create temp file: %w", ErrDownload, err)
+		return "", nil, err
 	}
 	tmpName := tmp.Name()
-	if err := f.streamIntoFile(ctx, spec, tmp); err != nil {
-		closeQuietly(tmp)
+	stage := filepath.Dir(tmpName)
+	cleanup := func() {
 		removeQuietly(tmpName)
+		removeQuietly(stage)
+	}
+	if err := f.writeDownload(ctx, spec, tmp, publishPath != ""); err != nil {
+		closeQuietly(tmp)
+		cleanup()
 
 		return "", nil, err
 	}
 	if err := tmp.Close(); err != nil {
-		removeQuietly(tmpName)
+		cleanup()
 
-		return "", nil, fmt.Errorf("%w: close temp file: %w", ErrDownload, err)
+		return "", nil, fmt.Errorf("%w: close staging: %w", ErrDownload, err)
+	}
+	if publishPath == "" {
+		return tmpName, cleanup, nil
+	}
+	if err := os.Rename(tmpName, publishPath); err != nil {
+		cleanup()
+
+		return "", nil, fmt.Errorf("%w: publish cache: %w", ErrDownload, err)
+	}
+	removeQuietly(stage)
+
+	return publishPath, func() {}, nil
+}
+
+func (f *Fetcher) writeDownload(ctx context.Context, spec RequestSpec, tmp *os.File, cache bool) error {
+	if err := f.streamIntoFile(ctx, spec, tmp); err != nil {
+		return err
+	}
+	if !cache {
+		return nil
+	}
+	if err := tmp.Chmod(cacheFileMode); err != nil {
+		return fmt.Errorf("%w: chmod staging: %w", ErrDownload, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("%w: sync staging: %w", ErrDownload, err)
 	}
 
-	return tmpName, func() { removeQuietly(tmpName) }, nil
+	return nil
 }
 
 func (f *Fetcher) streamIntoFile(ctx context.Context, spec RequestSpec, dst *os.File) error {

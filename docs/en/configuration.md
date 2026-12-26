@@ -34,7 +34,7 @@ This reference documents every command-line flag, `GEOROUTE_*` environment varia
 | `--nft-set-v4` | `GEOROUTE_NFT_SET_V4` | `<cc>_v4` | IPv4 interval set name in `inet pbr` (must differ from v6). |
 | `--nft-set-v6` | `GEOROUTE_NFT_SET_V6` | `<cc>_v6` | IPv6 interval set name in `inet pbr` (must differ from v4). |
 | `--lock-file` | `GEOROUTE_LOCK_FILE` | `/run/georoute-<cc>.lock` | Per-country non-blocking exclusive `flock(2)` file. |
-| `--dry-run` | `GEOROUTE_DRY_RUN` | `false` | Fetch, validate, aggregate, and log sample without disk or kernel writes. |
+| `--dry-run` | `GEOROUTE_DRY_RUN` | `false` | Validate, aggregate, and log a sample without disk or kernel writes. File downloads require a fresh cache entry. |
 | `--force` | `GEOROUTE_FORCE` | `false` | Apply FRR update even when rendered block matches `frr.conf`. |
 
 ## Cache, extras, IP intelligence, and `bgp.tools` flags
@@ -59,10 +59,15 @@ This reference documents every command-line flag, `GEOROUTE_*` environment varia
 
 See [data-sources.md](data-sources.md) for the authority ranking table and provider license attributions.
 
+In `--dry-run` mode, use local files or fresh cache entries for file-based providers.
+If an entry is missing, expired, or unusable, `georoute` stops before downloading the file.
+Uncached requests such as `--bgpkit-collectors` also fail. Use `--mrt-sources` with a local dump instead.
+Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk writes.
+
 | Flag | Environment variable | Default | Purpose |
 |---|---|---|---|
 | `--sources` | `GEOROUTE_SOURCES` | `""` | Comma-separated providers: `rir`, `ripe`, `ipinfo`, `iplocate`, `dbip`, `ip2location`, `geofeed`, `mrt`, `bgptools`, `ipintel`. |
-| `--sources-cache-dir` | `GEOROUTE_SOURCES_CACHE_DIR` | `/var/lib/georoute/sources` | Disk cache directory for multi-source downloads. |
+| `--sources-cache-dir` | `GEOROUTE_SOURCES_CACHE_DIR` | `/var/lib/georoute/sources` | Required for file downloads, including uncached ones. Each download uses a private `.staging-*` subdirectory (`0700`). |
 | `--rir-registries` | `GEOROUTE_RIR_REGISTRIES` | all 5 RIRs | Comma-separated RIRs (`ripencc,arin,apnic,lacnic,afrinic`). |
 | `--rir-sources` | `GEOROUTE_RIR_SOURCES` | `""` | Explicit RIR delegated file paths or HTTPS URLs. |
 | `--ipinfo-token-file` | `GEOROUTE_IPINFO_TOKEN_FILE` | `""` | Regular `0600` IPinfo API token file (`Bearer` auth). |

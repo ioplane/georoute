@@ -79,6 +79,25 @@ sudo vtysh -c 'show bgp ipv4 unicast summary'
 
 ## Step 6 — Enable systemd oneshot timer or long-lived daemon
 
+### File ownership and download staging
+
+Give the `frr` group read access to `/etc/frr/frr.conf` and write and search access to `/etc/frr`.
+The unit keeps `SupplementaryGroups=frr frrvty` for FRR files and sockets.
+Group membership alone cannot transfer ownership to `frr:frr`.
+The unit includes `CAP_CHOWN` in both `CapabilityBoundingSet` and `AmbientCapabilities`.
+`georoute` sets permissions on its own temporary file before changing ownership, so it needs no `CAP_FOWNER`.
+If `chown` fails, `georoute` removes the temporary file and leaves `frr.conf` unchanged.
+See [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html).
+
+Keep `--sources-cache-dir` under `/var/lib/georoute`, the writable `StateDirectory`.
+Use a real directory that only the service can modify.
+`PrivateTmp=true` isolates `/tmp` and `/var/tmp` and systemd cleans them when the service stops.
+See [systemd.exec(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html).
+For each file download, `georoute` creates a `.staging-*` directory (`0700`) inside the cache.
+It publishes complete downloads by atomic rename on the same filesystem.
+It removes temporary files on failure or after reading an uncached download.
+`--dry-run` creates neither directory and rejects file downloads without a fresh cache entry.
+
 ### Option A: Oneshot timer (`georoute@<cc>.timer`, recommended default)
 
 ```bash
