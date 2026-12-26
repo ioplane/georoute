@@ -3,6 +3,7 @@ package cover
 import (
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -20,7 +21,7 @@ func TestAggregateAndCanMergeInvariants(t *testing.T) {
 		p("192.0.2.128/25"),
 		p("192.0.2.64/26"),
 		p("192.0.2.0/26"),
-		p("192.0.2.1/27"), // unmasked input: caller slice must not be mutated
+		p("192.0.2.1/27"),
 	}
 	origCopy := slices.Clone(in)
 	got := Aggregate(in)
@@ -32,7 +33,6 @@ func TestAggregateAndCanMergeInvariants(t *testing.T) {
 		t.Fatalf("Aggregate mutated input slice: got %v, want %v", in, origCopy)
 	}
 
-	// Identical prefixes are NOT disjoint siblings and must never return CanMerge == true.
 	if CanMerge(p("192.0.2.0/25"), p("192.0.2.0/25")) {
 		t.Fatal("CanMerge returned true for identical prefix")
 	}
@@ -41,6 +41,40 @@ func TestAggregateAndCanMergeInvariants(t *testing.T) {
 	}
 	if !CanMerge(p("192.0.2.0/25"), p("192.0.2.128/25")) {
 		t.Fatal("CanMerge returned false for adjacent sibling prefixes")
+	}
+}
+
+func TestDiffAndSubtractAndVerifyFamily(t *testing.T) {
+	t.Parallel()
+	p := netip.MustParsePrefix
+
+	out, err := SubtractAndVerifyFamily(
+		[]netip.Prefix{p("192.0.2.0/24")},
+		[]netip.Prefix{p("192.0.2.0/26"), p("192.0.2.192/26")},
+	)
+	if err != nil {
+		t.Fatalf("SubtractAndVerifyFamily failed: %v", err)
+	}
+	want := []netip.Prefix{p("192.0.2.64/26"), p("192.0.2.128/26")}
+	if !slices.Equal(out, want) {
+		t.Fatalf("SubtractAndVerifyFamily = %v, want %v", out, want)
+	}
+
+	changes, err := Diff([]netip.Prefix{p("192.0.2.0/24")}, []netip.Prefix{p("192.0.2.0/25"), p("198.51.100.0/25")})
+	if err != nil {
+		t.Fatalf("Diff failed: %v", err)
+	}
+	if changes.DropRatio.String() != "1/2" {
+		t.Fatalf("DropRatio = %s, want 1/2", changes.DropRatio.String())
+	}
+	canon, err := changes.CanonicalJSON()
+	if err != nil || !strings.Contains(string(canon), `"drop_ratio":"1/2"`) {
+		t.Fatalf("CanonicalJSON = %s, err=%v", string(canon), err)
+	}
+
+	add, del := PrefixDiff([]netip.Prefix{p("192.0.2.0/24")}, []netip.Prefix{p("198.51.100.0/24")})
+	if !slices.Equal(add, []netip.Prefix{p("198.51.100.0/24")}) || !slices.Equal(del, []netip.Prefix{p("192.0.2.0/24")}) {
+		t.Fatalf("PrefixDiff add=%v del=%v", add, del)
 	}
 }
 
@@ -66,4 +100,39 @@ func FuzzAggregateIdempotentAndMinimal(f *testing.F) {
 			}
 		}
 	})
+}
+
+func FuzzDifferenceAndMinimalCover(f *testing.F) {
+	f.Add([]byte{0, 24, 1, 25}, []byte{0, 26})
+	f.Add([]byte{192, 16, 128, 17}, []byte{192, 18})
+	f.Add([]byte{10, 8, 10, 24}, []byte{10, 16})
+
+	f.Fuzz(func(t *testing.T, rawSrc, rawCuts []byte) {
+		src := decodeFuzzIPv4Prefixes(rawSrc)
+		cuts := decodeFuzzIPv4Prefixes(rawCuts)
+		if len(src) == 0 {
+			return
+		}
+		out, err := SubtractAndVerifyFamily(src, cuts)
+		if err != nil {
+			return
+		}
+		for _, p := range out {
+			if !p.IsValid() || p != p.Masked() || p.Bits() == 0 {
+				t.Fatalf("non-canonical or zero-length output prefix: %v", p)
+			}
+		}
+	})
+}
+
+func decodeFuzzIPv4Prefixes(raw []byte) []netip.Prefix {
+	const maxItems = 16
+	var out []netip.Prefix
+	for i := 0; i+1 < len(raw) && len(out) < maxItems; i += 2 {
+		addr := netip.AddrFrom4([4]byte{192, 0, 2, raw[i]})
+		bits := 24 + int(raw[i+1]%9)
+		out = append(out, netip.PrefixFrom(addr, bits).Masked())
+	}
+
+	return out
 }

@@ -1,0 +1,265 @@
+package telemetry
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"go.uber.org/goleak"
+)
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
+
+func TestLoggerFormatsLevelsAndRunID(t *testing.T) {
+	t.Parallel()
+
+	var buf bytes.Buffer
+	logger, err := NewLogger("json", "info", &buf)
+	if err != nil {
+		t.Fatalf("NewLogger json: %v", err)
+	}
+	runID := NewRunID()
+	logger = WithRunID(logger, runID)
+	logger.Debug("dropped")
+	logger.Info("hello", slog.String("country", "ru"))
+
+	got := buf.String()
+	if strings.Contains(got, "dropped") {
+		t.Fatalf("debug leaked at level=info: %s", got)
+	}
+	var rec map[string]any
+	if err = json.Unmarshal([]byte(got), &rec); err != nil {
+		t.Fatalf("json decode: %v", err)
+	}
+	if rec["msg"] != "hello" || rec["country"] != "ru" || rec["run_id"] != runID {
+		t.Fatalf("unexpected log record: %v", rec)
+	}
+
+	var textBuf bytes.Buffer
+	textLogger, err := NewLogger("text", "debug", &textBuf)
+	if err != nil {
+		t.Fatalf("NewLogger text: %v", err)
+	}
+	PrintSample(textLogger, "v4-bgp", "a\nb\nc\nd\ne\nf", true)
+	if !strings.Contains(textBuf.String(), "label=v4-bgp") {
+		t.Fatalf("missing sample output: %s", textBuf.String())
+	}
+
+	if _, err = NewLogger("yaml", "info", &buf); !errors.Is(err, ErrInvalidLogFormat) {
+		t.Fatalf("expected ErrInvalidLogFormat, got %v", err)
+	}
+	if _, err = NewLogger("json", "loud", &buf); !errors.Is(err, ErrInvalidLogLevel) {
+		t.Fatalf("expected ErrInvalidLogLevel, got %v", err)
+	}
+}
+
+func TestMetricsAndHealthServer(t *testing.T) {
+	t.Parallel()
+
+	reg := prometheus.NewRegistry()
+	m := NewMetrics(reg, "ru")
+	m.ObserveRun(ResultSuccess, time.Second)
+	m.ObserveFetch("fresh", ResultSuccess, 200*time.Millisecond)
+	m.ObserveNftApply(ResultSuccess, 50*time.Millisecond)
+	m.ObserveFrrReload(ResultRolledBack, time.Second)
+	m.SetPrefixCount("v4", "merged", 8626)
+	m.SetLastSuccess(time.Unix(1_700_000_000, 0))
+	m.SetCacheAge(45 * time.Second)
+
+	if v := testutil.ToFloat64(m.runsTotal.WithLabelValues("ru", ResultSuccess)); v != 1 {
+		t.Fatalf("runsTotal = %v, want 1", v)
+	}
+	if v := testutil.ToFloat64(m.prefixesCount.WithLabelValues("ru", "v4", "merged")); v != 8626 {
+		t.Fatalf("prefixesCount = %v, want 8626", v)
+	}
+
+	dir := t.TempDir()
+	markerPath := filepath.Join(dir, "last-success-ru")
+	if _, err := LastSuccessAge(markerPath); !errors.Is(err, ErrLastSuccessMissing) {
+		t.Fatalf("expected ErrLastSuccessMissing, got %v", err)
+	}
+
+	hs := newTestHealthServer(t, markerPath, 24*time.Hour)
+	rec := httptest.NewRecorder()
+	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", http.NoBody))
+	if rec.Code == http.StatusOK {
+		t.Fatal("expected /ready 503 before WriteLastSuccess")
+	}
+
+	if err := WriteLastSuccess(markerPath); err != nil {
+		t.Fatalf("WriteLastSuccess: %v", err)
+	}
+	rec = httptest.NewRecorder()
+	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", http.NoBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("/ready after WriteLastSuccess = %d, want 200", rec.Code)
+	}
+
+	old := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(markerPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", http.NoBody))
+	if rec.Code == http.StatusOK {
+		t.Fatal("expected /ready 503 on stale marker")
+	}
+
+	// Default pprof must return 404; opt-in must return 200.
+	rec = httptest.NewRecorder()
+	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/", http.NoBody))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("default /debug/pprof/ = %d, want 404", rec.Code)
+	}
+	optInHS, err := NewServerOpts(":0", markerPath, "ru", 24*time.Hour, true)
+	if err != nil {
+		t.Fatalf("NewServerOpts: %v", err)
+	}
+	t.Cleanup(optInHS.stopBackgroundLoop)
+	rec = httptest.NewRecorder()
+	optInHS.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/", http.NoBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("opt-in /debug/pprof/ = %d, want 200", rec.Code)
+	}
+}
+
+func TestHealthServerStartShutdownLifecycle(t *testing.T) {
+	t.Parallel()
+	hs := newTestHealthServer(t, filepath.Join(t.TempDir(), "missing"), 24*time.Hour)
+
+	lc := &net.ListenConfig{}
+	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listener: %v", err)
+	}
+	hs.ln = ln
+	addr := "http://" + ln.Addr().String()
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- hs.Start(t.Context())
+	}()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, addr+"/live", http.NoBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("GET /live failed: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("/live HTTP %d, want 200", resp.StatusCode)
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	if err := hs.Shutdown(shutdownCtx); err != nil {
+		t.Fatalf("Shutdown: %v", err)
+	}
+	if err := <-doneCh; err != nil {
+		t.Fatalf("Start returned %v, want nil", err)
+	}
+}
+
+func TestRefreshLoopSemantics(t *testing.T) {
+	t.Parallel()
+	discard := slog.New(slog.DiscardHandler)
+
+	// 1. Oneshot (interval == 0).
+	var oneshotCount atomic.Int32
+	if err := RefreshLoop(t.Context(), 0, func(context.Context) { oneshotCount.Add(1) }, nil, discard, nil); err != nil {
+		t.Fatalf("oneshot RefreshLoop: %v", err)
+	}
+	if oneshotCount.Load() != 1 {
+		t.Fatalf("oneshot invocations = %d, want 1", oneshotCount.Load())
+	}
+
+	// 2. Deterministic tick, overlap skip, and in-flight drain via testing/synctest (zero time.Sleep).
+	synctest.Test(t, func(t *testing.T) {
+		reg := prometheus.NewRegistry()
+		m := NewMetrics(reg, "ru")
+
+		var (
+			started   atomic.Int32
+			finished  atomic.Int32
+			stopCount atomic.Int32
+		)
+		release := make(chan struct{})
+		ch := make(chan time.Time)
+		tf := func(time.Duration) (<-chan time.Time, func()) {
+			return ch, func() { stopCount.Add(1) }
+		}
+
+		ctx, cancel := context.WithCancel(t.Context())
+		doneCh := make(chan error, 1)
+		go func() {
+			doneCh <- RefreshLoop(ctx, time.Hour, func(context.Context) {
+				started.Add(1)
+				<-release
+				finished.Add(1)
+			}, tf, discard, m)
+		}()
+
+		synctest.Wait()
+		if started.Load() != 1 {
+			t.Fatalf("initial cycle not started: %d", started.Load())
+		}
+
+		// Fire an overlapping tick while release is still blocked.
+		ch <- time.Now()
+		synctest.Wait()
+		if v := testutil.ToFloat64(m.skippedOverlapTotal.WithLabelValues("ru")); v != 1 {
+			t.Fatalf("skippedOverlapTotal = %v, want 1", v)
+		}
+
+		// Cancel while in-flight: RefreshLoop must wait until release closes.
+		cancel()
+		synctest.Wait()
+		select {
+		case err := <-doneCh:
+			t.Fatalf("RefreshLoop returned before in-flight work completed: %v", err)
+		default:
+		}
+
+		close(release)
+		synctest.Wait()
+		if err := <-doneCh; err != nil {
+			t.Fatalf("RefreshLoop error: %v", err)
+		}
+		if finished.Load() != 1 || stopCount.Load() != 1 {
+			t.Fatalf("finished=%d stopCount=%d, want 1 and 1", finished.Load(), stopCount.Load())
+		}
+	})
+}
+
+func newTestHealthServer(t *testing.T, lastSuccessPath string, maxAge time.Duration) *Server {
+	t.Helper()
+	hs, err := NewServer(":0", lastSuccessPath, "ru", maxAge)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	t.Cleanup(hs.stopBackgroundLoop)
+
+	return hs
+}

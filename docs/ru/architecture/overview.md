@@ -71,3 +71,24 @@ sequenceDiagram
 Локально сгенерированные пакеты попадают в цепочку `output` уже после первичного выбора маршрута. Тип цепочки `type route hook output priority mangle` заставляет ядро повторить поиск в FIB после установки `meta mark set`.
 
 На интерфейсах Linux VRF входящий пакет проходит `prerouting` дважды (сначала на slave-интерфейсе, затем на устройстве VRF). Правило `meta iifkind "vrf" return` в начале цепочки пропускает повторный проход и сохраняет константную стоимость поиска O(log n) по дереву интервалов.
+
+## Границы пакетов и ациклический граф зависимостей
+
+Согласно [ADR-0003](../adr/0003-adopt-vertical-slice-package-architecture.md), Go-модуль разделён на точки входа в `cmd/` и четыре ациклических уровня в `internal/`, контролируемых через `cmd/repoquality`:
+
+```mermaid
+flowchart TD
+    Cmd["Уровень 3: cmd/georoute, cmd/repoquality, cmd/cimetadata"] --> App["Уровень 2: internal/app и internal/repoquality"]
+    App --> Sources["Уровень 1 Источники: internal/ripe, ipintel, providers, bgptools, extras"]
+    App --> Targets["Уровень 1 Цели: internal/frr, gobgp, iosxe"]
+    App --> Telemetry["Уровень 1 Наблюдаемость: internal/telemetry"]
+    Sources --> Core["Уровень 0 Доменное ядро: internal/cover, manifest, provenance"]
+    Sources --> FSIO["Уровень 0 Файловые примитивы: internal/fsio"]
+    Targets --> Core
+    Targets --> FSIO
+    Targets --> Telemetry
+    Telemetry --> FSIO
+```
+
+- **Чистое доменное ядро** (`internal/cover`, `internal/manifest`, `internal/provenance`) не импортирует пакеты HTTP, запуска процессов и файловой системы.
+- **Вертикальные срезы источников и целей** полностью изолированы друг от друга; сборку конвейера и вызов цели выполняет `internal/app`.

@@ -13,9 +13,9 @@ This contract defines how files, packages, CLI flags, routing objects, branches,
 | Artifact kind | Pattern | Example | Enforcing check |
 |---|---|---|---|
 | Go module path | `github.com/ioplane/georoute` | `github.com/ioplane/georoute/internal/cover` | `go vet ./...` |
-| Go package directory | lowercase single noun, no underscores | `internal/ipintel`, `internal/repoquality` | `golangci-lint run ./...` (`revive`) |
-| CLI flag | lowercase `kebab-case` | `--frr-reload-mode`, `--gobgp-exclude-file` | `registerMainFlags` + unit tests |
-| Environment variable | `GEOROUTE_` + uppercase `SNAKE_CASE` of CLI flag | `GEOROUTE_FRR_RELOAD_MODE` | `flagEnvName` in `env.go` |
+| Go package directory | lowercase single noun, no underscores | `internal/ipintel`, `internal/frr` | `golangci-lint run ./...` + `no-generic-package-name` |
+| CLI flag | lowercase `kebab-case` | `--frr-reload-mode`, `--gobgp-exclude-file` | `RegisterMainFlags` + unit tests |
+| Environment variable | `GEOROUTE_` + uppercase `SNAKE_CASE` of CLI flag | `GEOROUTE_FRR_RELOAD_MODE` | `FlagEnvName` in `internal/app/env.go` |
 | FRR route-map (derived) | `MARK-<CC>-EXIT` | `MARK-UZ-EXIT` | `TestApplyDefaults` + `frrName` regex |
 | FRR marker pair (derived) | `  ! BEGIN-<CC>-FEED-V{4,6}` / `  ! END-<CC>-FEED-V{4,6}` | `  ! BEGIN-RU-FEED-V4` | `TestMarkers` + `cutStrictMarkerBlock` |
 | `nftables` interval sets | `<cc>_v4`, `<cc>_v6` in `inet pbr` | `uz_v4`, `uz_v6` | `nftIdentPattern` + `v4 != v6` startup check |
@@ -37,6 +37,6 @@ This contract defines how files, packages, CLI flags, routing objects, branches,
 |---|---|---|
 | `--nftSetV4` / `GEOROUTE_nftSetV4` | `--nft-set-v4` / `GEOROUTE_NFT_SET_V4` | Violates `kebab-case` flag and `GEOROUTE_` env derivation |
 | `docs/en/only-english.md` (no `docs/ru/` pair) | `docs/en/glossary.md` + `docs/ru/glossary.md` | Fails `bilingual-doc-parity` in `cmd/repoquality` |
-| `scripts/release.sh` | `cmd/repoquality/main.go` or `ci/metadata.go` | Fails `no-shell-script` in `cmd/repoquality` |
+| `scripts/release.sh` | `cmd/repoquality/main.go` or `cmd/cimetadata/main.go` | Fails `no-shell-script` in `cmd/repoquality` |
 | Live public unicast IP or internal ASN in tests | `198.51.100.0/24` and ASN `65536` | Fails `no-private-leak` (must use RFC 5737 / RFC 3849 / RFC 5398) |
 | `uses: actions/checkout@v7` | `uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1` | Fails `workflow-action-sha-pin` in `cmd/repoquality` |

@@ -71,3 +71,24 @@ Three invariants prevent routing loops and config corruption:
 Local packets already hold an initial route decision when they enter netfilter `output`. Declaring `type route hook output priority mangle` forces the kernel to re-run FIB lookup whenever `meta mark set` modifies the packet mark.
 
 On Linux VRF interfaces, ingress packets traverse `prerouting` twice (slave interface first, VRF master device second). The scaffold rule `meta iifkind "vrf" return` skips the second pass while keeping O(log n) interval-set lookup on the first pass.
+
+## Package boundaries and dependency DAG
+
+Per [ADR-0003](../adr/0003-adopt-vertical-slice-package-architecture.md), the Go module is split into command entrypoints under `cmd/` and four acyclic internal tiers enforced by `cmd/repoquality`:
+
+```mermaid
+flowchart TD
+    Cmd["Tier 3: cmd/georoute, cmd/repoquality, cmd/cimetadata"] --> App["Tier 2: internal/app & internal/repoquality"]
+    App --> Sources["Tier 1 Sources: internal/ripe, ipintel, providers, bgptools, extras"]
+    App --> Targets["Tier 1 Targets: internal/frr, gobgp, iosxe"]
+    App --> Telemetry["Tier 1 Observability: internal/telemetry"]
+    Sources --> Core["Tier 0 Pure Domain: internal/cover, manifest, provenance"]
+    Sources --> FSIO["Tier 0 File Safety: internal/fsio"]
+    Targets --> Core
+    Targets --> FSIO
+    Targets --> Telemetry
+    Telemetry --> FSIO
+```
+
+- **Pure domain packages** (`internal/cover`, `internal/manifest`, `internal/provenance`) contain zero HTTP, process, or filesystem imports.
+- **Source and target vertical slices** never import each other directly; `internal/app` coordinates source ingestion and target dispatch.

@@ -15,7 +15,7 @@ RUN go mod download
 
 COPY . .
 RUN mkdir -p /out/state /out/tmp \
-    && go build -trimpath -buildvcs=false -ldflags="-s -w -X 'main.version=${SEMVER}'" -o /out/georoute .
+    && go build -trimpath -buildvcs=false -ldflags="-s -w -X 'main.version=${SEMVER}'" -o /out/georoute ./cmd/georoute
 
 FROM scratch
 

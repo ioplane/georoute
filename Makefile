@@ -22,7 +22,7 @@ help: ## show this help
 	@awk 'BEGIN{FS=":.*##"; printf "Targets:\n"} /^[a-zA-Z_-]+:.*##/ {printf "  %-20s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 
 build: ## compile the binary
-	CGO_ENABLED=0 go build $(GOFLAGS) -o $(BIN) .
+	CGO_ENABLED=0 go build $(GOFLAGS) -o $(BIN) ./cmd/georoute
 
 install: build ## install binary to /usr/local/bin
 	install -m 0755 $(BIN) $(INSTALL_BIN)

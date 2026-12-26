@@ -1,0 +1,647 @@
+package app
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/ioplane/georoute/internal/bgptools"
+	"github.com/ioplane/georoute/internal/frr"
+	"github.com/ioplane/georoute/internal/gobgp"
+	"github.com/ioplane/georoute/internal/iosxe"
+	"github.com/ioplane/georoute/internal/ipintel"
+	"github.com/ioplane/georoute/internal/ripe"
+	"github.com/ioplane/georoute/internal/telemetry"
+)
+
+const (
+	// SourceRIPE selects the RIPE Stat country-resource-list source.
+	SourceRIPE = "ripe"
+	// SourceIPIntel selects the edge IP intelligence HTTPS API source.
+	SourceIPIntel = "ipintel"
+	// SourceMulti selects the autonomous multi-source provenance engine.
+	SourceMulti = "multi"
+
+	// TargetFRR updates local FRRouting BGP marker blocks and nftables sets.
+	TargetFRR = "frr"
+	// TargetFile renders canonical newline-delimited IPv4 CIDRs.
+	TargetFile = "file"
+	// TargetGoBGPFeed renders a schema-1 GoBGP JSON prefix feed.
+	TargetGoBGPFeed = "gobgp-feed"
+	// TargetIOSXE renders or applies Cisco IOS XE prefix-list/route-map configuration.
+	TargetIOSXE = "iosxe"
+
+	// TargetModeApply mutates the live target (FRR or IOS XE over SSH).
+	TargetModeApply = "apply"
+	// TargetModeRender writes a rendered artifact without mutating live daemons.
+	TargetModeRender = "render"
+	// TargetOutputStdout selects standard output for rendered target artifacts.
+	TargetOutputStdout = "-"
+
+	// DefaultTarget is the default target ("frr").
+	DefaultTarget = TargetFRR
+	// DefaultTargetMode is the default target mode ("apply").
+	DefaultTargetMode = TargetModeApply
+	// DefaultRunTimeout bounds a single refresh cycle.
+	DefaultRunTimeout = 5 * time.Minute
+	// DefaultCacheMaxAge bounds RIPE/provider disk cache freshness.
+	DefaultCacheMaxAge = 7 * 24 * time.Hour
+	// DefaultReadyMaxAge bounds /ready last-success freshness.
+	DefaultReadyMaxAge = 24 * time.Hour
+	// DefaultHTTPTimeout bounds per-request HTTP downloads.
+	DefaultHTTPTimeout = 60 * time.Second
+	// DefaultRetryAttempts is the default RIPE Stat retry count.
+	DefaultRetryAttempts = 3
+	// DefaultRetryBaseDelay is the linear backoff base delay between retries.
+	DefaultRetryBaseDelay = 2 * time.Second
+	// DefaultSourcesCacheDir stores cached multi-source feeds.
+	DefaultSourcesCacheDir = "/var/lib/georoute/sources"
+)
+
+var (
+	// ErrInvalidStartup reports invalid duration, count, or startup flag combinations.
+	ErrInvalidStartup = errors.New("invalid startup flag configuration")
+	// ErrInvalidSource reports an unsupported --source value.
+	ErrInvalidSource = errors.New("invalid --source value")
+	// ErrInvalidCountry reports an invalid ISO-3166 alpha-2 --country value.
+	ErrInvalidCountry = errors.New("invalid --country code")
+	// ErrInvalidIPIntel reports invalid --ipintel-* flag combinations.
+	ErrInvalidIPIntel = errors.New("invalid IP intelligence flag configuration")
+	// ErrUnsupportedTarget reports an unknown --target value.
+	ErrUnsupportedTarget = errors.New("unsupported target")
+	// ErrUnsupportedTargetMode reports a --mode unsupported by the chosen --target.
+	ErrUnsupportedTargetMode = errors.New("unsupported target mode")
+
+	asciiCountryPattern = regexp.MustCompile(`^[A-Za-z]{2}$`)
+)
+
+// ArtifactFlags holds offline manifest-signing, verification, and CIDR-diff CLI flags.
+type ArtifactFlags struct {
+	ManifestOut    string
+	KeyFile        string
+	VerifyManifest string
+	VerifyFeed     string
+	DiffPrev       string
+	DiffNext       string
+	MaxDrop        string
+}
+
+// MultiSourceFlags holds CLI flags for autonomous multi-source ingestion and provenance filtering.
+type MultiSourceFlags struct {
+	Sources                   string
+	SourcesCacheDir           string
+	RIRRegistries             string
+	RIRSources                string
+	IPInfoTokenFile           string
+	IPInfoURL                 string
+	IPInfoAPIURL              string
+	IPInfoASNs                string
+	IPLocateTokenFile         string
+	IPLocateCountryURL        string
+	IPLocateASNURL            string
+	DBIPBaseURL               string
+	DBIPCountryURL            string
+	DBIPASNURL                string
+	IP2LocationTokenFile      string
+	IP2LocationDB             string
+	IP2ProxyDB                string
+	GeofeedSources            string
+	MRTSources                string
+	BGPKITCollectors          string
+	BGPKITBrokerURL           string
+	RPKIVRPSource             string
+	ASNCatalogSource          string
+	BlocklistSources          string
+	ExcludeProviderTypes      string
+	GoBGPPolicyFilter         string
+	IPInfoBatchASNs           bool
+	IPLocateAllowOpenFallback bool
+	BGPToolsAutoCountryASNs   bool
+	PolicyByProvider          bool
+	RequireDFZAnnounced       bool
+	ExcludeSpecialUse         bool
+	ExcludeDocumentation      bool
+	StrictIPv6Global          bool
+	AllowInsecureLoopback     bool
+}
+
+// Flags holds the full parsed CLI and environment configuration for georoute.
+type Flags struct {
+	ArtifactFlags
+
+	Source                  string
+	IPIntelURL              string
+	IPIntelTokenFile        string
+	IPIntelCAFile           string
+	IPIntelBlocklists       string
+	FRRReloadMode           string
+	VtyshBinary             string
+	BGPToolsASNs            string
+	BGPToolsAgent           string
+	BGPToolsCache           string
+	BGPToolsOutput          string
+	FRRConf                 string
+	LockFile                string
+	Country                 string
+	RouteMap                string
+	NftSetV4                string
+	NftSetV6                string
+	MarkerPrefix            string
+	FeedURL                 string
+	ExtrasV4File            string
+	ExtrasV6File            string
+	CacheFile               string
+	HTTPAddr                string
+	LastSuccessFile         string
+	LogFormat               string
+	LogLevel                string
+	FRRReloadScript         string
+	NftBinary               string
+	Target                  string
+	TargetMode              string
+	TargetOutput            string
+	GoBGPCommunity          string
+	GoBGPLocalPref          string
+	GoBGPNextHop            string
+	GoBGPFamily             string
+	GoBGPExcludeFile        string
+	IOSXEPrefixList         string
+	IOSXERouteMap           string
+	IOSXEStaticNextHop      string
+	IOSXEStaticRouteMap     string
+	IOSXEStaticRouteName    string
+	IOSXEBGPAS              string
+	IOSXESSHHost            string
+	IOSXESSHUser            string
+	IOSXESSHKeyFile         string
+	IOSXEKnownHostsFile     string
+	IOSXEVRFLeakRouteMap    string
+	Multi                   MultiSourceFlags
+	RunTimeout              time.Duration
+	CacheMaxAge             time.Duration
+	ReadyMaxAge             time.Duration
+	HTTPTimeout             time.Duration
+	FRRReloadTimeout        time.Duration
+	NftTimeout              time.Duration
+	IOSXESSHTimeout         time.Duration
+	RetryBaseDelay          time.Duration
+	RefreshInterval         time.Duration
+	RetryAttempts           int
+	IOSXESSHPort            int
+	IOSXERouteMapSeq        int
+	IOSXERouteMapDenySeq    int
+	IOSXEVRFLeakRouteMapSeq int
+	IOSXEStaticTag          int
+	IOSXEApplyMaxPrefixes   int
+	BGPToolsMerge           bool
+	IOSXESaveConfig         bool
+	ReloadOK                bool
+	DryRun                  bool
+	Force                   bool
+	UpdateNft               bool
+	IOSXEReplacePrefixList  bool
+	EnablePprof             bool
+}
+
+// RegisterMainFlags binds all georoute CLI flags onto fs.
+//
+//nolint:funlen // Declarative CLI flag registration table preserving 1:1 public contract.
+func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
+	fs.BoolVar(showVersion, "version", false, "print version and exit")
+	fs.StringVar(&flags.FRRConf, "frr-conf", frr.DefaultConfPath, "path to FRR config")
+	fs.StringVar(&flags.FRRReloadMode, "frr-reload-mode", frr.DefaultReloadMode,
+		"FRR update: incremental, reload or none")
+	fs.StringVar(&flags.VtyshBinary, "vtysh-binary", frr.DefaultVtyshBinary, "incremental vtysh executable")
+	fs.DurationVar(&flags.RunTimeout, "run-timeout", DefaultRunTimeout, "per-cycle execution time budget")
+	fs.StringVar(&flags.BGPToolsASNs, "bgptools-asns", "", "comma-separated numeric origin ASNs")
+	fs.StringVar(&flags.BGPToolsAgent, "bgptools-user-agent", "", "contact User-Agent for bgp.tools")
+	fs.StringVar(&flags.BGPToolsCache, "bgptools-cache-dir", "", "dedicated bgp.tools cache directory")
+	fs.StringVar(&flags.BGPToolsOutput, "bgptools-output", "", "candidate extras file")
+	fs.BoolVar(&flags.BGPToolsMerge, "bgptools-merge", false, "include candidates in routing")
+	fs.BoolVar(&flags.ReloadOK, "reload", true, "run frr-reload on change")
+	fs.BoolVar(&flags.DryRun, "dry-run", false, "print summary without writing files or reloading")
+	fs.BoolVar(&flags.Force, "force", false, "force write even if unchanged")
+	fs.BoolVar(&flags.UpdateNft, "nft", true, "atomically replace nft set inet pbr {<cc>_v4,<cc>_v6}")
+	fs.StringVar(&flags.LockFile, "lock-file", "", "exclusive flock path (default /run/georoute-<cc>.lock)")
+	fs.StringVar(&flags.Country, "country", "RU", "ISO-3166 alpha-2 country code (RU, UZ, KZ, …)")
+	fs.StringVar(&flags.RouteMap, "route-map", "", "FRR route-map name (default MARK-<CC>-EXIT)")
+	fs.StringVar(&flags.NftSetV4, "nft-set-v4", "", "nftables v4 set name (default <cc>_v4)")
+	fs.StringVar(&flags.NftSetV6, "nft-set-v6", "", "nftables v6 set name (default <cc>_v6)")
+	fs.StringVar(&flags.MarkerPrefix, "marker-prefix", "",
+		"marker comment prefix between BEGIN-/END- and -V4/-V6 (default <CC>-FEED)")
+	fs.StringVar(&flags.Source, "source", SourceRIPE,
+		"prefix source: ripe|ipintel|multi (or comma-separated provider list)")
+	RegisterMultiSourceFlags(fs, &flags.Multi)
+	fs.StringVar(&flags.IPIntelURL, "ipintel-url", "",
+		"IP intelligence HTTPS base URL (required when --source=ipintel)")
+	fs.StringVar(&flags.IPIntelTokenFile, "ipintel-token-file", "",
+		"path to mode-0600 bearer token file (required when --source=ipintel)")
+	fs.StringVar(&flags.IPIntelCAFile, "ipintel-ca-file", "",
+		"optional PEM CA bundle replacing system roots for --source=ipintel")
+	fs.StringVar(&flags.IPIntelBlocklists, "ipintel-blocklists", "",
+		"optional comma-separated blocklist names to subtract when --source=ipintel")
+	fs.StringVar(&flags.FeedURL, "feed-url", "", "RIPE Stat URL (default country-resource-list for <cc>)")
+	fs.StringVar(&flags.ExtrasV4File, "extras-v4-file", "", "path to operator-maintained IPv4 prefix list")
+	fs.StringVar(&flags.ExtrasV6File, "extras-v6-file", "", "path to operator-maintained IPv6 prefix list")
+	fs.StringVar(&flags.CacheFile, "cache-file", "", "path to gzipped JSON cache of last valid RIPE response")
+	fs.DurationVar(&flags.CacheMaxAge, "cache-max-age", 0, "maximum age of the cache file (default 7d)")
+	fs.StringVar(&flags.HTTPAddr, "http-addr", "",
+		"listen address for /live, /ready and /metrics HTTP server; empty disables it")
+	fs.BoolVar(&flags.EnablePprof, "enable-pprof", false,
+		"expose /debug/pprof/ on --http-addr (restrict --http-addr to loopback)")
+	fs.StringVar(&flags.LastSuccessFile, "last-success-file", "",
+		"timestamp marker written after each successful run (default /var/lib/georoute/last-success-<cc>)")
+	fs.DurationVar(&flags.ReadyMaxAge, "ready-max-age", 0,
+		"maximum age of last-success before /ready returns 503 (default 24h)")
+	fs.StringVar(&flags.LogFormat, "log-format", "", "log output format: text|json (default text)")
+	fs.StringVar(&flags.LogLevel, "log-level", "", "minimum log level: debug|info|warn|error (default info)")
+	fs.DurationVar(&flags.HTTPTimeout, "http-timeout", 0, "per-request timeout for RIPE Stat fetch (default 60s)")
+	fs.DurationVar(&flags.FRRReloadTimeout, "frr-reload-timeout", 0, "timeout for FRR reload/vtysh (default 3m)")
+	fs.DurationVar(&flags.NftTimeout, "nft-timeout", 0, "timeout for nft set replacement (default 30s)")
+	fs.IntVar(&flags.RetryAttempts, "retry-attempts", 0, "RIPE Stat fetch attempts before cache fallback (default 3)")
+	fs.DurationVar(&flags.RetryBaseDelay, "retry-base-delay", 0, "base delay for linear retry backoff (default 2s)")
+	fs.StringVar(&flags.FRRReloadScript, "frr-reload-script", "", "path to frr-reload.py")
+	fs.StringVar(&flags.NftBinary, "nft-binary", "", "path to nft binary (default /usr/sbin/nft)")
+	fs.StringVar(&flags.Target, "target", "", "prefix-loader target: frr|file|iosxe|gobgp-feed (default frr)")
+	RegisterFeedFlags(fs, flags)
+	fs.StringVar(&flags.TargetMode, "mode", "", "target mode: render|apply (default apply)")
+	fs.StringVar(&flags.TargetOutput, "target-output", "", "rendered target artifact path; '-' writes to stdout")
+	registerIOSXEFlags(fs, flags)
+	fs.DurationVar(&flags.RefreshInterval, "refresh-interval", 0,
+		"when >0, re-run the work pipeline on an internal ticker (daemon mode); 0 runs once")
+}
+
+// RegisterFeedFlags binds GoBGP feed and offline artifact flags onto fs.
+func RegisterFeedFlags(fs *flag.FlagSet, f *Flags) {
+	f.RegisterArtifacts(fs)
+	fs.StringVar(&f.TargetMode, "target-mode", "", "alias for --mode")
+	fs.StringVar(&f.GoBGPCommunity, "gobgp-community", "", "comma-separated standard BGP communities")
+	fs.StringVar(&f.GoBGPLocalPref, "gobgp-local-pref", "", "decimal uint32 local preference")
+	fs.StringVar(&f.GoBGPNextHop, "gobgp-next-hop", "", "IPv4 or IPv6 next hop")
+	fs.StringVar(&f.GoBGPFamily, "gobgp-family", gobgp.FamilyAll, "address family to emit: all|ipv4|ipv6")
+	fs.StringVar(&f.GoBGPExcludeFile, "gobgp-exclude-file", "", "protected CIDRs, one per line")
+}
+
+func registerIOSXEFlags(fs *flag.FlagSet, flags *Flags) {
+	fs.StringVar(&flags.IOSXEPrefixList, "iosxe-prefix-list", "", "IOS XE prefix-list name")
+	fs.StringVar(&flags.IOSXERouteMap, "iosxe-route-map", "", "IOS XE route-map name")
+	fs.StringVar(&flags.IOSXEStaticNextHop, "iosxe-static-next-hop", "",
+		"IOS XE static route IPv4 next-hop used to originate generated prefixes")
+	fs.StringVar(&flags.IOSXEStaticRouteMap, "iosxe-static-route-map", "",
+		"IOS XE route-map name for redistribute static")
+	fs.StringVar(&flags.IOSXEStaticRouteName, "iosxe-static-route-name", "",
+		"IOS XE static route name for generated routes")
+	fs.StringVar(&flags.IOSXEBGPAS, "iosxe-bgp-as", "",
+		"IOS XE BGP AS used to render redistribute static route-map")
+	fs.StringVar(&flags.IOSXESSHHost, "iosxe-ssh-host", "", "IOS XE SSH host for apply mode")
+	fs.StringVar(&flags.IOSXESSHUser, "iosxe-ssh-user", "", "IOS XE SSH username for apply mode")
+	fs.StringVar(&flags.IOSXESSHKeyFile, "iosxe-ssh-key-file", "", "IOS XE 0600 SSH private key file")
+	fs.StringVar(&flags.IOSXEKnownHostsFile, "iosxe-known-hosts-file", "", "IOS XE SSH known_hosts file")
+	fs.StringVar(&flags.IOSXEVRFLeakRouteMap, "iosxe-vrf-leak-route-map", "",
+		"optional IOS XE route-map name used to leak generated prefixes into a VRF")
+	fs.IntVar(&flags.IOSXESSHPort, "iosxe-ssh-port", 0, "IOS XE SSH port (default 22)")
+	fs.DurationVar(&flags.IOSXESSHTimeout, "iosxe-ssh-timeout", 0, "IOS XE SSH timeout (default 30s)")
+	fs.IntVar(&flags.IOSXERouteMapSeq, "iosxe-route-map-seq", 0, "IOS XE route-map permit sequence (default 10)")
+	fs.IntVar(&flags.IOSXERouteMapDenySeq, "iosxe-route-map-deny-seq", 0,
+		"IOS XE route-map deny sequence (default 9999)")
+	fs.IntVar(&flags.IOSXEVRFLeakRouteMapSeq, "iosxe-vrf-leak-route-map-seq", 0,
+		"IOS XE VRF leak route-map permit sequence (default 20)")
+	fs.IntVar(&flags.IOSXEStaticTag, "iosxe-static-tag", 0, "optional IOS XE static route tag")
+	fs.IntVar(&flags.IOSXEApplyMaxPrefixes, "iosxe-apply-max-prefixes", iosxe.DefaultApplyMaxPrefixes,
+		"maximum IPv4 prefixes allowed in IOS XE apply mode")
+	fs.BoolVar(&flags.IOSXESaveConfig, "iosxe-save-config", false, "write memory after IOS XE apply postcheck")
+	fs.BoolVar(&flags.IOSXEReplacePrefixList, "iosxe-replace-prefix-list", false,
+		"render 'no ip prefix-list <name>' before IOS XE prefix-list entries")
+}
+
+// ApplyDefaults fills country-derived and runtime defaults when unset.
+func (f *Flags) ApplyDefaults() {
+	cc := strings.ToUpper(f.Country)
+	ccLower := strings.ToLower(f.Country)
+	f.applyBaseDefaults(cc, ccLower)
+	f.applyRuntimeDefaults(ccLower)
+	f.applyTargetDefaults()
+	f.applyIOSXEDefaults(cc)
+}
+
+func (f *Flags) applyBaseDefaults(cc, ccLower string) {
+	if f.Source == "" {
+		f.Source = SourceRIPE
+	}
+	if f.FRRConf == "" {
+		f.FRRConf = frr.DefaultConfPath
+	}
+	if f.FRRReloadMode == "" {
+		f.FRRReloadMode = frr.DefaultReloadMode
+	}
+	if f.VtyshBinary == "" {
+		f.VtyshBinary = frr.DefaultVtyshBinary
+	}
+	if f.RouteMap == "" {
+		f.RouteMap = "MARK-" + cc + "-EXIT"
+	}
+	if f.NftSetV4 == "" {
+		f.NftSetV4 = ccLower + "_v4"
+	}
+	if f.NftSetV6 == "" {
+		f.NftSetV6 = ccLower + "_v6"
+	}
+	if f.MarkerPrefix == "" {
+		f.MarkerPrefix = cc + "-FEED"
+	}
+	if f.FeedURL == "" {
+		f.FeedURL = ripe.FeedURL(cc)
+	}
+	if f.LockFile == "" {
+		f.LockFile = "/run/georoute-" + ccLower + ".lock"
+	}
+	if f.CacheFile == "" {
+		f.CacheFile = "/var/lib/georoute/feed-" + ccLower + ".json.gz"
+	}
+}
+
+func (f *Flags) applyRuntimeDefaults(ccLower string) {
+	if f.RunTimeout == 0 {
+		f.RunTimeout = DefaultRunTimeout
+	}
+	if f.CacheMaxAge == 0 {
+		f.CacheMaxAge = DefaultCacheMaxAge
+	}
+	if f.LastSuccessFile == "" {
+		f.LastSuccessFile = "/var/lib/georoute/last-success-" + ccLower
+	}
+	if f.ReadyMaxAge == 0 {
+		f.ReadyMaxAge = DefaultReadyMaxAge
+	}
+	if f.LogFormat == "" {
+		f.LogFormat = telemetry.LogFormatText
+	}
+	if f.LogLevel == "" {
+		f.LogLevel = telemetry.DefaultLogLevel
+	}
+	f.applyTimeoutAndRetryDefaults()
+}
+
+func (f *Flags) applyTimeoutAndRetryDefaults() {
+	if f.HTTPTimeout == 0 {
+		f.HTTPTimeout = DefaultHTTPTimeout
+	}
+	if f.FRRReloadTimeout == 0 {
+		f.FRRReloadTimeout = frr.DefaultReloadTimeout
+	}
+	if f.NftTimeout == 0 {
+		f.NftTimeout = frr.DefaultNftTimeout
+	}
+	if f.RetryAttempts == 0 {
+		f.RetryAttempts = DefaultRetryAttempts
+	}
+	if f.RetryBaseDelay == 0 {
+		f.RetryBaseDelay = DefaultRetryBaseDelay
+	}
+}
+
+func (f *Flags) applyTargetDefaults() {
+	if f.FRRReloadScript == "" {
+		f.FRRReloadScript = frr.ResolveReloadScript()
+	}
+	if f.NftBinary == "" {
+		f.NftBinary = frr.DefaultNftBinary
+	}
+	if f.Target == "" {
+		f.Target = DefaultTarget
+	}
+	if f.TargetMode == "" {
+		f.TargetMode = DefaultTargetMode
+	}
+	if f.TargetOutput == "" {
+		f.TargetOutput = TargetOutputStdout
+	}
+	if f.GoBGPFamily == "" {
+		f.GoBGPFamily = gobgp.FamilyAll
+	}
+}
+
+func (f *Flags) applyIOSXEDefaults(cc string) {
+	cfg := f.IOSXEConfig()
+	iosxe.ApplyCountryDefaults(&cfg, cc, f.Target == TargetIOSXE)
+	f.IOSXEPrefixList = cfg.PrefixList
+	f.IOSXERouteMap = cfg.RouteMap
+	f.IOSXEStaticRouteMap = cfg.StaticRouteMap
+	f.IOSXEStaticRouteName = cfg.StaticRouteName
+	f.IOSXERouteMapSeq = cfg.RouteMapSeq
+	f.IOSXERouteMapDenySeq = cfg.RouteMapDenySeq
+	f.IOSXEVRFLeakRouteMapSeq = cfg.VRFLeakRouteMapSeq
+	f.IOSXESSHTimeout = cfg.SSHTimeout
+	f.IOSXESSHPort = cfg.SSHPort
+}
+
+// FRRConfig builds the vertical-slice frr.Config from Flags.
+func (f *Flags) FRRConfig() frr.Config {
+	return frr.Config{
+		ConfPath:      f.FRRConf,
+		ReloadMode:    f.FRRReloadMode,
+		VtyshBinary:   f.VtyshBinary,
+		ReloadScript:  f.FRRReloadScript,
+		NftBinary:     f.NftBinary,
+		RouteMap:      f.RouteMap,
+		MarkerPrefix:  f.MarkerPrefix,
+		NftSetV4:      f.NftSetV4,
+		NftSetV6:      f.NftSetV6,
+		TargetMode:    f.TargetMode,
+		ReloadTimeout: f.FRRReloadTimeout,
+		NftTimeout:    f.NftTimeout,
+		ReloadOK:      f.ReloadOK,
+		DryRun:        f.DryRun,
+		Force:         f.Force,
+		UpdateNft:     f.UpdateNft,
+	}
+}
+
+// GoBGPConfig builds the vertical-slice gobgp.Config from Flags.
+func (f *Flags) GoBGPConfig() gobgp.Config {
+	return gobgp.Config{
+		Country:     f.Country,
+		TargetMode:  f.TargetMode,
+		Community:   f.GoBGPCommunity,
+		LocalPref:   f.GoBGPLocalPref,
+		NextHop:     f.GoBGPNextHop,
+		Family:      f.GoBGPFamily,
+		ExcludeFile: f.GoBGPExcludeFile,
+	}
+}
+
+// IOSXEConfig builds the vertical-slice iosxe.Config from Flags.
+func (f *Flags) IOSXEConfig() iosxe.Config {
+	return iosxe.Config{
+		TargetMode:         f.TargetMode,
+		PrefixList:         f.IOSXEPrefixList,
+		RouteMap:           f.IOSXERouteMap,
+		StaticNextHop:      f.IOSXEStaticNextHop,
+		StaticRouteMap:     f.IOSXEStaticRouteMap,
+		StaticRouteName:    f.IOSXEStaticRouteName,
+		BGPAS:              f.IOSXEBGPAS,
+		VRFLeakRouteMap:    f.IOSXEVRFLeakRouteMap,
+		SSHHost:            f.IOSXESSHHost,
+		SSHUser:            f.IOSXESSHUser,
+		SSHKeyFile:         f.IOSXESSHKeyFile,
+		KnownHostsFile:     f.IOSXEKnownHostsFile,
+		SSHTimeout:         f.IOSXESSHTimeout,
+		SSHPort:            f.IOSXESSHPort,
+		RouteMapSeq:        f.IOSXERouteMapSeq,
+		RouteMapDenySeq:    f.IOSXERouteMapDenySeq,
+		VRFLeakRouteMapSeq: f.IOSXEVRFLeakRouteMapSeq,
+		StaticTag:          f.IOSXEStaticTag,
+		ApplyMaxPrefixes:   f.IOSXEApplyMaxPrefixes,
+		SaveConfig:         f.IOSXESaveConfig,
+		ReplacePrefixList:  f.IOSXEReplacePrefixList,
+	}
+}
+
+// BGPToolsConfig builds the vertical-slice bgptools.Config from Flags.
+func (f *Flags) BGPToolsConfig() bgptools.Config {
+	return bgptools.Config{
+		ASNs:        f.BGPToolsASNs,
+		UserAgent:   f.BGPToolsAgent,
+		CacheDir:    f.BGPToolsCache,
+		OutputPath:  f.BGPToolsOutput,
+		HTTPTimeout: f.HTTPTimeout,
+		Merge:       f.BGPToolsMerge,
+		DryRun:      f.DryRun,
+		AutoASNs:    f.Multi.BGPToolsAutoCountryASNs,
+		ReservedPaths: []string{
+			f.FRRConf,
+			f.LockFile,
+			f.CacheFile,
+			f.LastSuccessFile,
+			f.ExtrasV4File,
+			f.ExtrasV6File,
+			f.TargetOutput,
+		},
+	}
+}
+
+// ValidateCountry checks that country is an ASCII two-letter ISO-3166 alpha-2 code.
+func ValidateCountry(country string) error {
+	if !asciiCountryPattern.MatchString(country) {
+		return fmt.Errorf("%w: %q (must match ^[A-Za-z]{2}$)", ErrInvalidCountry, country)
+	}
+
+	return nil
+}
+
+// ValidateStartup checks country, source, timeout, and target flag invariants before runtime starts.
+func ValidateStartup(f Flags) error {
+	if err := ValidateCountry(f.Country); err != nil {
+		return err
+	}
+	if err := validateSourceFlags(f); err != nil {
+		return err
+	}
+	if err := validateTimingAndReloadFlags(f); err != nil {
+		return err
+	}
+
+	eff := f
+	eff.ApplyDefaults()
+
+	return validateEffectiveTargetFlags(eff)
+}
+
+func validateSourceFlags(f Flags) error {
+	if IsMultiSourceMode(f) {
+		return ValidateMultiSourceFlags(f)
+	}
+	switch f.Source {
+	case "", SourceRIPE:
+		if f.IPIntelURL != "" || f.IPIntelTokenFile != "" || f.IPIntelCAFile != "" || f.IPIntelBlocklists != "" {
+			return fmt.Errorf("%w: --ipintel-* flags require --source=%s", ErrInvalidIPIntel, SourceIPIntel)
+		}
+
+		return nil
+	case SourceIPIntel:
+		if f.IPIntelURL == "" {
+			return fmt.Errorf("%w: --ipintel-url is required", ErrInvalidIPIntel)
+		}
+		if f.IPIntelTokenFile == "" {
+			return fmt.Errorf("%w: --ipintel-token-file is required", ErrInvalidIPIntel)
+		}
+		if _, err := parsePolicyFilter(f.Multi.GoBGPPolicyFilter); err != nil {
+			return err
+		}
+		if _, err := ipintel.ParseBlocklistNames(f.IPIntelBlocklists); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidIPIntel, err)
+		}
+
+		return nil
+	default:
+		return fmt.Errorf("%w: %q (want %s, %s, or %s)",
+			ErrInvalidSource, f.Source, SourceRIPE, SourceIPIntel, SourceMulti)
+	}
+}
+
+func validateTimingAndReloadFlags(f Flags) error {
+	if f.RunTimeout <= 0 || f.FRRReloadTimeout <= 0 {
+		return fmt.Errorf("%w: run and frr-reload timeouts must be positive", ErrInvalidStartup)
+	}
+	if err := frr.ValidateReloadMode(f.FRRReloadMode); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
+	}
+	if f.HTTPTimeout < 0 || f.NftTimeout < 0 || f.CacheMaxAge < 0 || f.ReadyMaxAge < 0 ||
+		f.RetryBaseDelay < 0 || f.RefreshInterval < 0 || f.IOSXESSHTimeout < 0 {
+		return fmt.Errorf("%w: durations must not be negative", ErrInvalidStartup)
+	}
+	if f.RetryAttempts < 0 || f.IOSXEApplyMaxPrefixes < 0 || f.IOSXEStaticTag < 0 {
+		return fmt.Errorf("%w: counts and tags must not be negative", ErrInvalidStartup)
+	}
+
+	return nil
+}
+
+func validateEffectiveTargetFlags(f Flags) error {
+	switch f.Target {
+	case TargetFRR:
+		if err := frr.ValidateMode(f.TargetMode); err != nil {
+			return fmt.Errorf("%w: %w", ErrUnsupportedTargetMode, err)
+		}
+		if err := frr.ValidateIdentifiers(f.FRRConfig()); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
+		}
+
+		return nil
+	case TargetFile:
+		return validateFileTargetMode(f.TargetMode)
+	case TargetGoBGPFeed:
+		_, err := gobgp.Validate(f.GoBGPConfig())
+		if errors.Is(err, gobgp.ErrUnsupportedMode) {
+			return fmt.Errorf("%w: %w", ErrUnsupportedTargetMode, err)
+		}
+		if err != nil {
+			return fmt.Errorf("validate gobgp feed flags: %w", err)
+		}
+
+		return nil
+	case TargetIOSXE:
+		err := iosxe.Validate(f.IOSXEConfig())
+		if errors.Is(err, iosxe.ErrUnsupportedMode) {
+			return fmt.Errorf("%w: %w", ErrUnsupportedTargetMode, err)
+		}
+		if err != nil {
+			return fmt.Errorf("validate iosxe flags: %w", err)
+		}
+
+		return nil
+	default:
+		return fmt.Errorf("%w: %q", ErrUnsupportedTarget, f.Target)
+	}
+}
+
+func validateFileTargetMode(mode string) error {
+	if mode == TargetModeRender {
+		return nil
+	}
+
+	return fmt.Errorf("%w: target %q only supports %q", ErrUnsupportedTargetMode, TargetFile, TargetModeRender)
+}

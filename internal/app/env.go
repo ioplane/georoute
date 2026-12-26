@@ -1,0 +1,57 @@
+// Package app composes CLI flag parsing, GEOROUTE_* environment binding,
+// offline signed-manifest and CIDR-diff commands, source pipelines (RIPE Stat,
+// IP intelligence, and multi-source provenance), and target dispatch (FRR,
+// GoBGP JSON feed, Cisco IOS XE, and plain CIDR file).
+package app
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// ErrInvalidEnv reports a malformed non-empty GEOROUTE_* environment variable value.
+var ErrInvalidEnv = errors.New("invalid GEOROUTE_* environment variable")
+
+// ApplyEnv populates any CLI flag not explicitly passed on the command line
+// from its matching GEOROUTE_<FLAG_NAME> environment variable. Empty values are
+// ignored so systemd EnvironmentFile templates never clobber defaults.
+func ApplyEnv(fs *flag.FlagSet) error {
+	return ApplyEnvLookup(fs, os.LookupEnv)
+}
+
+// ApplyEnvLookup applies GEOROUTE_* environment variables using a custom lookup function.
+func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error {
+	visited := make(map[string]bool)
+	fs.Visit(func(fl *flag.Flag) {
+		visited[fl.Name] = true
+	})
+
+	var applyErr error
+	fs.VisitAll(func(fl *flag.Flag) {
+		if applyErr != nil || visited[fl.Name] || fl.Name == "version" {
+			return
+		}
+		envName := FlagEnvName(fl.Name)
+		raw, ok := lookup(envName)
+		if !ok {
+			return
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		if setErr := fl.Value.Set(trimmed); setErr != nil {
+			applyErr = fmt.Errorf("%w: %s=%q: %w", ErrInvalidEnv, envName, trimmed, setErr)
+		}
+	})
+
+	return applyErr
+}
+
+// FlagEnvName converts a kebab-case flag name into its GEOROUTE_<UPPER_SNAKE> variable name.
+func FlagEnvName(flagName string) string {
+	return "GEOROUTE_" + strings.ToUpper(strings.ReplaceAll(flagName, "-", "_"))
+}

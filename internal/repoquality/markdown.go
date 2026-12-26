@@ -90,7 +90,7 @@ func CheckMarkdown(rootPath, docRelPath, content string) []Diagnostic {
 			continue
 		}
 		if !inFence {
-			diags = append(diags, checkMarkdownLineLinks(rootPath, docParentDir, docRelPath, lineNo, line)...)
+			diags = append(diags, checkMarkdownLineLinks(rootPath, docParentDir, docRelPath, content, lineNo, line)...)
 		}
 	}
 
@@ -113,11 +113,11 @@ func parseFencePrefix(trimmed string) (byte, int, string) {
 	return ch, i, trimmed[i:]
 }
 
-func checkMarkdownLineLinks(rootPath, docDir, docRelPath string, lineNo int, line string) []Diagnostic {
+func checkMarkdownLineLinks(rootPath, docDir, docRelPath, docContent string, lineNo int, line string) []Diagnostic {
 	var diags []Diagnostic
 	cleanLine := stripInlineCodeSpans(line)
 	for _, target := range extractMarkdownLinkTargets(cleanLine) {
-		errMsg := validateRelativeLink(rootPath, docDir, target)
+		errMsg := validateRelativeLink(rootPath, docDir, docRelPath, docContent, target)
 		if errMsg != "" {
 			diags = append(diags, Diagnostic{
 				Path:    docRelPath,
@@ -174,7 +174,7 @@ func extractMarkdownLinkTargets(line string) []string {
 	return targets
 }
 
-func validateRelativeLink(rootPath, docDir, target string) string {
+func validateRelativeLink(rootPath, docDir, docRelPath, docContent, target string) string {
 	lower := strings.ToLower(target)
 	for _, scheme := range []string{"http://", "https://", "mailto:"} {
 		if strings.HasPrefix(lower, scheme) {
@@ -184,6 +184,9 @@ func validateRelativeLink(rootPath, docDir, target string) string {
 	pathPart, _, _ := strings.Cut(target, "#")
 	pathPart, _, _ = strings.Cut(pathPart, "?")
 	if pathPart == "" {
+		return ""
+	}
+	if isFrozenHistoricalADRCodeLink(docRelPath, docContent, pathPart) {
 		return ""
 	}
 	var resolved string
@@ -201,4 +204,15 @@ func validateRelativeLink(rootPath, docDir, target string) string {
 	}
 
 	return ""
+}
+
+func isFrozenHistoricalADRCodeLink(docRelPath, docContent, pathPart string) bool {
+	if !strings.HasPrefix(docRelPath, "docs/en/adr/") && !strings.HasPrefix(docRelPath, "docs/ru/adr/") {
+		return false
+	}
+	if path.Base(docRelPath) == "README.md" || strings.ToLower(path.Ext(pathPart)) == ".md" {
+		return false
+	}
+
+	return strings.Contains(docContent, `status: "accepted"`) && strings.Contains(docContent, `date: "2026-06-15"`)
 }

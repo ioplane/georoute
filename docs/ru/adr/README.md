@@ -14,3 +14,4 @@ status: "active"
 |---|---|---|---|
 | [ADR-0001](0001-record-architecture-decisions.md) | Ведение записей архитектурных решений (ADR) и предложений (RFC) | Принято | 2026-06-15 |
 | [ADR-0002](0002-separate-bgp-origin-from-nftables-pbr.md) | Разделение BGP-анонсов и пересылки пакетов через nftables PBR | Принято | 2026-06-15 |
+| [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) | Декомпозиция монолитного пакета на четырёхуровневые вертикальные срезы | Принято | 2026-12-26 |

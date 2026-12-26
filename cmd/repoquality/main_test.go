@@ -40,10 +40,13 @@ func TestRunCLIExitCodes(t *testing.T) {
 		}
 	}
 	git("init", "-b", "main")
-	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "cmd", "georoute"), 0o750); err != nil {
 		t.Fatal(err)
 	}
-	git("add", "main.go")
+	if err := os.WriteFile(filepath.Join(dir, "cmd", "georoute", "main.go"), []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "cmd/georoute/main.go")
 	git("commit", "-m", "chore: clean test repo")
 
 	out.Reset()

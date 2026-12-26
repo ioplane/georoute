@@ -4,7 +4,7 @@ project_name: georoute
 
 builds:
   - id: georoute
-    main: .
+    main: ./cmd/georoute
     binary: georoute
     env:
       - CGO_ENABLED=0

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -31,7 +32,8 @@ func TestCheckTrackedPathsRejectsInvalidAndAcceptsClean(t *testing.T) {
 	clean := []string{
 		"AGENTS.md",
 		"README.md",
-		"main.go",
+		"cmd/georoute/main.go",
+		"internal/cover/cover.go",
 		"docs/en/index.md",
 		"docs/ru/index.md",
 		".github/workflows/ci.yml",
@@ -47,6 +49,10 @@ func TestCheckTrackedPathsRejectsInvalidAndAcceptsClean(t *testing.T) {
 	cursorRules := mustHexString(t, "2e637572736f7272756c6573") // .cursorrules
 
 	invalid := []string{
+		"main.go",
+		"internal/utils/strings.go",
+		"internal/common/types.go",
+		"internal/controllers/http.go",
 		"scripts/deploy.sh",
 		".gitlab-ci.yml",
 		beadsDir + "/issues.jsonl",
@@ -90,6 +96,18 @@ func TestCheckTextContentRejectsAttributionAIMentionsAndLeaks(t *testing.T) {
 		if got := CheckTextContent("sample.txt", sample); len(got) == 0 {
 			t.Errorf("expected rejection for %q, got 0 diagnostics", sample)
 		}
+	}
+
+	maintEmail := mustHexString(t, "61646d696e40696e667261342e646576")
+	gitActorHeader := "Author: Pavel Lavrukhin <" + maintEmail + ">\nCommitter: Pavel Lavrukhin <" + maintEmail + ">\n"
+	if got := CheckTextContent("git-history", gitActorHeader); len(got) != 0 {
+		t.Fatalf("authorized maintainer git-history header rejected: %v", got)
+	}
+	if got := CheckTextContent("README.md", gitActorHeader); len(got) == 0 {
+		t.Fatal("expected internal domain leak rejection outside git-history actor header")
+	}
+	if got := CheckTextContent("git-history", "Author: "+legacyName+" <"+legacyEmail+">\n"); len(got) == 0 {
+		t.Fatal("expected legacy identity rejection in git-history")
 	}
 }
 
@@ -192,7 +210,7 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	}
 
 	writeRepoFile("go.mod", "module github.com/ioplane/georoute\n\ngo 1.27.5\n")
-	writeRepoFile("main.go", "package main\n\nfunc main() {}\n")
+	writeRepoFile("cmd/georoute/main.go", "package main\n\nfunc main() {}\n")
 	writeRepoFile("docs/en/index.md", "# Docs\n\n```text\nok\n```\n")
 	writeRepoFile("docs/ru/index.md", "# Документация\n\n```text\nok\n```\n")
 	writeRepoFile(".github/workflows/ci.yml", "name: CI\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n      - run: go test ./...\n")
@@ -224,5 +242,50 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	}
 	if len(report.Diagnostics) == 0 {
 		t.Fatal("quality gate accepted deliberately invalid fixture")
+	}
+}
+
+func TestCheckGoArchitectureBoundariesAndDomainPurity(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	writeGo := func(rel, src string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(src), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeGo("cmd/georoute/main.go", "package main\nimport _ \"github.com/ioplane/georoute/internal/app\"\nfunc main() {}\n")
+	writeGo("internal/cover/cover.go", "package cover\nfunc X() {}\n")
+	writeGo("internal/app/app.go", "package app\nimport _ \"github.com/ioplane/georoute/internal/cover\"\nfunc Run() {}\n")
+
+	cleanFiles := []string{"cmd/georoute/main.go", "internal/cover/cover.go", "internal/app/app.go"}
+	diags, err := CheckGoArchitecture(dir, cleanFiles)
+	if err != nil || len(diags) != 0 {
+		t.Fatalf("valid architecture rejected: diags=%v err=%v", diags, err)
+	}
+
+	// 1. Pure domain importing net/http must fail architecture-domain-purity.
+	writeGo("internal/cover/bad_io.go", "package cover\nimport _ \"net/http\"\n")
+	// 2. Source slice importing Target slice must fail architecture-import-boundary.
+	writeGo("internal/ripe/bad_edge.go", "package ripe\nimport _ \"github.com/ioplane/georoute/internal/frr\"\n")
+	// 3. Generic package name declaration must fail no-generic-package-name.
+	writeGo("internal/extras/bad_pkg.go", "package utils\n")
+
+	badFiles := slices.Concat(cleanFiles, []string{
+		"internal/cover/bad_io.go",
+		"internal/ripe/bad_edge.go",
+		"internal/extras/bad_pkg.go",
+	})
+	diags, err = CheckGoArchitecture(dir, badFiles)
+	if err != nil {
+		t.Fatalf("CheckGoArchitecture error: %v", err)
+	}
+	if len(diags) != 3 {
+		t.Fatalf("expected 3 architecture diagnostics, got %d: %v", len(diags), diags)
 	}
 }

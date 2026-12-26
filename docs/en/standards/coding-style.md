@@ -30,5 +30,5 @@ This contract covers runtime pinning, forbidden constructs, failure propagation,
 
 - **Fail-closed errors:** wrap external and OS errors with `%w`, expose static sentinel errors (`err113`) for `errors.Is`/`errors.As`, and publish files only via `CreateTemp` + `Sync` + `Rename`.
 - **Goroutine lifecycle:** every spawned goroutine must have an owner, cancellation path, and join before return. Every Go package runs `goleak.VerifyTestMain(m)` in `TestMain`.
-- **Determinism:** sort aggregated prefix covers and diff outputs canonically; support `SOURCE_DATE_EPOCH` in feed rendering and SBOM generation (`ci/metadata.go`).
+- **Determinism:** sort aggregated prefix covers and diff outputs canonically; support `SOURCE_DATE_EPOCH` in feed rendering and SBOM generation (`cmd/cimetadata`).
 - **Tests:** run `go test -race -shuffle=on -covermode=atomic ./...` with `httptest` local servers and temporary directories (`t.TempDir()`); tests must never contact external networks.
