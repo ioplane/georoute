@@ -14,6 +14,7 @@ This index organizes the `georoute` engineering and operational documentation by
 |---|---|
 | Understand control-plane and data-plane separation | [architecture/overview.md](architecture/overview.md) |
 | Combine RIR, IPinfo, IPLocate, DB-IP, MRT, Geofeed, and RPKI sources | [data-sources.md](data-sources.md) |
+| Reproduce multi-source cgroup v2 memory and CPU cycle benchmarks | [benchmarks.md](benchmarks.md) |
 | Look up CLI flags, `GEOROUTE_*` variables, and metrics | [configuration.md](configuration.md) |
 | Deploy an exit node in oneshot or daemon mode | [deployment.md](deployment.md) |
 | Troubleshoot BGP advertisements or packet marks on call | [runbooks/operations.md](runbooks/operations.md) |

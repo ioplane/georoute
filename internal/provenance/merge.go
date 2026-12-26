@@ -252,6 +252,10 @@ func resolveFamily(
 	}
 	merged := cover.Aggregate(all)
 	if !opts.RequireDFZAnnounced {
+		if opts.TraceOracle != nil {
+			opts.TraceOracle(true)
+			defer opts.TraceOracle(false)
+		}
 		if err := verifySweepOracle(intervals, merged, opts.TargetCountry, is4); err != nil {
 			return nil, err
 		}

@@ -242,6 +242,7 @@ func isUpperASCII(ch byte) bool {
 type MergeOptions struct {
 	VRPs                   *VRPTable
 	ExcludedProviderTypes  map[ProviderType]bool
+	TraceOracle            func(start bool) // Optional synchronous entry and exit notification per family.
 	TargetCountry          string
 	AdditionalExclusions   []netip.Prefix
 	DFZAnnounced           []netip.Prefix
