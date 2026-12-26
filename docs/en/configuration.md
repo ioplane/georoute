@@ -20,7 +20,7 @@ This reference documents every command-line flag, `GEOROUTE_*` environment varia
 |---|---|---|---|
 | `--version` | — | `false` | Print build version and exit 0. |
 | `--country` | `GEOROUTE_COUNTRY` | `RU` | ISO-3166 alpha-2 country code (`^[A-Za-z]{2}$`). |
-| `--source` | `GEOROUTE_SOURCE` | `ripe` | Prefix source: `ripe` or `ipintel`. |
+| `--source` | `GEOROUTE_SOURCE` | `ripe` | Prefix source: `ripe`, `ipintel`, `multi`, or comma-separated providers. |
 | `--feed-url` | `GEOROUTE_FEED_URL` | RIPE Stat URL for `<CC>` | HTTPS RIPE Stat `country-resource-list` endpoint. |
 | `--frr-conf` | `GEOROUTE_FRR_CONF` | `/etc/frr/frr.conf` | Path to FRR configuration file with marker comments. |
 | `--frr-reload-mode` | `GEOROUTE_FRR_RELOAD_MODE` | `reload` | FRR apply strategy: `reload`, `incremental`, or `none`. |
@@ -54,6 +54,39 @@ This reference documents every command-line flag, `GEOROUTE_*` environment varia
 | `--bgptools-cache-dir` | `GEOROUTE_BGPTOOLS_CACHE_DIR` | `""` | Dedicated cache directory for `asns.csv` (24h) and `table.jsonl` (2h). |
 | `--bgptools-output` | `GEOROUTE_BGPTOOLS_OUTPUT` | `""` | Candidate extras output path. |
 | `--bgptools-merge` | `GEOROUTE_BGPTOOLS_MERGE` | `false` | Merge `bgp.tools` ASN candidates directly into the routing cover. |
+
+## Autonomous multi-source, API-key provider, and RPKI flags
+
+See [data-sources.md](data-sources.md) for the authority ranking table and provider license attributions.
+
+| Flag | Environment variable | Default | Purpose |
+|---|---|---|---|
+| `--sources` | `GEOROUTE_SOURCES` | `""` | Comma-separated providers: `rir`, `ripe`, `ipinfo`, `iplocate`, `dbip`, `ip2location`, `geofeed`, `mrt`, `bgptools`, `ipintel`. |
+| `--sources-cache-dir` | `GEOROUTE_SOURCES_CACHE_DIR` | `/var/lib/georoute/sources` | Disk cache directory for multi-source downloads. |
+| `--rir-registries` | `GEOROUTE_RIR_REGISTRIES` | all 5 RIRs | Comma-separated RIRs (`ripencc,arin,apnic,lacnic,afrinic`). |
+| `--rir-sources` | `GEOROUTE_RIR_SOURCES` | `""` | Explicit RIR delegated file paths or HTTPS URLs. |
+| `--ipinfo-token-file` | `GEOROUTE_IPINFO_TOKEN_FILE` | `""` | Regular `0600` IPinfo API token file (`Bearer` auth). |
+| `--ipinfo-url` | `GEOROUTE_IPINFO_URL` | `ipinfo_lite.csv.gz` | IPinfo CSV/CSV.GZ or JSONL/JSON.GZ URL or local path. |
+| `--ipinfo-api-url` | `GEOROUTE_IPINFO_API_URL` | `https://ipinfo.io` | IPinfo REST API base URL for `/AS{asn}` and `/batch`. |
+| `--ipinfo-asns` | `GEOROUTE_IPINFO_ASNS` | `""` | Comma-separated ASNs queried via IPinfo `/AS{asn}` or `/batch`. |
+| `--ipinfo-batch-asns` | `GEOROUTE_IPINFO_BATCH_ASNS` | `false` | Enrich discovered national ASNs via IPinfo `POST /batch?filter=1`. |
+| `--iplocate-token-file` | `GEOROUTE_IPLOCATE_TOKEN_FILE` | `""` | Optional `0600` IPLocate API key file for daily commercial downloads. |
+| `--iplocate-country-url` / `--iplocate-asn-url` | `GEOROUTE_IPLOCATE_*_URL` | daily URLs | IPLocate IP-to-Country and IP-to-ASN ZIP/CSV URLs or local paths. |
+| `--iplocate-allow-open-fallback` | `GEOROUTE_IPLOCATE_ALLOW_OPEN_FALLBACK` | `true` | Fall back to IPLocate open CC BY 4.0 daily archive on lookup-only keys. |
+| `--dbip-base-url` / `--dbip-country-url` / `--dbip-asn-url` | `GEOROUTE_DBIP_*` | `download.db-ip.com/free` | DB-IP Lite monthly base URL or explicit Country/City and ASN URLs. |
+| `--ip2location-token-file` | `GEOROUTE_IP2LOCATION_TOKEN_FILE` | `""` | Regular `0600` IP2Location download token file. |
+| `--ip2location-db` / `--ip2proxy-db` | `GEOROUTE_IP2LOCATION_DB` / `GEOROUTE_IP2PROXY_DB` | `DB1LITEIPV6` / `""` | IP2Location and IP2Proxy database codes or local ZIP/CSV paths. |
+| `--geofeed-sources` | `GEOROUTE_GEOFEED_SOURCES` | `""` | Comma-separated RFC 8805 geofeed CSV paths or HTTPS URLs. |
+| `--mrt-sources` / `--bgpkit-collectors` / `--bgpkit-broker-url` | `GEOROUTE_MRT_SOURCES` / `GEOROUTE_BGPKIT_*` | `""` | RFC 6396 `TABLE_DUMP_V2` MRT paths/URLs or RouteViews/RIPE RIS collector IDs. |
+| `--bgptools-auto-country-asns` | `GEOROUTE_BGPTOOLS_AUTO_COUNTRY_ASNS` | `true` | Filter `bgp.tools` table by discovered national ASNs when `--bgptools-asns` is unset. |
+| `--rpki-vrp-source` | `GEOROUTE_RPKI_VRP_SOURCE` | `""` | Routinator or `rpki-client` JSON VRP path/URL for RFC 6811 + RFC 7607 AS0 filtering. |
+| `--asn-catalog` | `GEOROUTE_ASN_CATALOG` | `""` | Optional ASN classification catalog (JSON or CSV). |
+| `--blocklist-sources` | `GEOROUTE_BLOCKLIST_SOURCES` | `""` | Comma-separated CIDR blocklist paths or HTTPS URLs subtracted fail-closed. |
+| `--exclude-provider-types` | `GEOROUTE_EXCLUDE_PROVIDER_TYPES` | `""` | Comma-separated provider classes to block (`vpn,hosting,cloud,cdn,isp,mobile,enterprise,education`). |
+| `--policy-by-provider` | `GEOROUTE_POLICY_BY_PROVIDER` | `false` | Derive policies `201` (ISP), `202` (cloud/hosting), `203` (CDN), and `block` (VPN). |
+| `--gobgp-policy-filter` | `GEOROUTE_GOBGP_POLICY_FILTER` | `""` | Comma-separated routable policies (`201,202,203`) emitted to targets. |
+| `--require-dfz-announced` | `GEOROUTE_REQUIRE_DFZ_ANNOUNCED` | `false` | Intersect final cover with DFZ-announced BGP prefixes from `mrt` or `bgptools`. |
+| `--exclude-special-use` / `--exclude-documentation` / `--strict-ipv6-global` | `GEOROUTE_EXCLUDE_*` / `GEOROUTE_STRICT_IPV6_GLOBAL` | `false` | Subtract RFC 6890 bogons, RFC 5737/3849 doc ranges, and non-`2000::/3` IPv6 space. |
 
 ## Timeouts, daemon mode, and observability flags
 

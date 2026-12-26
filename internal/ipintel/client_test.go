@@ -276,3 +276,43 @@ func TestToken(t *testing.T) {
 		t.Error("accepted CR")
 	}
 }
+
+func TestPrefixRecordsAndASNs(t *testing.T) {
+	c := testClient(t, Config{}, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/prefixes":
+			_, writeErr := io.WriteString(w, `{"items":[`+
+				`{"prefix":"192.0.2.0/25","country":"UZ","source":"ipinfo","policy":"201"},`+
+				`{"prefix":"192.0.2.128/25","country":"UZ","source":"ip2location_proxy","policy":"block"},`+
+				`{"prefix":"198.51.100.0/24","country":"UZ","source":"rfc8805_geofeed","policy":"202"}`+
+				`],"nextCursor":null}`)
+			if writeErr != nil {
+				t.Error(writeErr)
+			}
+		case "/v1/asns":
+			_, writeErr := io.WriteString(w, `{"items":[{"asn":64496,"org":"Example ISP"}],"nextCursor":null}`)
+			if writeErr != nil {
+				t.Error(writeErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	recs, err := c.FetchPrefixRecords(t.Context(), "UZ")
+	if err != nil || len(recs) != 3 || recs[2].Policy != "202" || recs[0].Source != "ipinfo" {
+		t.Fatalf("FetchPrefixRecords = %v, %v", recs, err)
+	}
+	routable, err := c.FetchPrefixes(t.Context(), "UZ")
+	wantRoutable := []netip.Prefix{
+		netip.MustParsePrefix("192.0.2.0/25"),
+		netip.MustParsePrefix("198.51.100.0/24"),
+	}
+	if err != nil || !slices.Equal(routable, wantRoutable) {
+		t.Fatalf("FetchPrefixes = %v (want %v), err=%v", routable, wantRoutable, err)
+	}
+	asns, err := c.FetchASNs(t.Context())
+	if err != nil || len(asns) != 1 || asns[0].ASN != 64496 || asns[0].Org != "Example ISP" {
+		t.Fatalf("FetchASNs = %v, %v", asns, err)
+	}
+}

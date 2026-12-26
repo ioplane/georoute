@@ -33,6 +33,7 @@ const (
 	defaultClientTimeout  = 30 * time.Second
 	decimalBase           = 10
 	portBitSize           = 16
+	maxPublicASN          = uint32(4294967294)
 )
 
 var (
@@ -47,6 +48,21 @@ var (
 	errRequest          = errors.New("IP intelligence request failed")
 	countryCode         = regexp.MustCompile("^[A-Z]{2}$")
 )
+
+// PrefixRecord preserves the upstream provenance source and routing policy for
+// a canonical prefix returned by /v1/prefixes.
+type PrefixRecord struct {
+	Prefix  netip.Prefix
+	Country string
+	Source  string
+	Policy  string
+}
+
+// ASNRecord holds an autonomous system organization mapping returned by /v1/asns.
+type ASNRecord struct {
+	Org string
+	ASN uint32
+}
 
 // Config sets the origin, trust roots, credential and per-fetch limits.
 type Config struct {
@@ -217,13 +233,44 @@ func (c *Client) Readyz(ctx context.Context) error {
 	return err
 }
 
-// FetchPrefixes reads the complete country cover.
+// FetchPrefixes reads the routable country cover (excluding block/ignore rows).
 func (c *Client) FetchPrefixes(ctx context.Context, country string) ([]netip.Prefix, error) {
+	records, err := c.FetchPrefixRecords(ctx, country)
+	if err != nil {
+		return nil, err
+	}
+	prefixes := make([]netip.Prefix, 0, len(records))
+	for _, rec := range records {
+		if rec.Policy == "block" || rec.Policy == "ignore" {
+			continue
+		}
+		prefixes = append(prefixes, rec.Prefix)
+	}
+
+	return cover.Aggregate(prefixes), nil
+}
+
+// FetchPrefixRecords reads all prefix records for country with their provenance
+// source and policy intact.
+func (c *Client) FetchPrefixRecords(ctx context.Context, country string) ([]PrefixRecord, error) {
 	if !countryCode.MatchString(country) {
 		return nil, errConfig
 	}
+	var out []PrefixRecord
+	err := c.paginate(ctx, "/v1/prefixes", url.Values{"country": {country}}, func(item jsontext.Value) error {
+		rec, parseErr := parsePrefixRecord(item, country)
+		if parseErr != nil {
+			return parseErr
+		}
+		out = append(out, rec)
 
-	return c.fetch(ctx, "/v1/prefixes", url.Values{"country": {country}})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return out, nil
 }
 
 // FetchBlocklists reads the complete cover for a named list.
@@ -231,8 +278,40 @@ func (c *Client) FetchBlocklists(ctx context.Context, list string) ([]netip.Pref
 	if strings.TrimSpace(list) == "" {
 		return nil, errConfig
 	}
+	var prefixes []netip.Prefix
+	err := c.paginate(ctx, "/v1/blocklists", url.Values{"list": {list}}, func(item jsontext.Value) error {
+		p, parseErr := parseBarePrefix(item)
+		if parseErr != nil {
+			return parseErr
+		}
+		prefixes = append(prefixes, p)
 
-	return c.fetch(ctx, "/v1/blocklists", url.Values{"list": {list}})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return cover.Aggregate(prefixes), nil
+}
+
+// FetchASNs reads the complete ASN catalog from /v1/asns.
+func (c *Client) FetchASNs(ctx context.Context) ([]ASNRecord, error) {
+	var records []ASNRecord
+	err := c.paginate(ctx, "/v1/asns", url.Values{}, func(item jsontext.Value) error {
+		rec, parseErr := parseASNRecord(item)
+		if parseErr != nil {
+			return parseErr
+		}
+		records = append(records, rec)
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return records, nil
 }
 
 func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, error) {
@@ -283,65 +362,83 @@ type page struct {
 	Next  jsontext.Value   `json:"nextCursor"`
 }
 
-func (c *Client) fetch(ctx context.Context, path string, q url.Values) ([]netip.Prefix, error) {
+func (c *Client) paginate(
+	ctx context.Context,
+	path string,
+	q url.Values,
+	visit func(jsontext.Value) error,
+) error {
 	seen := make(map[string]struct{})
-	var prefixes []netip.Prefix
 	q.Set("limit", strconv.Itoa(c.cfg.Limit))
 	for range c.cfg.MaxPages {
 		body, err := c.get(ctx, path, q)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		var p page
 		err = json.Unmarshal(body, &p)
 		if err != nil || p.Items == nil || len(p.Next) == 0 {
-			return nil, errPage
+			return errPage
 		}
 		for _, item := range p.Items {
-			prefix, parseErr := parseItem(item, q.Get("country"))
-			if parseErr != nil {
-				return nil, parseErr
+			visitErr := visit(item)
+			if visitErr != nil {
+				return visitErr
 			}
-			prefixes = append(prefixes, prefix)
 		}
 		if string(p.Next) == "null" {
-			return cover.Aggregate(prefixes), nil
+			return nil
 		}
 		var cursor string
 		err = json.Unmarshal(p.Next, &cursor)
 		if err != nil || cursor == "" || strings.Contains(cursor, string(c.cfg.Token.secret)) {
-			return nil, errPage
+			return errPage
 		}
 		if _, ok := seen[cursor]; ok {
-			return nil, ErrCursorCycle
+			return ErrCursorCycle
 		}
 		seen[cursor] = struct{}{}
 		q.Set("cursor", cursor)
 	}
 
-	return nil, ErrMaxPagesExceeded
+	return ErrMaxPagesExceeded
 }
 
-func parseItem(item jsontext.Value, country string) (netip.Prefix, error) {
-	var raw string
-	if country != "" {
-		var row struct {
-			Prefix  string `json:"prefix"`
-			Country string `json:"country"`
-			Source  string `json:"source"`
-			Policy  string `json:"policy"`
-		}
-		err := json.Unmarshal(item, &row)
-		if err != nil || row.Country != country || !validMetadata(row.Source, row.Policy) {
-			return netip.Prefix{}, errPage
-		}
-		raw = row.Prefix
-	} else {
-		err := json.Unmarshal(item, &raw)
-		if err != nil {
-			return netip.Prefix{}, errPage
-		}
+func parsePrefixRecord(item jsontext.Value, country string) (PrefixRecord, error) {
+	var row struct {
+		Prefix  string `json:"prefix"`
+		Country string `json:"country"`
+		Source  string `json:"source"`
+		Policy  string `json:"policy"`
 	}
+	err := json.Unmarshal(item, &row)
+	if err != nil || row.Country != country || !validMetadata(row.Source, row.Policy) {
+		return PrefixRecord{}, errPage
+	}
+	p, err := parseStrictPrefix(row.Prefix)
+	if err != nil {
+		return PrefixRecord{}, err
+	}
+
+	return PrefixRecord{
+		Prefix:  p,
+		Country: row.Country,
+		Source:  row.Source,
+		Policy:  row.Policy,
+	}, nil
+}
+
+func parseBarePrefix(item jsontext.Value) (netip.Prefix, error) {
+	var raw string
+	err := json.Unmarshal(item, &raw)
+	if err != nil {
+		return netip.Prefix{}, errPage
+	}
+
+	return parseStrictPrefix(raw)
+}
+
+func parseStrictPrefix(raw string) (netip.Prefix, error) {
 	p, err := netip.ParsePrefix(raw)
 	if err != nil || p != p.Masked() || p.Addr().Is4In6() || p.String() != raw {
 		return netip.Prefix{}, errPage
@@ -350,9 +447,34 @@ func parseItem(item jsontext.Value, country string) (netip.Prefix, error) {
 	return p, nil
 }
 
+func parseASNRecord(item jsontext.Value) (ASNRecord, error) {
+	var row struct {
+		Org string `json:"org"`
+		ASN uint32 `json:"asn"`
+	}
+	err := json.Unmarshal(item, &row)
+	if err != nil || row.ASN == 0 || row.ASN > maxPublicASN || strings.TrimSpace(row.Org) == "" {
+		return ASNRecord{}, errPage
+	}
+
+	return ASNRecord{
+		ASN: row.ASN,
+		Org: strings.TrimSpace(row.Org),
+	}, nil
+}
+
 func validMetadata(source, policy string) bool {
 	switch source {
-	case "operator_override", "rfc8805_geofeed", "bgp_rpki_irr", "iplocate", "dbip_lite", "ip2location_proxy":
+	case "operator_override",
+		"rfc8805_geofeed",
+		"bgp_rpki_irr",
+		"rir_delegated",
+		"ripestat",
+		"ipinfo",
+		"iplocate",
+		"dbip_lite",
+		"ip2location_lite",
+		"ip2location_proxy":
 	default:
 		return false
 	}

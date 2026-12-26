@@ -1,0 +1,124 @@
+---
+owner: "@dantte-lp"
+last_reviewed: "2026-12-26"
+status: "active"
+---
+
+# Multi-source provenance and external providers
+
+This guide describes autonomous multi-source ingestion (`--source=multi` or `--sources=...`), exact 128-bit interval precedence, provider-type routing policies, API-key credential handling, and upstream license attributions.
+
+## Sweep-line authority model
+
+Single-source feeds suffer from stale allocations, cross-border LIR sub-assignments, and unclassified VPN or hosting ASNs. In multi-source mode, `internal/provenance` converts every IPv4 and IPv6 observation into an exact 128-bit integer interval (`[start, end]`, zero floating-point arithmetic) and resolves overlaps in a single min-heap sweep:
+
+1. **Authority rank (`Source.Rank()`):** smaller numeric rank wins at every address point.
+2. **Longest-prefix specificity (`SourceBits`):** when two observations share the same rank, the more specific original prefix wins.
+3. **Fail-closed hard blocks:** `PolicyBlock` observations (proxy feeds, anonymous/VPN flags, and `--exclude-provider-types` matches) are promoted to proxy-block authority (rank `15`), carving out RIR or BGP country blocks while remaining overridable by explicit operator extras (rank `10`).
+4. **Boundary-point oracle:** unless `--require-dfz-announced` post-intersects the cover with live BGP RIBs, `verifySweepOracle` checks `{start, end, start-1, end+1}` against brute-force interval evaluation before emitting routes.
+
+```mermaid
+flowchart LR
+    RIR["5 RIR Delegated + RIPE Stat"] --> Sweep["128-bit Min-Heap Sweep-Line"]
+    Geo["IPinfo + IPLocate + DB-IP + IP2Location"] --> Sweep
+    Overrides["RFC 8805 Geofeed + Operator Extras + Blocklists"] --> Sweep
+    BGP["MRT RIB (BGPKIT) + bgp.tools + RPKI VRPs"] --> Sweep
+    Sweep --> Policies["Policy Split: 201 (ISP) / 202 (Cloud) / 203 (CDN) / block (VPN)"]
+    Policies --> Targets["FRR + nftables | GoBGP Signed Feed | Cisco IOS XE | CIDR File"]
+```
+
+## Authority ranking table
+
+| Rank | Provenance ID | CLI provider / flag | Auth required | Role in resolution |
+|---:|---|---|---|---|
+| `0` | Static exclusion | `--blocklist-sources`, `--exclude-special-use`, RPKI `AS0` | No | Unconditional subtraction (RFC 6890 bogons, operator blocklists, RFC 7607 AS0). |
+| `10` | `operator_override` | `--extras-v4-file`, `--extras-v6-file` | No | Highest routable authority; overrides proxy blocks and foreign geofeeds. |
+| `15` | `ip2location_proxy` | `--ip2proxy-db`, `--exclude-provider-types`, anonymous flags | Token (Lite) | Carves out VPN, Tor, open proxies, and excluded provider classes. |
+| `20` | `rfc8805_geofeed` | `geofeed` (`--geofeed-sources`) | No | Operator-published RFC 8805 CSV sub-allocation relocations and blank-country suppressions. |
+| `30` | `bgp_rpki_irr` | `mrt`, `bgptools`, `--rpki-vrp-source` | No | Live DFZ BGP RIB announcements validated against RFC 6811 RPKI VRPs. |
+| `40` | `rir_delegated` | `rir` (`ripencc,arin,apnic,lacnic,afrinic`) | No | Authoritative RIR `allocated`/`assigned` IPv4, IPv6, and national ASN registries. |
+| `45` | `ripestat` | `ripe` | No | RIPE Stat `country-resource-list` HTTPS API snapshot. |
+| `50` | `ipinfo` | `ipinfo` (`--ipinfo-token-file`) | Token | IPinfo Lite/Core/Plus CSV or JSONL downloads and `/AS{asn}` + `/batch` REST API. |
+| `60` | `iplocate` | `iplocate` (`--iplocate-token-file` optional) | Optional key | IPLocate commercial daily download or open CC BY 4.0 daily `ip-to-country` + `ip-to-asn`. |
+| `70` | `dbip_lite` | `dbip` | No | DB-IP Lite monthly Country/City + ASN `.csv.gz` with automatic previous-month `HEAD` fallback. |
+| `80` | `ip2location_lite` | `ip2location` (`--ip2location-token-file`) | Token | IP2Location `DB1LITEIPV6` 128-bit decimal integer range database. |
+
+When `ipintel` is included in `--sources`, `georoute` fetches `/v1/prefixes` and `/v1/asns` and preserves each record's upstream `source` rank and `policy`.
+
+## Provider classification and routing policies
+
+`georoute` classifies autonomous systems from AS names, domains, IPinfo privacy/type attributes, and optional `--asn-catalog` files (JSON or CSV):
+
+| Provider class | Derived policy | Typical BGP / PBR treatment |
+|---|---|---|
+| `isp`, `mobile`, `enterprise`, `education`, `unknown` | `201` | Primary residential and national eyeball exit routes. |
+| `hosting`, `cloud` | `202` | Datacenter and cloud workloads (optional separate community or filter). |
+| `cdn` | `203` | Anycast and content delivery networks. |
+| `vpn` (including proxy, Tor, relay, anonymous) | `block` | Excluded fail-closed when `--policy-by-provider` or `--exclude-provider-types=vpn` is active. |
+
+Use `--gobgp-policy-filter=201` (or `201,203`) to emit only selected routing policies into the target adapter.
+
+## Configuring API-key providers
+
+All credentials load from regular mode-`0600` files opened with `O_NOFOLLOW`. Tokens are never accepted on the command line, never written into cache filenames, stripped across cross-origin redirects, redacted from transport errors, and zeroed in memory (`tok.Zero()`) after each cycle.
+
+### IPinfo (Database Download and REST `/AS{asn}` + `/batch` API)
+
+`internal/providers` supports both IPinfo's bulk database downloads (`ipinfo_lite.csv.gz`, `ipinfo_lite.json.gz`, `ipinfo_asn.csv.gz`, `ipinfo_asn.json.gz`, Core, and Plus) and the REST endpoints wrapped by the official IPinfo Go SDK (`GET /AS{asn}/json` and `POST /batch?filter=1` up to 1,000 ASNs per request with `Authorization: Bearer` authentication and `rpki_status` filtering):
+
+```bash
+install -m 0600 /dev/null /etc/georoute/ipinfo.token
+# Write your IPinfo token into /etc/georoute/ipinfo.token
+
+# Bulk database mode + RIR + IPLocate + DB-IP:
+georoute \
+  --country=UZ \
+  --source=multi \
+  --sources=rir,ipinfo,iplocate,dbip \
+  --ipinfo-token-file=/etc/georoute/ipinfo.token \
+  --iplocate-token-file=/etc/georoute/iplocate.token \
+  --exclude-provider-types=vpn \
+  --policy-by-provider \
+  --exclude-special-use \
+  --dry-run
+
+# Targeted ASN REST batch lookup mode (no bulk file download):
+georoute \
+  --country=UZ \
+  --sources=ipinfo \
+  --ipinfo-token-file=/etc/georoute/ipinfo.token \
+  --ipinfo-asns=AS64496,AS64497 \
+  --dry-run
+```
+
+### IPLocate and IP2Location / IP2Proxy
+
+- **IPLocate (`--iplocate-token-file`):** queries `https://www.iplocate.io/download/ip-to-country.csv.zip?variant=daily` and `ip-to-asn.csv.zip?variant=daily` when an API key with download entitlement is supplied. When `--iplocate-allow-open-fallback=true` (default), lookup-only keys or unauthenticated runs automatically fall back to IPLocate's open daily CC BY 4.0 databases.
+- **IP2Location / IP2Proxy (`--ip2location-token-file`):** downloads `DB1LITEIPV6` (`--ip2location-db=DB1LITEIPV6`) and optional `PX2LITEIPV6` (`--ip2proxy-db=PX2LITEIPV6`) from `https://www.ip2location.com/download`, converting exact 128-bit decimal ranges and unmapping `::ffff:0:0/96` IPv4 rows.
+
+### BGP RIBs (MRT + BGPKIT Broker) and RPKI VRPs
+
+```bash
+georoute \
+  --country=UZ \
+  --sources=rir,ipinfo,mrt \
+  --ipinfo-token-file=/etc/georoute/ipinfo.token \
+  --bgpkit-collectors=route-views2,rrc00 \
+  --rpki-vrp-source=/var/lib/routinator/vrps.json \
+  --require-dfz-announced \
+  --exclude-special-use \
+  --dry-run
+```
+
+`rir` and `ipinfo` execute before `mrt` and `bgptools` so national origin ASNs are discovered automatically before scanning full DFZ RIB dumps.
+
+## Upstream data attributions
+
+Operators redistributing rendered feeds or artifacts derived from open databases must preserve the upstream notices applicable to their enabled `--sources`:
+
+- **RIR Extended Delegated & RIPE RIS / RIPE Stat:** courtesy of RIPE NCC, ARIN, APNIC, LACNIC, and AFRINIC.
+- **University of Oregon RouteViews:** MRT RIB archives licensed under CC BY 4.0 (`routeviews.org`), indexed via BGPKIT Broker.
+- **IPinfo Lite:** IP address data powered by [IPinfo](https://ipinfo.io), licensed under CC BY-SA 4.0 (or commercial agreement for Core/Plus).
+- **IPLocate Open Databases:** IP address data powered by [IPLocate.io](https://www.iplocate.io), licensed under CC BY 4.0.
+- **DB-IP Lite:** IP geolocation by [DB-IP](https://db-ip.com), licensed under CC BY 4.0.
+- **IP2Location / IP2Proxy LITE:** includes IP2Location LITE data available from `https://lite.ip2location.com` (CC BY-SA 4.0).

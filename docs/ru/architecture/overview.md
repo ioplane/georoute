@@ -21,7 +21,7 @@ status: "active"
 
 ```mermaid
 flowchart LR
-    Feed["Источник префиксов (RIPE Stat или IP Intelligence)"] --> Agg["Минимальное покрытие CIDR + защита от /0"]
+    Feed["Источник префиксов (RIPE Stat, IP Intelligence или Multi-Source Sweep-Line)"] --> Agg["Минимальное покрытие CIDR + защита от /0"]
     Agg --> Stage["1. Staging и проверка синтаксиса vtysh -C"]
     Stage --> Nft["2. Атомарная замена сетов nft -f - (inet pbr <cc>_v4 / <cc>_v6)"]
     Nft --> BGP["3. Атомарная запись frr.conf + frr-reload.py или vtysh -f"]

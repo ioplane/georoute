@@ -64,6 +64,12 @@ jobs:
       - name: Smoke-test RFC 8785 manifest fuzz target
         run: go test -run=^$ -fuzz=FuzzManifestCanonicalRoundTrip -fuzztime=5s .
 
+      - name: Smoke-test 128-bit provenance sweep-line fuzz target
+        run: go test -run=^$ -fuzz=FuzzProvenanceMergeAssociative -fuzztime=5s ./internal/provenance
+
+      - name: Smoke-test IPinfo JSONL and MRT binary parser fuzz targets
+        run: go test -run=^$ -fuzz=FuzzParseIPInfoJSONL -fuzztime=5s ./internal/providers
+
       - name: Build static Linux binary
         env:
           CGO_ENABLED: "0"

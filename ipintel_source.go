@@ -20,6 +20,7 @@ import (
 
 	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/ipintel"
+	"github.com/ioplane/georoute/internal/provenance"
 )
 
 const (
@@ -58,6 +59,9 @@ func validateCountry(country string) error {
 }
 
 func validateSourceFlags(f cliFlags) error {
+	if isMultiSourceMode(f) {
+		return validateMultiSourceFlags(f)
+	}
 	switch f.source {
 	case "", sourceRIPE:
 		if f.ipintelURL != "" || f.ipintelTokenFile != "" || f.ipintelCAFile != "" || f.ipintelBlocklists != "" {
@@ -72,11 +76,15 @@ func validateSourceFlags(f cliFlags) error {
 		if f.ipintelTokenFile == "" {
 			return fmt.Errorf("%w: --ipintel-token-file is required", errInvalidIPIntel)
 		}
+		if _, err := parsePolicyFilter(f.multi.gobgpPolicyFilter); err != nil {
+			return err
+		}
 		_, err := parseBlocklistNames(f.ipintelBlocklists)
 
 		return err
 	default:
-		return fmt.Errorf("%w: %q (want %s or %s)", errInvalidSource, f.source, sourceRIPE, sourceIPIntel)
+		return fmt.Errorf("%w: %q (want %s, %s, or %s)",
+			errInvalidSource, f.source, sourceRIPE, sourceIPIntel, sourceMulti)
 	}
 }
 
@@ -169,6 +177,20 @@ func parseStrictPEMCertPool(data []byte, path string) (*x509.CertPool, error) {
 	return pool, nil
 }
 
+func loadOptionalCertPool(path string, errOut *error) *x509.CertPool {
+	if path == "" {
+		return nil
+	}
+	pool, err := loadCertPool(path)
+	if err != nil {
+		*errOut = err
+
+		return nil
+	}
+
+	return pool
+}
+
 // fetchIPIntel loads the bearer token inside the per-cycle call so daemon ticks
 // pick up rotated files without a restart.
 func fetchIPIntel(ctx context.Context, f cliFlags) (ipintelSnapshot, error) {
@@ -177,12 +199,13 @@ func fetchIPIntel(ctx context.Context, f cliFlags) (ipintelSnapshot, error) {
 	if err != nil {
 		return snap, err
 	}
-	var rootCAs *x509.CertPool
-	if f.ipintelCAFile != "" {
-		rootCAs, err = loadCertPool(f.ipintelCAFile)
-		if err != nil {
-			return snap, err
-		}
+	policyFilter, err := parsePolicyFilter(f.multi.gobgpPolicyFilter)
+	if err != nil {
+		return snap, err
+	}
+	rootCAs := loadOptionalCertPool(f.ipintelCAFile, &err)
+	if err != nil {
+		return snap, err
 	}
 	tok, err := ipintel.LoadTokenFile(f.ipintelTokenFile)
 	if err != nil {
@@ -200,27 +223,35 @@ func fetchIPIntel(ctx context.Context, f cliFlags) (ipintelSnapshot, error) {
 	}
 	defer client.Close()
 
-	return fetchIPIntelData(ctx, client, strings.ToUpper(f.country), blocklists)
+	return fetchIPIntelDataWithPolicy(ctx, client, strings.ToUpper(f.country), blocklists, policyFilter)
 }
 
-func fetchIPIntelData(
+func fetchIPIntelDataWithPolicy(
 	ctx context.Context,
 	client *ipintel.Client,
 	country string,
 	blocklists []string,
+	policyFilter map[provenance.Policy]bool,
 ) (ipintelSnapshot, error) {
 	var snap ipintelSnapshot
-	prefixes, err := client.FetchPrefixes(ctx, country)
+	records, err := client.FetchPrefixRecords(ctx, country)
 	if err != nil {
 		return snap, fmt.Errorf("fetch prefixes: %w", err)
 	}
-	if len(prefixes) == 0 {
+	routable, inlineBlocks := splitIPIntelRecords(records, policyFilter)
+	if len(routable) == 0 {
 		return snap, errEmptyFeed
 	}
-	snap.v4, snap.v6, err = partitionIPIntelPrefixes(prefixes, true)
+	snap.v4, snap.v6, err = partitionIPIntelPrefixes(routable, true)
 	if err != nil {
 		return snap, err
 	}
+	inlineV4, inlineV6, err := partitionIPIntelPrefixes(inlineBlocks, false)
+	if err != nil {
+		return snap, err
+	}
+	snap.blocksV4 = append(snap.blocksV4, inlineV4...)
+	snap.blocksV6 = append(snap.blocksV6, inlineV6...)
 
 	for _, name := range blocklists {
 		bl, blErr := client.FetchBlocklists(ctx, name)
@@ -239,6 +270,28 @@ func fetchIPIntelData(
 	}
 
 	return snap, nil
+}
+
+func splitIPIntelRecords(
+	records []ipintel.PrefixRecord,
+	policyFilter map[provenance.Policy]bool,
+) ([]netip.Prefix, []netip.Prefix) {
+	var routable, blocked []netip.Prefix
+	for _, rec := range records {
+		pol := provenance.Policy(rec.Policy)
+		switch pol {
+		case provenance.PolicyBlock:
+			blocked = append(blocked, rec.Prefix)
+		case provenance.PolicyIgnore:
+			continue
+		case provenance.Policy201, provenance.Policy202, provenance.Policy203:
+			if len(policyFilter) == 0 || policyFilter[pol] {
+				routable = append(routable, rec.Prefix)
+			}
+		}
+	}
+
+	return routable, blocked
 }
 
 func partitionIPIntelPrefixes(ps []netip.Prefix, rejectDefaultRoute bool) ([]netip.Prefix, []netip.Prefix, error) {

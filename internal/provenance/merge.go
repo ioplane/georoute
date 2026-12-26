@@ -1,0 +1,598 @@
+package provenance
+
+import (
+	"container/heap"
+	"fmt"
+	"net/netip"
+	"slices"
+	"sort"
+
+	"github.com/ioplane/georoute/internal/cover"
+)
+
+const boundaryProbeCount = 4
+
+// Merge resolves multi-source observations into minimal disjoint IPv4/IPv6 covers
+// and per-policy covers for opts.TargetCountry using an exact 128-bit sweep-line.
+func Merge(observations []Observation, opts MergeOptions) (MergeResult, error) {
+	targetCC, err := normalizeCountry(opts.TargetCountry, true)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	opts.TargetCountry = targetCC
+
+	res := MergeResult{
+		ByPolicyV4:     make(map[Policy][]netip.Prefix),
+		ByPolicyV6:     make(map[Policy][]netip.Prefix),
+		SourceCountsV4: make(map[Source]int),
+		SourceCountsV6: make(map[Source]int),
+	}
+
+	v4Obs, v6Obs, dropped, err := prepareObservations(observations, opts)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	res.RPKIDropped = dropped
+
+	countSources(v4Obs, res.SourceCountsV4)
+	countSources(v6Obs, res.SourceCountsV6)
+
+	v4Excl, v6Excl, err := buildStaticExclusions(opts)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	v4DFZ, v6DFZ, err := partitionDFZ(opts.DFZAnnounced)
+	if err != nil {
+		return MergeResult{}, err
+	}
+
+	res.IPv4, err = resolveFamily(v4Obs, v4Excl, v4DFZ, true, opts, res.ByPolicyV4)
+	if err != nil {
+		return MergeResult{}, err
+	}
+	res.IPv6, err = resolveFamily(v6Obs, v6Excl, v6DFZ, false, opts, res.ByPolicyV6)
+	if err != nil {
+		return MergeResult{}, err
+	}
+
+	return res, nil
+}
+
+func countSources(obs []Observation, dst map[Source]int) {
+	for _, o := range obs {
+		dst[o.Source]++
+	}
+}
+
+func prepareObservations(
+	raw []Observation,
+	opts MergeOptions,
+) ([]Observation, []Observation, int, error) {
+	var (
+		v4      []Observation
+		v6      []Observation
+		dropped int
+	)
+	for _, item := range raw {
+		norm, err := item.Normalize()
+		if err != nil {
+			return nil, nil, 0, err
+		}
+		if opts.RejectRPKIInvalid && opts.VRPs != nil && norm.OriginASN != 0 && norm.Policy.Routable() {
+			if opts.VRPs.Validate(norm.Prefix, norm.OriginASN) == RPKIInvalid {
+				dropped++
+
+				continue
+			}
+		}
+		norm = applyProviderPolicy(norm, opts)
+		if norm.Prefix.Addr().Is4() {
+			v4 = append(v4, norm)
+		} else {
+			v6 = append(v6, norm)
+		}
+	}
+
+	return v4, v6, dropped, nil
+}
+
+func applyProviderPolicy(o Observation, opts MergeOptions) Observation {
+	if !o.Policy.Routable() {
+		return o
+	}
+	if opts.ExcludedProviderTypes[o.Provider] {
+		o.Policy = PolicyBlock
+
+		return o
+	}
+	if opts.AssignPolicyByProvider && o.Policy == Policy201 && o.Source != SourceOperatorOverride {
+		derived := PolicyForProvider(o.Provider)
+		if derived == PolicyBlock {
+			o.Policy = PolicyBlock
+		} else {
+			o.Policy = derived
+		}
+	}
+
+	return o
+}
+
+func buildStaticExclusions(opts MergeOptions) ([]netip.Prefix, []netip.Prefix, error) {
+	var v4, v6 []netip.Prefix
+	if opts.ExcludeSpecialUse {
+		spV4, spV6 := SpecialUsePrefixes(opts.ExcludeDocumentation, opts.StrictIPv6Global)
+		v4 = append(v4, spV4...)
+		v6 = append(v6, spV6...)
+	}
+	if opts.VRPs != nil && opts.RejectRPKIInvalid {
+		for _, p := range opts.VRPs.AS0Disavowed() {
+			if p.Addr().Is4() {
+				v4 = append(v4, p)
+			} else {
+				v6 = append(v6, p)
+			}
+		}
+	}
+	for _, p := range opts.AdditionalExclusions {
+		if !p.IsValid() || p != p.Masked() || p.Addr().Is4In6() {
+			return nil, nil, fmt.Errorf("%w: noncanonical exclusion %v", ErrInvalidObservation, p)
+		}
+		if p.Addr().Is4() {
+			v4 = append(v4, p)
+		} else {
+			v6 = append(v6, p)
+		}
+	}
+
+	return cover.Aggregate(v4), cover.Aggregate(v6), nil
+}
+
+func partitionDFZ(dfz []netip.Prefix) ([]netip.Prefix, []netip.Prefix, error) {
+	var v4, v6 []netip.Prefix
+	for _, p := range dfz {
+		if !p.IsValid() || p != p.Masked() || p.Addr().Is4In6() {
+			return nil, nil, fmt.Errorf("%w: noncanonical DFZ prefix %v", ErrInvalidObservation, p)
+		}
+		if p.Bits() == 0 {
+			continue
+		}
+		if p.Addr().Is4() {
+			v4 = append(v4, p)
+		} else {
+			v6 = append(v6, p)
+		}
+	}
+
+	return cover.Aggregate(v4), cover.Aggregate(v6), nil
+}
+
+type sweepInterval struct {
+	country    string
+	policy     Policy
+	start      u128
+	end        u128
+	rank       uint8
+	sourceBits uint8
+}
+
+func betterInterval(a, b sweepInterval) bool {
+	if a.rank != b.rank {
+		return a.rank < b.rank
+	}
+	if a.sourceBits != b.sourceBits {
+		return a.sourceBits > b.sourceBits
+	}
+	// At identical source authority and prefix specificity, a hard block wins fail-closed.
+	if (a.policy == PolicyBlock) != (b.policy == PolicyBlock) {
+		return a.policy == PolicyBlock
+	}
+	if a.country != b.country {
+		return a.country < b.country
+	}
+
+	return a.policy < b.policy
+}
+
+type intervalHeap struct {
+	items []sweepInterval
+}
+
+func (h *intervalHeap) Len() int           { return len(h.items) }
+func (h *intervalHeap) Less(i, j int) bool { return betterInterval(h.items[i], h.items[j]) }
+func (h *intervalHeap) Swap(i, j int)      { h.items[i], h.items[j] = h.items[j], h.items[i] }
+
+func (h *intervalHeap) Push(x any) {
+	if item, ok := x.(sweepInterval); ok {
+		h.items = append(h.items, item)
+	}
+}
+
+func (h *intervalHeap) Pop() any {
+	n := len(h.items)
+	item := h.items[n-1]
+	h.items = h.items[:n-1]
+
+	return item
+}
+
+type sweepEvent struct {
+	interval sweepInterval
+	pos      u128
+	isStart  bool
+}
+
+func resolveFamily(
+	obs []Observation,
+	exclusions []netip.Prefix,
+	dfz []netip.Prefix,
+	is4 bool,
+	opts MergeOptions,
+	byPolicy map[Policy][]netip.Prefix,
+) ([]netip.Prefix, error) {
+	if len(obs) == 0 {
+		return nil, nil
+	}
+	targetEnvelope := buildTargetEnvelope(obs, opts.TargetCountry)
+	if len(targetEnvelope) == 0 {
+		return nil, nil
+	}
+	intervals := buildSweepIntervals(obs, exclusions, targetEnvelope, opts.TargetCountry)
+	rawByPolicy := sweepWinningPrefixes(intervals, is4, opts.TargetCountry)
+
+	var all []netip.Prefix
+	for _, pol := range []Policy{Policy201, Policy202, Policy203} {
+		ps := cover.Aggregate(rawByPolicy[pol])
+		if opts.RequireDFZAnnounced {
+			ps = intersectSortedCovers(ps, dfz, is4)
+		}
+		if len(ps) > 0 {
+			byPolicy[pol] = ps
+			all = append(all, ps...)
+		}
+	}
+	merged := cover.Aggregate(all)
+	if !opts.RequireDFZAnnounced {
+		if err := verifySweepOracle(intervals, merged, opts.TargetCountry, is4); err != nil {
+			return nil, err
+		}
+	}
+
+	return merged, nil
+}
+
+func buildTargetEnvelope(obs []Observation, targetCountry string) []netip.Prefix {
+	var candidates []netip.Prefix
+	for _, o := range obs {
+		if o.Country == targetCountry && o.Policy.Routable() {
+			candidates = append(candidates, o.Prefix)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	return cover.Aggregate(candidates)
+}
+
+func overlapsSortedCoverBounds(sortedCover []netip.Prefix, pStart, pEnd u128) bool {
+	idx := sort.Search(len(sortedCover), func(i int) bool {
+		_, cEnd := prefixBounds(sortedCover[i])
+
+		return cEnd.compare(pStart) >= 0
+	})
+	if idx >= len(sortedCover) {
+		return false
+	}
+	cStart, _ := prefixBounds(sortedCover[idx])
+
+	return cStart.compare(pEnd) <= 0
+}
+
+func buildSweepIntervals(
+	obs []Observation,
+	exclusions []netip.Prefix,
+	targetEnvelope []netip.Prefix,
+	targetCountry string,
+) []sweepInterval {
+	intervals := make([]sweepInterval, 0, len(targetEnvelope)*4+len(exclusions))
+	for _, o := range obs {
+		s, e := prefixBounds(o.Prefix)
+		if (o.Country != targetCountry || !o.Policy.Routable()) &&
+			!overlapsSortedCoverBounds(targetEnvelope, s, e) {
+			continue
+		}
+		rank := o.Source.Rank()
+		if o.Policy == PolicyBlock && rank > rankIP2Proxy {
+			// Hard blocks from provider exclusions (VPN/proxy/hosting) or anonymous-IP
+			// metadata take proxy-block authority (rank 15), carving out RIR/BGP country
+			// allocations while remaining overridable by operator_override (rank 10).
+			rank = rankIP2Proxy
+		}
+		intervals = append(intervals, sweepInterval{
+			start:      s,
+			end:        e,
+			country:    o.Country,
+			policy:     o.Policy,
+			rank:       rank,
+			sourceBits: o.SourceBits,
+		})
+	}
+	for _, ex := range exclusions {
+		s, e := prefixBounds(ex)
+		if !overlapsSortedCoverBounds(targetEnvelope, s, e) {
+			continue
+		}
+		// Static/operator exclusions have absolute priority (rank 0, max specificity).
+		intervals = append(intervals, sweepInterval{
+			start:      s,
+			end:        e,
+			policy:     PolicyBlock,
+			rank:       0,
+			sourceBits: ipv6BitLen,
+		})
+	}
+
+	return intervals
+}
+
+func buildSweepEvents(intervals []sweepInterval, is4 bool) ([]sweepEvent, bool) {
+	events := make([]sweepEvent, 0, len(intervals)*2)
+	hasMaxEnd := false
+	for _, iv := range intervals {
+		events = append(events, sweepEvent{pos: iv.start, interval: iv, isStart: true})
+		if iv.end.isMax(is4) {
+			hasMaxEnd = true
+		} else {
+			events = append(events, sweepEvent{pos: iv.end.addOne(), isStart: false})
+		}
+	}
+	slices.SortFunc(events, compareSweepEvents)
+
+	return events, hasMaxEnd
+}
+
+func compareSweepEvents(a, b sweepEvent) int {
+	if c := a.pos.compare(b.pos); c != 0 {
+		return c
+	}
+	if a.isStart == b.isStart {
+		return 0
+	}
+	if a.isStart {
+		return -1
+	}
+
+	return 1
+}
+
+func sweepWinningPrefixes(
+	intervals []sweepInterval,
+	is4 bool,
+	targetCountry string,
+) map[Policy][]netip.Prefix {
+	events, hasMaxEnd := buildSweepEvents(intervals, is4)
+	out := make(map[Policy][]netip.Prefix)
+	active := &intervalHeap{}
+	heap.Init(active)
+
+	i := 0
+	for i < len(events) {
+		curPos := events[i].pos
+		for i < len(events) && events[i].pos == curPos {
+			if events[i].isStart {
+				heap.Push(active, events[i].interval)
+			}
+			i++
+		}
+		for active.Len() > 0 && active.items[0].end.less(curPos) {
+			heap.Pop(active)
+		}
+		if active.Len() == 0 {
+			continue
+		}
+
+		segEnd, ok := nextSegmentEnd(events, i, hasMaxEnd, is4)
+		if !ok {
+			break
+		}
+		winner := active.items[0]
+		if winner.country == targetCountry && winner.policy.Routable() {
+			out[winner.policy] = append(out[winner.policy], u128RangeToCIDRs(curPos, segEnd, is4)...)
+		}
+	}
+
+	return out
+}
+
+func nextSegmentEnd(events []sweepEvent, nextIdx int, hasMaxEnd, is4 bool) (u128, bool) {
+	switch {
+	case nextIdx < len(events):
+		return events[nextIdx].pos.subOne(), true
+	case hasMaxEnd:
+		return maxAddrU128(is4), true
+	default:
+		return u128{}, false
+	}
+}
+
+func maxAddrU128(is4 bool) u128 {
+	if is4 {
+		return u128{lo: ipv4MaxLo}
+	}
+
+	return u128{hi: ^uint64(0), lo: ^uint64(0)}
+}
+
+// intersectSortedCovers returns the exact minimal CIDR cover of A ∩ B where both
+// A and B are canonical sorted disjoint covers of the same address family.
+func intersectSortedCovers(a, b []netip.Prefix, is4 bool) []netip.Prefix {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	var out []netip.Prefix
+	i, j := 0, 0
+	for i < len(a) && j < len(b) {
+		aStart, aEnd := prefixBounds(a[i])
+		bStart, bEnd := prefixBounds(b[j])
+
+		lo := aStart
+		if lo.less(bStart) {
+			lo = bStart
+		}
+		hi := aEnd
+		if bEnd.less(hi) {
+			hi = bEnd
+		}
+		if lo.compare(hi) <= 0 {
+			out = append(out, u128RangeToCIDRs(lo, hi, is4)...)
+		}
+		if aEnd.less(bEnd) {
+			i++
+		} else {
+			j++
+		}
+	}
+
+	return cover.Aggregate(out)
+}
+
+func verifySweepOracle(
+	intervals []sweepInterval,
+	out []netip.Prefix,
+	targetCountry string,
+	is4 bool,
+) error {
+	// Check boundary points {start, end, start-1, end+1} of all output prefixes
+	// and a sample/full boundary check on small/moderate interval counts.
+	const maxFullOracleIntervals = 4096
+	for _, p := range out {
+		s, e := prefixBounds(p)
+		if err := checkOraclePoints(intervals, out, targetCountry, is4, s, e); err != nil {
+			return err
+		}
+	}
+	step := 1
+	if len(intervals) > maxFullOracleIntervals {
+		step = len(intervals) / maxFullOracleIntervals
+	}
+	for idx := 0; idx < len(intervals); idx += step {
+		iv := intervals[idx]
+		if err := checkOraclePoints(intervals, out, targetCountry, is4, iv.start, iv.end); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func checkOraclePoints(
+	intervals []sweepInterval,
+	out []netip.Prefix,
+	targetCountry string,
+	is4 bool,
+	s, e u128,
+) error {
+	var probes [boundaryProbeCount]u128
+	n := 0
+	probes[n] = s
+	n++
+	probes[n] = e
+	n++
+	if s != (u128{}) {
+		probes[n] = s.subOne()
+		n++
+	}
+	if !e.isMax(is4) {
+		probes[n] = e.addOne()
+		n++
+	}
+
+	for k := range n {
+		pt := probes[k]
+		got := coverContainsU128(out, pt)
+		want := bruteForceRoutableAt(intervals, pt, targetCountry)
+		if got != want {
+			return fmt.Errorf("%w: addr %s got=%t want=%t",
+				ErrOracleMismatch, u128ToAddr(pt, is4), got, want)
+		}
+	}
+
+	return nil
+}
+
+func coverContainsU128(ps []netip.Prefix, pt u128) bool {
+	idx := sort.Search(len(ps), func(i int) bool {
+		_, end := prefixBounds(ps[i])
+
+		return end.compare(pt) >= 0
+	})
+	if idx >= len(ps) {
+		return false
+	}
+	start, end := prefixBounds(ps[idx])
+
+	return start.compare(pt) <= 0 && pt.compare(end) <= 0
+}
+
+func bruteForceRoutableAt(intervals []sweepInterval, pt u128, targetCountry string) bool {
+	var (
+		hasWinner bool
+		best      sweepInterval
+	)
+	for _, iv := range intervals {
+		if iv.start.compare(pt) <= 0 && pt.compare(iv.end) <= 0 {
+			if !hasWinner || betterInterval(iv, best) {
+				best = iv
+				hasWinner = true
+			}
+		}
+	}
+
+	return hasWinner && best.country == targetCountry && best.policy.Routable()
+}
+
+// SpecialUsePrefixes returns RFC 6890 special-use / bogon address blocks that
+// must never be advertised or routed to a country exit.
+func SpecialUsePrefixes(excludeDoc, strictIPv6Global bool) ([]netip.Prefix, []netip.Prefix) {
+	v4 := []netip.Prefix{
+		netip.MustParsePrefix("0.0.0.0/8"),
+		netip.MustParsePrefix("10.0.0.0/8"),
+		netip.MustParsePrefix("100.64.0.0/10"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+		netip.MustParsePrefix("169.254.0.0/16"),
+		netip.MustParsePrefix("172.16.0.0/12"),
+		netip.MustParsePrefix("192.0.0.0/24"),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("198.18.0.0/15"),
+		netip.MustParsePrefix("224.0.0.0/4"),
+		netip.MustParsePrefix("240.0.0.0/4"),
+	}
+	v6 := []netip.Prefix{
+		netip.MustParsePrefix("::/128"),
+		netip.MustParsePrefix("::1/128"),
+		netip.MustParsePrefix("64:ff9b::/96"),
+		netip.MustParsePrefix("100::/64"),
+		netip.MustParsePrefix("fc00::/7"),
+		netip.MustParsePrefix("fe80::/10"),
+		netip.MustParsePrefix("ff00::/8"),
+	}
+	if strictIPv6Global {
+		// Subtract everything outside 2000::/3 (0000::/3 = 0000::/3? No: 0000::/3 is 0..1fff,
+		// so complement of 2000::/3 is 0000::/3, 4000::/2, 8000::/1).
+		v6 = append(v6,
+			netip.MustParsePrefix("::/3"),
+			netip.MustParsePrefix("4000::/2"),
+			netip.MustParsePrefix("8000::/1"),
+		)
+	}
+	if excludeDoc {
+		v4 = append(v4,
+			netip.MustParsePrefix("192.0.2.0/24"),
+			netip.MustParsePrefix("198.51.100.0/24"),
+			netip.MustParsePrefix("203.0.113.0/24"),
+		)
+		v6 = append(v6, netip.MustParsePrefix("2001:db8::/32"))
+	}
+
+	return v4, v6
+}

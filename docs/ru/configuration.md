@@ -20,7 +20,7 @@ status: "active"
 |---|---|---|---|
 | `--version` | — | `false` | Вывести версию сборки и завершиться с кодом 0. |
 | `--country` | `GEOROUTE_COUNTRY` | `RU` | Двухбуквенный код ISO-3166 alpha-2 (`^[A-Za-z]{2}$`). |
-| `--source` | `GEOROUTE_SOURCE` | `ripe` | Источник префиксов: `ripe` или `ipintel`. |
+| `--source` | `GEOROUTE_SOURCE` | `ripe` | Источник префиксов: `ripe`, `ipintel`, `multi` или список провайдеров. |
 | `--feed-url` | `GEOROUTE_FEED_URL` | URL RIPE Stat для `<CC>` | HTTPS-адрес `country-resource-list` RIPE Stat. |
 | `--frr-conf` | `GEOROUTE_FRR_CONF` | `/etc/frr/frr.conf` | Путь к конфигурации FRR с маркерами блоков. |
 | `--frr-reload-mode` | `GEOROUTE_FRR_RELOAD_MODE` | `reload` | Режим применения FRR: `reload`, `incremental` или `none`. |
@@ -54,6 +54,39 @@ status: "active"
 | `--bgptools-cache-dir` | `GEOROUTE_BGPTOOLS_CACHE_DIR` | `""` | Выделенный каталог кэша `asns.csv` (24ч) и `table.jsonl` (2ч). |
 | `--bgptools-output` | `GEOROUTE_BGPTOOLS_OUTPUT` | `""` | Файл записи найденных префиксов-кандидатов. |
 | `--bgptools-merge` | `GEOROUTE_BGPTOOLS_MERGE` | `false` | Включать кандидаты `bgp.tools` напрямую в маршрутизируемое покрытие. |
+
+## Автономные мульти-источники, провайдеры с API-ключами и RPKI
+
+Таблица рангов источников и лицензионные требования приведены в [data-sources.md](data-sources.md).
+
+| Флаг | Переменная окружения | По умолчанию | Назначение |
+|---|---|---|---|
+| `--sources` | `GEOROUTE_SOURCES` | `""` | Провайдеры через запятую: `rir`, `ripe`, `ipinfo`, `iplocate`, `dbip`, `ip2location`, `geofeed`, `mrt`, `bgptools`, `ipintel`. |
+| `--sources-cache-dir` | `GEOROUTE_SOURCES_CACHE_DIR` | `/var/lib/georoute/sources` | Каталог дискового кэша мульти-источников. |
+| `--rir-registries` | `GEOROUTE_RIR_REGISTRIES` | все 5 RIR | Список RIR через запятую (`ripencc,arin,apnic,lacnic,afrinic`). |
+| `--rir-sources` | `GEOROUTE_RIR_SOURCES` | `""` | Локальные пути или HTTPS URL файлов `delegated-*-extended-latest`. |
+| `--ipinfo-token-file` | `GEOROUTE_IPINFO_TOKEN_FILE` | `""` | Обычный файл `0600` с токеном IPinfo (`Bearer` авторизация). |
+| `--ipinfo-url` | `GEOROUTE_IPINFO_URL` | `ipinfo_lite.csv.gz` | URL или локальный путь базы IPinfo (CSV/CSV.GZ или JSONL/JSON.GZ). |
+| `--ipinfo-api-url` | `GEOROUTE_IPINFO_API_URL` | `https://ipinfo.io` | Базовый URL REST API IPinfo для `/AS{asn}` и `/batch`. |
+| `--ipinfo-asns` | `GEOROUTE_IPINFO_ASNS` | `""` | Список ASN через запятую для опроса через IPinfo `/AS{asn}` или `/batch`. |
+| `--ipinfo-batch-asns` | `GEOROUTE_IPINFO_BATCH_ASNS` | `false` | Обогащать найденные национальные ASN через `POST /batch?filter=1` IPinfo. |
+| `--iplocate-token-file` | `GEOROUTE_IPLOCATE_TOKEN_FILE` | `""` | Опциональный файл `0600` с ключом IPLocate для коммерческих выгрузок. |
+| `--iplocate-country-url` / `--iplocate-asn-url` | `GEOROUTE_IPLOCATE_*_URL` | ежедневные URL | URL или локальные пути ZIP/CSV баз IPLocate IP-to-Country и IP-to-ASN. |
+| `--iplocate-allow-open-fallback` | `GEOROUTE_IPLOCATE_ALLOW_OPEN_FALLBACK` | `true` | Переходить на открытые базы IPLocate CC BY 4.0 при ключе без прав download. |
+| `--dbip-base-url` / `--dbip-country-url` / `--dbip-asn-url` | `GEOROUTE_DBIP_*` | `download.db-ip.com/free` | Базовый URL или явные пути ежемесячных баз DB-IP Lite. |
+| `--ip2location-token-file` | `GEOROUTE_IP2LOCATION_TOKEN_FILE` | `""` | Обычный файл `0600` с download-токеном IP2Location. |
+| `--ip2location-db` / `--ip2proxy-db` | `GEOROUTE_IP2LOCATION_DB` / `GEOROUTE_IP2PROXY_DB` | `DB1LITEIPV6` / `""` | Коды баз IP2Location и IP2Proxy или пути к локальным ZIP/CSV. |
+| `--geofeed-sources` | `GEOROUTE_GEOFEED_SOURCES` | `""` | Пути или HTTPS URL CSV-файлов RFC 8805 geofeed через запятую. |
+| `--mrt-sources` / `--bgpkit-collectors` / `--bgpkit-broker-url` | `GEOROUTE_MRT_SOURCES` / `GEOROUTE_BGPKIT_*` | `""` | Дампы RFC 6396 `TABLE_DUMP_V2` MRT или коллекторы RouteViews/RIPE RIS. |
+| `--bgptools-auto-country-asns` | `GEOROUTE_BGPTOOLS_AUTO_COUNTRY_ASNS` | `true` | Фильтровать таблицу `bgp.tools` по найденным ASN страны при пустом `--bgptools-asns`. |
+| `--rpki-vrp-source` | `GEOROUTE_RPKI_VRP_SOURCE` | `""` | JSON-файл или URL VRP (Routinator / `rpki-client`) для фильтрации RFC 6811 и AS0. |
+| `--asn-catalog` | `GEOROUTE_ASN_CATALOG` | `""` | Опциональный каталог классификации ASN (JSON или CSV). |
+| `--blocklist-sources` | `GEOROUTE_BLOCKLIST_SOURCES` | `""` | Пути или HTTPS URL блок-листов CIDR для fail-closed вычитания. |
+| `--exclude-provider-types` | `GEOROUTE_EXCLUDE_PROVIDER_TYPES` | `""` | Исключаемые классы провайдеров (`vpn,hosting,cloud,cdn,isp,mobile,enterprise,education`). |
+| `--policy-by-provider` | `GEOROUTE_POLICY_BY_PROVIDER` | `false` | Разделять маршруты на политики `201` (ISP), `202` (облака), `203` (CDN) и `block` (VPN). |
+| `--gobgp-policy-filter` | `GEOROUTE_GOBGP_POLICY_FILTER` | `""` | Фильтр маршрутизируемых политик (`201,202,203`) перед выдачей в цель. |
+| `--require-dfz-announced` | `GEOROUTE_REQUIRE_DFZ_ANNOUNCED` | `false` | Пересекать итоговое покрытие с активными BGP-маршрутами DFZ из `mrt` или `bgptools`. |
+| `--exclude-special-use` / `--exclude-documentation` / `--strict-ipv6-global` | `GEOROUTE_EXCLUDE_*` / `GEOROUTE_STRICT_IPV6_GLOBAL` | `false` | Вычитать спецдиапазоны RFC 6890, тестовые префиксы RFC 5737/3849 и адреса вне `2000::/3`. |
 
 ## Таймауты, режим демона и наблюдаемость
 

@@ -17,10 +17,11 @@
 
 ---
 
-`georoute` синхронизирует плоскость управления BGP и плоскость данных Linux `nftables` на гео-разделённых пограничных узлах без засорения основной таблицы маршрутизации ядра (FIB). Из одного проверенного источника префиксов ([RIPE Stat](https://stat.ripe.net/docs/data_api) или сервиса IP intelligence поверх TLS 1.3) утилита строит точное минимальное покрытие CIDR и атомарно применяет изменения в локальный FRR + `nftables`, JSON-фиды GoBGP, текстовые списки CIDR или маршрутизаторы Cisco IOS XE.
+`georoute` синхронизирует плоскость управления BGP и плоскость данных Linux `nftables` на гео-разделённых пограничных узлах без засорения основной таблицы маршрутизации ядра (FIB). Из одиночного снимка RIPE Stat или сервиса IP intelligence (TLS 1.3) — либо путём объединения 5 реестров RIR, IPinfo, IPLocate, DB-IP, IP2Location/IP2Proxy, RFC 8805 Geofeed, дампов MRT BGP RIB и RPKI VRP в 128-битном интервальном движке — утилита строит точное минимальное покрытие CIDR и атомарно применяет изменения в FRR + `nftables`, JSON-фиды GoBGP, текстовые списки CIDR или маршрутизаторы Cisco IOS XE.
 
 ## Ключевые возможности
 
+- **Автономный мульти-источниковый движок приоритетов:** объединяет открытые базы (5 реестров RIR, RFC 8805 geofeed, DB-IP Lite, IPLocate CC BY 4.0, дампы RouteViews/RIPE RIS MRT RIB через BGPKIT Broker, `bgp.tools`, RFC 6811 RPKI VRP) и провайдеров с API-ключами (базы IPinfo Lite/Core/Plus + REST API `/AS{asn}` и `/batch`, выгрузки IPLocate, IP2Location/IP2Proxy Lite) через 128-битный sweep-line с разбиением по политикам (`201` ISP, `202` облака/хостинг, `203` CDN, `block` VPN/прокси).
 - **Разделение control plane и data plane:** анонсирует префиксы страны соседям через FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`) и перенаправляет трафик за O(log n) через interval-сеты `nftables` (`inet pbr <cc>_v4`, `<cc>_v6`) и `fwmark` policy routing.
 - **Безопасный порядок транзакций:** проверяет синтаксис кандидата FRR (`vtysh -C`) до изменения `nftables`, атомарно обновляет `nft -f -` до BGP-анонса, сериализует параллельные страны (`georoute@ru`, `georoute@uz`) через `.georoute-frr.lock` и поддерживает инкрементальные дельты `vtysh -f`.
 - **Fail-closed защита входных данных:** отклоняет пустые фиды, маршруты по умолчанию `/0`, неканонические маски, символьные ссылки (`O_NOFOLLOW`) и превышение лимитов памяти; при временных сбоях (`5xx`, `408`, `429`) использует проверенный по CRC32 gzip-кэш.
@@ -128,6 +129,7 @@ make podman-ci
 |---|---|---|
 | Карта документации | [docs/ru/index.md](docs/ru/index.md) | [docs/en/index.md](docs/en/index.md) |
 | Архитектура и порядок транзакций | [docs/ru/architecture/overview.md](docs/ru/architecture/overview.md) | [docs/en/architecture/overview.md](docs/en/architecture/overview.md) |
+| Мульти-источники и внешние API-провайдеры | [docs/ru/data-sources.md](docs/ru/data-sources.md) | [docs/en/data-sources.md](docs/en/data-sources.md) |
 | Справочник флагов и переменных | [docs/ru/configuration.md](docs/ru/configuration.md) | [docs/en/configuration.md](docs/en/configuration.md) |
 | Руководство по развёртыванию | [docs/ru/deployment.md](docs/ru/deployment.md) | [docs/en/deployment.md](docs/en/deployment.md) |
 | Эксплуатационный регламент (Runbook) | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) |

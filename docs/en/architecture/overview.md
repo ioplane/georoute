@@ -21,7 +21,7 @@ Installing static blackhole routes and running `redistribute static` bloats the 
 
 ```mermaid
 flowchart LR
-    Feed["Prefix Source (RIPE Stat or IP Intelligence)"] --> Agg["Minimal CIDR Cover + /0 Guard"]
+    Feed["Prefix Source (RIPE Stat, IP Intelligence, or Multi-Source Sweep-Line)"] --> Agg["Minimal CIDR Cover + /0 Guard"]
     Agg --> Stage["1. Stage & vtysh -C Syntax Check"]
     Stage --> Nft["2. nft -f - Atomic Set Replace (inet pbr <cc>_v4 / <cc>_v6)"]
     Nft --> BGP["3. Atomic frr.conf Splice + frr-reload.py or vtysh -f"]

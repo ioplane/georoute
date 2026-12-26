@@ -20,6 +20,9 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/ioplane/georoute/internal/provenance"
+	"github.com/ioplane/georoute/internal/providers"
 )
 
 var (
@@ -74,6 +77,10 @@ func parseASN(value string) (uint32, error) {
 }
 
 func checkASNs(r io.Reader, want map[uint32]bool) error {
+	return checkASNsSubset(r, want, true)
+}
+
+func checkASNsSubset(r io.Reader, want map[uint32]bool, requireAll bool) error {
 	header := true
 	seen := make(map[uint32]bool)
 	err := scanBGP(r, maxASNs, func(line []byte) error {
@@ -103,7 +110,65 @@ func checkASNs(r io.Reader, want map[uint32]bool) error {
 	if err != nil {
 		return err
 	}
-	if len(seen) != len(want) {
+	if requireAll && len(seen) != len(want) {
+		return errBGPData
+	}
+	if !requireAll && len(seen) == 0 {
+		return errBGPData
+	}
+
+	return nil
+}
+
+func collectBGPTableObservations(
+	r io.Reader,
+	cc string,
+	want map[uint32]bool,
+	catalog map[uint32]providers.ASNMeta,
+	snap *providers.Snapshot,
+) error {
+	//nolint:tagliatelle // External bgp.tools JSONL schema uses PascalCase keys.
+	type bgpTableRow struct {
+		CIDR string `json:"CIDR"`
+		ASN  uint32 `json:"ASN"`
+		Hits uint32 `json:"Hits"`
+	}
+	matched := 0
+	err := scanBGP(r, maxTable, func(line []byte) error {
+		var row bgpTableRow
+		if json.Unmarshal(line, &row, json.RejectUnknownMembers(true)) != nil || row.ASN == 0 {
+			return errBGPData
+		}
+		p, parseErr := netip.ParsePrefix(row.CIDR)
+		if parseErr != nil || p != p.Masked() || p.Addr().Is4In6() {
+			return errBGPData
+		}
+		if p.Bits() == 0 {
+			return nil
+		}
+		snap.DFZPrefixes = append(snap.DFZPrefixes, p)
+		if want[row.ASN] {
+			if matched >= maxBGPPrefixes {
+				return errBGPData
+			}
+			matched++
+			pt := catalog[row.ASN].Provider
+			snap.Observations = append(snap.Observations, provenance.Observation{
+				Prefix:    p,
+				Source:    provenance.SourceBGPRPKI,
+				Country:   cc,
+				Policy:    provenance.Policy201,
+				Provider:  pt,
+				OriginASN: row.ASN,
+			})
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if matched == 0 {
 		return errBGPData
 	}
 

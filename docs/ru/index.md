@@ -13,6 +13,7 @@ status: "active"
 | Задача | Документ |
 |---|---|
 | Изучить разделение control plane и data plane | [architecture/overview.md](architecture/overview.md) |
+| Объединить источники RIR, IPinfo, IPLocate, DB-IP, MRT, Geofeed и RPKI | [data-sources.md](data-sources.md) |
 | Проверить флаги CLI, переменные `GEOROUTE_*` и метрики | [configuration.md](configuration.md) |
 | Развернуть узел в режиме таймера или демона | [deployment.md](deployment.md) |
 | Диагностировать BGP-анонсы и маркировку пакетов | [runbooks/operations.md](runbooks/operations.md) |

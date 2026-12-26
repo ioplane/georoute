@@ -33,7 +33,7 @@ status: "active"
 
 ## Формат страниц и лимиты ресурсов
 
-Объекты префиксов содержат поля `prefix`, `country`, `source` (`operator_override`, `rfc8805_geofeed`, `bgp_rpki_irr`, `iplocate`, `dbip_lite` или `ip2location_proxy`) и `policy` (`201`, `202`, `203`, `block` или `ignore`). Элементы блок-листов передаются строками CIDR. Каждая страница обязана содержать массив `items` и непустой `nextCursor` либо явный `nextCursor: null`.
+Объекты префиксов содержат поля `prefix`, `country`, `source` (`operator_override`, `ip2location_proxy`, `rfc8805_geofeed`, `bgp_rpki_irr`, `rir_delegated`, `ripestat`, `ipinfo`, `iplocate`, `dbip_lite` или `ip2location_lite`) и `policy` (`201`, `202`, `203`, `block` или `ignore`). Опциональный эндпоинт `GET /v1/asns` передаёт метаданные ASN при работе `ipintel` в составе `--source=multi`. Элементы блок-листов передаются строками CIDR. Каждая страница обязана содержать массив `items` и непустой `nextCursor` либо явный `nextCursor: null`.
 
 | Ограничение | Значение | Ошибка |
 |---|---:|---|

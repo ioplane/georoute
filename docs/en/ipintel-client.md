@@ -33,7 +33,7 @@ Each cycle executes six deterministic steps:
 
 ## Wire contract and resource bounds
 
-Prefix page items carry `prefix`, `country`, `source` (`operator_override`, `rfc8805_geofeed`, `bgp_rpki_irr`, `iplocate`, `dbip_lite`, or `ip2location_proxy`), and `policy` (`201`, `202`, `203`, `block`, or `ignore`). Blocklist items are canonical CIDR strings. Every response page must contain a non-null `items` array and either a non-empty string `nextCursor` or explicit `nextCursor: null`.
+Prefix page items carry `prefix`, `country`, `source` (`operator_override`, `ip2location_proxy`, `rfc8805_geofeed`, `bgp_rpki_irr`, `rir_delegated`, `ripestat`, `ipinfo`, `iplocate`, `dbip_lite`, or `ip2location_lite`), and `policy` (`201`, `202`, `203`, `block`, or `ignore`). Optional `GET /v1/asns` metadata enriches provider classification when `ipintel` runs inside `--source=multi`. Blocklist items are canonical CIDR strings. Every response page must contain a non-null `items` array and either a non-empty string `nextCursor` or explicit `nextCursor: null`.
 
 | Limit | Default | Sentinel error |
 |---|---:|---|

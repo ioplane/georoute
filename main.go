@@ -147,6 +147,7 @@ type cliFlags struct {
 	iosxeSSHKeyFile         string
 	iosxeKnownHostsFile     string
 	iosxeVRFLeakRouteMap    string
+	multi                   multiSourceFlags
 	runTimeout              time.Duration
 	cacheMaxAge             time.Duration
 	readyMaxAge             time.Duration
@@ -440,7 +441,9 @@ func registerMainFlags(fs *flag.FlagSet, flags *cliFlags, showVersion *bool) {
 	fs.StringVar(&flags.nftSetV6, "nft-set-v6", "", "nftables v6 set name (default <cc>_v6)")
 	fs.StringVar(&flags.markerPrefix, "marker-prefix", "",
 		"marker comment prefix between BEGIN-/END- and -V4/-V6 (default <CC>-FEED)")
-	fs.StringVar(&flags.source, "source", sourceRIPE, "prefix source: ripe|ipintel")
+	fs.StringVar(&flags.source, "source", sourceRIPE,
+		"prefix source: ripe|ipintel|multi (or comma-separated provider list)")
+	registerMultiSourceFlags(fs, &flags.multi)
 	fs.StringVar(&flags.ipintelURL, "ipintel-url", "",
 		"IP intelligence HTTPS base URL (required when --source=ipintel)")
 	fs.StringVar(&flags.ipintelTokenFile, "ipintel-token-file", "",
@@ -747,6 +750,9 @@ func acquireLockWait(ctx context.Context, path string) (*os.File, error) {
 }
 
 func run(ctx context.Context, f cliFlags, logger *slog.Logger, m *metrics) error {
+	if isMultiSourceMode(f) {
+		return runMultiSource(ctx, f, logger, m)
+	}
 	if f.source == sourceIPIntel {
 		return runIPIntel(ctx, f, logger, m)
 	}

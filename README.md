@@ -17,10 +17,11 @@
 
 ---
 
-`georoute` synchronizes the BGP control plane and the Linux `nftables` data plane for country-split exit nodes without polluting the kernel's main FIB. From a single validated country snapshot ([RIPE Stat](https://stat.ripe.net/docs/data_api) or a TLS 1.3 IP intelligence service), it computes the exact minimal CIDR cover and applies updates fail-closed across local FRR + `nftables`, GoBGP JSON injectors, plain CIDR files, or Cisco IOS XE routers.
+`georoute` synchronizes the BGP control plane and the Linux `nftables` data plane for country-split exit nodes without polluting the kernel's main FIB. From a single RIPE Stat or TLS 1.3 IP intelligence feed — or by fusing all 5 RIR registries, IPinfo, IPLocate, DB-IP, IP2Location/IP2Proxy, RFC 8805 Geofeeds, MRT BGP RIBs, and RPKI VRPs through an exact 128-bit sweep-line engine — it computes the minimal CIDR cover and applies updates fail-closed across local FRR + `nftables`, GoBGP JSON injectors, plain CIDR files, or Cisco IOS XE routers.
 
 ## Key capabilities
 
+- **Autonomous multi-source provenance engine:** merges open feeds (5 RIR delegated registries, RFC 8805 geofeeds, DB-IP Lite, IPLocate CC BY 4.0, RouteViews/RIPE RIS MRT RIBs via BGPKIT Broker, `bgp.tools`, RFC 6811 RPKI VRPs) and API-key providers (IPinfo Lite/Core/Plus downloads + `/AS{asn}` & `/batch` REST API, IPLocate daily downloads, IP2Location/IP2Proxy Lite) with exact 128-bit sweep-line ranking and provider-type policy splitting (`201` ISP, `202` cloud/hosting, `203` CDN, `block` VPN/proxy).
 - **Decoupled control and data planes:** advertises country CIDRs in FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`) while steering packets in O(log n) through `nftables` interval sets (`inet pbr <cc>_v4`, `<cc>_v6`) and `fwmark` policy routing.
 - **Make-before-break safety:** pre-validates FRR candidates (`vtysh -C`) before touching `nftables`, updates `nft -f -` atomically before BGP origination, serializes multi-country instances (`georoute@ru`, `georoute@uz`) via `.georoute-frr.lock`, and supports incremental `vtysh -f` delta batches.
 - **Fail-closed feed pipeline:** rejects empty feeds, `/0` default routes, unmasked CIDRs, symlinks (`O_NOFOLLOW`), and oversized streams; falls back to a CRC-verified gzipped cache on transient upstream failures (`5xx`, `408`, `429`).
@@ -128,6 +129,7 @@ make podman-ci
 |---|---|---|
 | Documentation index | [docs/en/index.md](docs/en/index.md) | [docs/ru/index.md](docs/ru/index.md) |
 | Architecture & update ordering | [docs/en/architecture/overview.md](docs/en/architecture/overview.md) | [docs/ru/architecture/overview.md](docs/ru/architecture/overview.md) |
+| Multi-source provenance & API providers | [docs/en/data-sources.md](docs/en/data-sources.md) | [docs/ru/data-sources.md](docs/ru/data-sources.md) |
 | Configuration & CLI reference | [docs/en/configuration.md](docs/en/configuration.md) | [docs/ru/configuration.md](docs/ru/configuration.md) |
 | Node deployment guide | [docs/en/deployment.md](docs/en/deployment.md) | [docs/ru/deployment.md](docs/ru/deployment.md) |
 | Day-2 operational runbook | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) |

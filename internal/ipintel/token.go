@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strings"
 	"syscall"
 )
 
@@ -40,6 +41,24 @@ func (t Token) Zero() {
 	}
 }
 
+// WithSecret invokes fn with the underlying credential if still live.
+func (t Token) WithSecret(fn func(secret string) error) error {
+	if t.material == nil || len(t.secret) == 0 {
+		return errToken
+	}
+
+	return fn(string(t.secret))
+}
+
+// Redact replaces any occurrence of the live secret in text with [REDACTED].
+func (t Token) Redact(text string) string {
+	if t.material == nil || len(t.secret) == 0 || text == "" {
+		return text
+	}
+
+	return strings.ReplaceAll(text, string(t.secret), redaction)
+}
+
 // TokenFromBytes copies a bearer credential. The caller owns raw.
 func TokenFromBytes(raw []byte) (*Token, error) {
 	if len(raw) == 0 || len(raw) > maxToken || !bearer.Match(raw) {
@@ -49,7 +68,7 @@ func TokenFromBytes(raw []byte) (*Token, error) {
 	return &Token{&material{bytes.Clone(raw)}}, nil
 }
 
-// LoadTokenFile reads a regular mode-0600 file with an optional final LF.
+// LoadTokenFile reads a regular mode-0600 file with an optional trailing newline.
 func LoadTokenFile(path string) (*Token, error) {
 	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
@@ -66,8 +85,10 @@ func LoadTokenFile(path string) (*Token, error) {
 	if !errors.Is(err, io.ErrUnexpectedEOF) {
 		return nil, errToken
 	}
+	trimmed := bytes.TrimSuffix(buf[:n], []byte("\n"))
+	trimmed = bytes.TrimSuffix(trimmed, []byte("\r"))
 
-	return TokenFromBytes(bytes.TrimSuffix(buf[:n], []byte("\n")))
+	return TokenFromBytes(trimmed)
 }
 
 func closeBodyQuietly(c io.Closer) {

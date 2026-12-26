@@ -1,0 +1,124 @@
+---
+owner: "@dantte-lp"
+last_reviewed: "2026-12-26"
+status: "active"
+---
+
+# Мульти-источники, приоритеты и внешние провайдеры
+
+Документ описывает автономный режим объединения источников (`--source=multi` или `--sources=...`), 128-битную интервальную алгебру приоритетов, классификацию провайдеров по политикам маршрутизации, работу с API-ключами и лицензионные требования источников.
+
+## Интервальная модель приоритетов (Sweep-Line)
+
+Одиночный источник префиксов подвержен задержкам обновления реестров, трансграничным субарендам LIR и отсутствию разметки VPN или хостинг-сетей. В мульти-источниковом режиме пакет `internal/provenance` переводит каждое IPv4 и IPv6 наблюдение в точный 128-битный целочисленный интервал (`[start, end]`, без чисел с плавающей точкой) и разрешает пересечения за один проход сканирующей прямой с min-heap:
+
+1. **Ранг авторитетности (`Source.Rank()`):** в каждой точке адресного пространства побеждает источник с меньшим числовым рангом.
+2. **Наибольшая длина префикса (`SourceBits`):** при равном ранге побеждает наблюдение с более узкой исходной маской.
+3. **Приоритет жёстких исключений (`PolicyBlock`):** блокировки прокси-баз, флаги анонимности/VPN и совпадения с `--exclude-provider-types` получают ранг `15` (`ip2location_proxy`), вырезая VPN-сети даже внутри страновых блоков RIR или BGP, но сохраняя приоритет ручных списков оператора (ранг `10`).
+4. **Граничный оракул:** если не включён фильтр `--require-dfz-announced`, функция `verifySweepOracle` сверяет точки `{start, end, start-1, end+1}` каждого интервала с прямым перебором до выдачи маршрутов.
+
+```mermaid
+flowchart LR
+    RIR["5 реестров RIR + RIPE Stat"] --> Sweep["128-битный Sweep-Line (Min-Heap)"]
+    Geo["IPinfo + IPLocate + DB-IP + IP2Location"] --> Sweep
+    Overrides["RFC 8805 Geofeed + Extras оператора + Блок-листы"] --> Sweep
+    BGP["MRT RIB (BGPKIT) + bgp.tools + RPKI VRP"] --> Sweep
+    Sweep --> Policies["Политики: 201 (ISP) / 202 (Cloud) / 203 (CDN) / block (VPN)"]
+    Policies --> Targets["FRR + nftables | Подписанный фид GoBGP | Cisco IOS XE | Файл CIDR"]
+```
+
+## Таблица рангов источников
+
+| Ранг | Идентификатор | Провайдер / флаг CLI | Авторизация | Роль при разрешении интервалов |
+|---:|---|---|---|---|
+| `0` | Статическое исключение | `--blocklist-sources`, `--exclude-special-use`, RPKI `AS0` | Нет | Безусловное вычитание (спецдиапазоны RFC 6890, блок-листы, RFC 7607 AS0). |
+| `10` | `operator_override` | `--extras-v4-file`, `--extras-v6-file` | Нет | Высший маршрутизируемый приоритет оператора поверх прокси-блоков и geofeed. |
+| `15` | `ip2location_proxy` | `--ip2proxy-db`, `--exclude-provider-types`, флаги VPN | Токен (Lite) | Вычитание VPN, Tor, открытых прокси и исключённых классов провайдеров. |
+| `20` | `rfc8805_geofeed` | `geofeed` (`--geofeed-sources`) | Нет | Операторские CSV-файлы RFC 8805 (перенос подсетей в другую страну или подавление). |
+| `30` | `bgp_rpki_irr` | `mrt`, `bgptools`, `--rpki-vrp-source` | Нет | Реальные BGP-анонсы DFZ с проверкой origin ASN по RFC 6811 RPKI VRP. |
+| `40` | `rir_delegated` | `rir` (`ripencc,arin,apnic,lacnic,afrinic`) | Нет | Реестры выделенных IPv4, IPv6 и национальных ASN пяти мировых RIR. |
+| `45` | `ripestat` | `ripe` | Нет | Снимок RIPE Stat `country-resource-list` по HTTPS. |
+| `50` | `ipinfo` | `ipinfo` (`--ipinfo-token-file`) | Токен | Базы IPinfo Lite/Core/Plus (CSV и JSONL) и REST API `/AS{asn}` + `/batch`. |
+| `60` | `iplocate` | `iplocate` (`--iplocate-token-file` опционально) | Ключ (опц.) | Коммерческие выгрузки IPLocate либо открытые ежедневные архивы CC BY 4.0. |
+| `70` | `dbip_lite` | `dbip` | Нет | Ежемесячные базы DB-IP Lite Country/City + ASN с откатом на прошлый месяц по `HEAD`. |
+| `80` | `ip2location_lite` | `ip2location` (`--ip2location-token-file`) | Токен | База 128-битных десятичных диапазонов IP2Location `DB1LITEIPV6`. |
+
+При включении `ipintel` в `--sources` клиент читает `/v1/prefixes` и `/v1/asns`, сохраняя исходные поля `source` и `policy` каждой записи.
+
+## Классификация провайдеров и политики маршрутизации
+
+`georoute` классифицирует автономные системы по имени организации, домену, флагам приватности/типа IPinfo и опциональному каталогу `--asn-catalog` (JSON или CSV):
+
+| Класс провайдера | Политика | Типовое применение в BGP / PBR |
+|---|---|---|
+| `isp`, `mobile`, `enterprise`, `education`, `unknown` | `201` | Основные абонентские, мобильные и корпоративные сети страны. |
+| `hosting`, `cloud` | `202` | Дата-центры и облачные платформы (отдельное community или фильтрация). |
+| `cdn` | `203` | Сети доставки контента и anycast-узлы. |
+| `vpn` (включая прокси, Tor, relay, anonymous) | `block` | Fail-closed исключение при `--policy-by-provider` или `--exclude-provider-types=vpn`. |
+
+Флаг `--gobgp-policy-filter=201` (или `201,203`) ограничивает выдачу в целевой адаптер выбранными политиками.
+
+## Настройка источников с API-ключами
+
+Токены читаются только из обычных файлов с правами `0600`, открываемых с `O_NOFOLLOW`. Секреты не передаются в аргументах CLI, не попадают в имена кэш-файлов, удаляются из заголовка `Authorization` при междоменных редиректах на CDN, редактируются в текстах ошибок и зануляются в памяти (`tok.Zero()`) в конце каждого цикла.
+
+### IPinfo (выгрузки баз данных и REST API `/AS{asn}` + `/batch`)
+
+Пакет `internal/providers` поддерживает как потоковую загрузку баз IPinfo (`ipinfo_lite.csv.gz`, `ipinfo_lite.json.gz`, `ipinfo_asn.csv.gz`, `ipinfo_asn.json.gz`, Core и Plus), так и протокол REST API официального Go SDK IPinfo (`GET /AS{asn}/json` и `POST /batch?filter=1` пачками до 1000 ASN с `Authorization: Bearer` и проверкой `rpki_status`):
+
+```bash
+install -m 0600 /dev/null /etc/georoute/ipinfo.token
+# Запишите токен IPinfo в /etc/georoute/ipinfo.token
+
+# Сборка покрытия из RIR + IPinfo + IPLocate + DB-IP:
+georoute \
+  --country=UZ \
+  --source=multi \
+  --sources=rir,ipinfo,iplocate,dbip \
+  --ipinfo-token-file=/etc/georoute/ipinfo.token \
+  --iplocate-token-file=/etc/georoute/iplocate.token \
+  --exclude-provider-types=vpn \
+  --policy-by-provider \
+  --exclude-special-use \
+  --dry-run
+
+# Прямой пакетный опрос ASN через REST API без скачивания полной базы:
+georoute \
+  --country=UZ \
+  --sources=ipinfo \
+  --ipinfo-token-file=/etc/georoute/ipinfo.token \
+  --ipinfo-asns=AS64496,AS64497 \
+  --dry-run
+```
+
+### IPLocate и IP2Location / IP2Proxy
+
+- **IPLocate (`--iplocate-token-file`):** загружает ежедневные архивы `ip-to-country.csv.zip` и `ip-to-asn.csv.zip` с `https://www.iplocate.io/download/`. При `--iplocate-allow-open-fallback=true` (по умолчанию), если ключ предназначен только для точечного lookup API или не задан, выполняется автоматический переход на открытые ежедневные базы IPLocate (CC BY 4.0).
+- **IP2Location / IP2Proxy (`--ip2location-token-file`):** скачивает `DB1LITEIPV6` (`--ip2location-db=DB1LITEIPV6`) и опциональную базу прокси `PX2LITEIPV6` (`--ip2proxy-db=PX2LITEIPV6`) с `https://www.ip2location.com/download`, преобразуя 128-битные десятичные диапазоны в минимальное покрытие CIDR.
+
+### Дампы BGP RIB (MRT + BGPKIT Broker) и RPKI VRP
+
+```bash
+georoute \
+  --country=UZ \
+  --sources=rir,ipinfo,mrt \
+  --ipinfo-token-file=/etc/georoute/ipinfo.token \
+  --bgpkit-collectors=route-views2,rrc00 \
+  --rpki-vrp-source=/var/lib/routinator/vrps.json \
+  --require-dfz-announced \
+  --exclude-special-use \
+  --dry-run
+```
+
+Провайдеры `rir` и `ipinfo` автоматически запускаются раньше `mrt` и `bgptools`, чтобы собрать полный реестр национальных ASN страны до потоковой фильтрации таблиц BGP RIB.
+
+## Лицензионные уведомления источников данных
+
+При распространении сгенерированных фидов или производных артефактов сохраняйте атрибуцию подключённых открытых баз:
+
+- **RIR Extended Delegated, RIPE RIS и RIPE Stat:** данные реестров RIPE NCC, ARIN, APNIC, LACNIC и AFRINIC.
+- **University of Oregon RouteViews:** архивы MRT RIB распространяются по лицензии CC BY 4.0 (`routeviews.org`), поиск дампов — через BGPKIT Broker.
+- **IPinfo Lite:** данные IP-адресации предоставлены [IPinfo](https://ipinfo.io) по лицензии CC BY-SA 4.0 (либо коммерческой лицензии для Core/Plus).
+- **Открытые базы IPLocate:** данные геолокации и ASN предоставлены [IPLocate.io](https://www.iplocate.io) по лицензии CC BY 4.0.
+- **DB-IP Lite:** данные геолокации предоставлены [DB-IP](https://db-ip.com) по лицензии CC BY 4.0.
+- **IP2Location / IP2Proxy LITE:** включает данные IP2Location LITE с `https://lite.ip2location.com` (CC BY-SA 4.0).
