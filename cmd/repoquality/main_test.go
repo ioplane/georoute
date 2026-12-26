@@ -9,8 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ioplane/georoute/internal/repoquality"
 	"go.uber.org/goleak"
+
+	"github.com/ioplane/georoute/internal/repoquality"
 )
 
 func TestMain(m *testing.M) {

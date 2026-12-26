@@ -155,6 +155,14 @@ func RangeToCIDRs(start, end netip.Addr) []netip.Prefix {
 		return nil
 	}
 
+	return rangeToCIDRsRaw(start, end)
+}
+
+func rangeToCIDRsRaw(start, end netip.Addr) []netip.Prefix {
+	if !start.IsValid() || !end.IsValid() || start.Is4() != end.Is4() || start.Compare(end) > 0 {
+		return nil
+	}
+
 	bits := ipv4Bits
 	if start.Is6() {
 		bits = ipv6Bits
@@ -234,7 +242,7 @@ func Difference(src, cuts []netip.Prefix) []netip.Prefix {
 			cut := cuts[0]
 			right := LastAddr(cut)
 			if cut.Addr().Compare(start) > 0 {
-				out = append(out, RangeToCIDRs(start, cut.Addr().Prev())...)
+				out = append(out, rangeToCIDRsRaw(start, cut.Addr().Prev())...)
 			}
 			if right.Compare(end) >= 0 {
 				start = netip.Addr{}
@@ -249,7 +257,7 @@ func Difference(src, cuts []netip.Prefix) []netip.Prefix {
 		if start == p.Addr() {
 			out = append(out, p)
 		} else if start.IsValid() {
-			out = append(out, RangeToCIDRs(start, end)...)
+			out = append(out, rangeToCIDRsRaw(start, end)...)
 		}
 	}
 

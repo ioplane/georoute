@@ -66,6 +66,10 @@ func Diff(prev, next []netip.Prefix) (Changes, error) {
 		DropRatio:        new(big.Rat),
 	}
 	d.UnchangedCount = new(big.Int).Sub(d.PrevAddrCount, d.RemovedAddrCount)
+	unchangedFromNext := new(big.Int).Sub(d.NextAddrCount, d.AddedAddrCount)
+	if d.UnchangedCount.Sign() < 0 || d.UnchangedCount.Cmp(unchangedFromNext) != 0 {
+		return Changes{}, fmt.Errorf("%w: set cardinality conservation violated", ErrOracleMismatch)
+	}
 	if d.PrevAddrCount.Sign() != 0 {
 		d.DropRatio.SetFrac(d.RemovedAddrCount, d.PrevAddrCount)
 	}

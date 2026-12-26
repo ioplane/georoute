@@ -19,6 +19,7 @@ This index organizes the `georoute` engineering and operational documentation by
 | Troubleshoot BGP advertisements or packet marks on call | [runbooks/operations.md](runbooks/operations.md) |
 | Integrate the TLS 1.3 IP intelligence feed source | [ipintel-client.md](ipintel-client.md) |
 | Sign GoBGP feeds (RFC 8785) and enforce CIDR drop limits | [manifest-and-diff.md](manifest-and-diff.md) |
+| Read the circuit breaker contract for degraded prefix covers | [circuit-breaker.md](circuit-breaker.md) |
 | Review trust boundaries and fail-closed defenses | [security/threat-model.md](security/threat-model.md) |
 | Check repository naming rules and identifier counters | [standards/naming.md](standards/naming.md) |
 | Check Go 1.27.5 style, linting, and container CI rules | [standards/coding-style.md](standards/coding-style.md) |

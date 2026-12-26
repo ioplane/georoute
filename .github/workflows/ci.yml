@@ -88,6 +88,9 @@ jobs:
       - name: Smoke-test CIDR idempotent aggregation fuzz target
         run: go test -run=^$ -fuzz=^FuzzAggregateIdempotentAndMinimal$ -fuzztime=5s ./internal/cover
 
+      - name: Smoke-test circuit breaker baseline and evaluator fuzz target
+        run: go test -run=^$ -fuzz=^FuzzBreakerBaselineRoundTripAndEvaluate$ -fuzztime=5s ./internal/cover
+
       - name: Smoke-test extras parser fuzz target
         run: go test -run=^$ -fuzz=^FuzzLoadExtras$ -fuzztime=5s ./internal/extras
 

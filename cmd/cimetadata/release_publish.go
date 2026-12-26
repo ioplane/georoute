@@ -14,11 +14,11 @@ import (
 )
 
 const (
-	manifestFilePath         = ".release-please-manifest.json"
-	changelogFilePath        = "CHANGELOG.md"
-	rootManifestKey          = "."
-	autoreleasePendingLabel  = "autorelease: pending"
-	autoreleaseTaggedLabel   = "autorelease: tagged"
+	manifestFilePath        = ".release-please-manifest.json"
+	changelogFilePath       = "CHANGELOG.md"
+	rootManifestKey         = "."
+	autoreleasePendingLabel = "autorelease: pending"
+	autoreleaseTaggedLabel  = "autorelease: tagged"
 )
 
 var errPublishRelease = errors.New("publish verified release failed")

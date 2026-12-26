@@ -19,6 +19,7 @@ status: "active"
 | Диагностировать BGP-анонсы и маркировку пакетов | [runbooks/operations.md](runbooks/operations.md) |
 | Подключить источник префиксов IP intelligence (TLS 1.3) | [ipintel-client.md](ipintel-client.md) |
 | Подписать фид GoBGP (RFC 8785) и проверить дельту CIDR | [manifest-and-diff.md](manifest-and-diff.md) |
+| Изучить контракт circuit breaker для деградации покрытия префиксов | [circuit-breaker.md](circuit-breaker.md) |
 | Проверить границы доверия и fail-closed защиту | [security/threat-model.md](security/threat-model.md) |
 | Сверить правила именования и счётчики идентификаторов | [standards/naming.md](standards/naming.md) |
 | Сверить стандарт Go 1.27.5, линтеры и контейнерный CI | [standards/coding-style.md](standards/coding-style.md) |
