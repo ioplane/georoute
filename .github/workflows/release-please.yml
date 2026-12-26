@@ -9,31 +9,128 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-please-${{ github.ref }}
+  group: release-publication
   cancel-in-progress: false
 
 jobs:
+  verify:
+    name: Pre-Tag Verification Gates
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    outputs:
+      verified_sha: ${{ github.sha }}
+    steps:
+      - name: Check out main history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go 1.27.5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache: false
+
+      - name: Restore colocated Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+
+      - name: Verify go.mod and go.sum tidiness
+        run: go mod verify
+
+      - name: Run repository policy, linear-history, and workflow checks
+        run: go run ./cmd/repoquality
+
+      - name: Verify no older untagged release commit precedes HEAD
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: go run ./cmd/cimetadata verify-pending-release-head
+
+      - name: Validate GitHub Actions workflow schemas and expression contexts
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run golangci-lint v2.16.0 maximum profile
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: v2.16.0
+          args: --timeout=10m
+
+      - name: Check Go vulnerability database with govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Run unit tests with race detector and goleak
+        env:
+          BLACKSMITH_GOCACHEPROG_DISABLE_TEST_SHARING: "1"
+        run: go test -race -shuffle=on -covermode=atomic ./...
+
+      - name: Validate .goreleaser.yml v2 schema
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.7
+          args: check
+
   release-please:
-    name: Release Please PR & Tag
+    name: Release Please PR & SHA-Bound Tag
+    needs: verify
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
       contents: write
       pull-requests: write
     outputs:
-      release_created: ${{ steps.release.outputs.release_created }}
-      tag_name: ${{ steps.release.outputs.tag_name }}
+      release_created: ${{ steps.publish_tag.outputs.release_created }}
+      tag_name: ${{ steps.publish_tag.outputs.tag_name }}
     steps:
-      - name: Run Release Please
-        id: release
+      - name: Check out verified main commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify.outputs.verified_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go 1.27.5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache: false
+
+      - name: Query live remote main tip against verified SHA
+        id: tip
+        env:
+          VERIFIED_MAIN_SHA: ${{ needs.verify.outputs.verified_sha }}
+        run: go run ./cmd/cimetadata verify-main-tip
+
+      - name: Maintain Release Please PR without unverified tagging
+        if: ${{ steps.tip.outputs.current_tip == 'true' }}
         uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         with:
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
+          skip-github-release: true
+
+      - name: Create tag and GitHub Release bound strictly to verified SHA
+        id: publish_tag
+        env:
+          VERIFIED_MAIN_SHA: ${{ needs.verify.outputs.verified_sha }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: go run ./cmd/cimetadata publish-verified-release
 
   goreleaser:
     name: Publish Release Artifacts & OCI Images
-    needs: release-please
+    needs:
+      - verify
+      - release-please
     if: ${{ needs.release-please.outputs.release_created == 'true' }}
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
@@ -57,6 +154,16 @@ jobs:
           go-version-file: go.mod
           check-latest: false
           cache: false
+
+      - name: Verify tagged commit matches pre-tag verified SHA
+        env:
+          EXPECTED_TAG: ${{ needs.release-please.outputs.tag_name }}
+          VERIFIED_MAIN_SHA: ${{ needs.verify.outputs.verified_sha }}
+          GOCACHEPROG: ""
+          GOENV: "off"
+          GOCACHE: ${{ runner.temp }}/go-build-release
+          GOMODCACHE: ${{ runner.temp }}/go-mod-release
+        run: go run ./cmd/cimetadata verify-release-tag
 
       - name: Run repository quality gate before release
         env:

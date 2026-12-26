@@ -22,6 +22,7 @@ This index organizes the `georoute` engineering and operational documentation by
 | Review trust boundaries and fail-closed defenses | [security/threat-model.md](security/threat-model.md) |
 | Check repository naming rules and identifier counters | [standards/naming.md](standards/naming.md) |
 | Check Go 1.27.5 style, linting, and container CI rules | [standards/coding-style.md](standards/coding-style.md) |
+| Execute dual-host mirroring, release PR gates, and recovery | [releasing.md](releasing.md) |
 | Look up project terms and abbreviations | [glossary.md](glossary.md) |
 | Read immutable architecture decision records | [adr/README.md](adr/README.md) |
 | Propose a cross-cutting design change (RFC) | [rfc/README.md](rfc/README.md) |

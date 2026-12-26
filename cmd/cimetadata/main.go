@@ -185,6 +185,16 @@ func run(args []string, binary, epochEnv string) error {
 		return writeAtomicOutput(spdxPath, data)
 	case "clean-buildkitd":
 		return cleanBuildkitdConfigs(".")
+	case "verify-pending-release-head":
+		return verifyPendingReleaseHeadFromEnv(ctx, ".")
+	case "verify-main-tip":
+		return verifyMainTipFromEnv(ctx, ".")
+	case "publish-verified-release":
+		return publishVerifiedReleaseFromEnv(ctx, ".")
+	case "verify-release-tag":
+		return verifyReleaseTagFromEnv(ctx, ".")
+	case "verify-recovery-tag":
+		return verifyRecoveryTagFromEnv(ctx, ".")
 	default:
 		return fmt.Errorf("%w: %q", errUnknownType, args[0])
 	}

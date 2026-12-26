@@ -22,6 +22,7 @@ status: "active"
 | Проверить границы доверия и fail-closed защиту | [security/threat-model.md](security/threat-model.md) |
 | Сверить правила именования и счётчики идентификаторов | [standards/naming.md](standards/naming.md) |
 | Сверить стандарт Go 1.27.5, линтеры и контейнерный CI | [standards/coding-style.md](standards/coding-style.md) |
+| Выполнить двуххостовое зеркалирование, выпуск и восстановление релиза | [releasing.md](releasing.md) |
 | Уточнить термины и сокращения проекта | [glossary.md](glossary.md) |
 | Прочитать принятые архитектурные решения (ADR) | [adr/README.md](adr/README.md) |
 | Оформить предложение об изменении архитектуры (RFC) | [rfc/README.md](rfc/README.md) |

@@ -479,8 +479,10 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	runGit("checkout", "main")
 
 	report, err := CheckRepository(context.Background(), Options{
-		Root:            dir,
-		CheckGitHistory: true,
+		Root:               dir,
+		LinearHistoryBase:  "ROOT",
+		CheckGitHistory:    true,
+		AllowSyntheticRoot: true,
 	})
 	if err != nil {
 		t.Fatalf("CheckRepository clean fixture failed: %v", err)
@@ -492,8 +494,10 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	// Introduce a deliberate violation and prove the gate rejects it.
 	writeRepoFile("docs/en/index.md", "# Broken\n\n```\nuntagged\n```\n")
 	report, err = CheckRepository(context.Background(), Options{
-		Root:            dir,
-		CheckGitHistory: true,
+		Root:               dir,
+		LinearHistoryBase:  "ROOT",
+		CheckGitHistory:    true,
+		AllowSyntheticRoot: true,
 	})
 	if err != nil {
 		t.Fatalf("CheckRepository invalid fixture error: %v", err)
@@ -514,8 +518,10 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	} {
 		writeRepoFile(".github/workflows/ci.yml", badRaw.payload)
 		badReport, badErr := CheckRepository(context.Background(), Options{
-			Root:            dir,
-			CheckGitHistory: true,
+			Root:               dir,
+			LinearHistoryBase:  "ROOT",
+			CheckGitHistory:    true,
+			AllowSyntheticRoot: true,
 		})
 		if badErr != nil {
 			t.Fatalf("CheckRepository %s workflow error: %v", badRaw.name, badErr)

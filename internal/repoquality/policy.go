@@ -37,6 +37,9 @@ const (
 	minSplitParts       = 2
 	ipv6LeakPrefixParts = 3
 	ipv4LeakPrefixParts = 4
+
+	sourceGitHistory = "git-history"
+	sourceGitRefs    = "git-refs"
 )
 
 var (
@@ -58,9 +61,13 @@ func (d Diagnostic) String() string {
 
 // Options configures a full repository quality check run.
 type Options struct {
-	Root            string
-	PullRequestBody string
-	CheckGitHistory bool
+	Root               string
+	PullRequestBody    string
+	PullRequestHeadSHA string
+	LinearHistoryBase  string
+	EqualRefs          []RefPair
+	CheckGitHistory    bool
+	AllowSyntheticRoot bool
 }
 
 // Report summarizes inspected file counts and all blocking diagnostics.
@@ -116,6 +123,18 @@ func CheckRepository(ctx context.Context, opts Options) (Report, error) {
 			return Report{}, histErr
 		}
 		report.Diagnostics = append(report.Diagnostics, histDiags...)
+		linearDiags, linearErr := checkLinearAndSanitizedCommits(ctx, root, opts)
+		if linearErr != nil {
+			return Report{}, linearErr
+		}
+		report.Diagnostics = append(report.Diagnostics, linearDiags...)
+	}
+	if len(opts.EqualRefs) > 0 {
+		refDiags, refErr := CheckEqualRefs(ctx, root, opts.EqualRefs)
+		if refErr != nil {
+			return Report{}, refErr
+		}
+		report.Diagnostics = append(report.Diagnostics, refDiags...)
 	}
 
 	sortDiagnostics(report.Diagnostics)
@@ -237,7 +256,7 @@ func checkGitHistory(ctx context.Context, root string) ([]Diagnostic, error) {
 		return nil, fmt.Errorf("git log: %w", err)
 	}
 
-	return CheckTextContent("git-history", string(out)), nil
+	return CheckTextContent(sourceGitHistory, string(out)), nil
 }
 
 // CheckTrackedPaths validates repository-relative file paths against forbidden
@@ -366,7 +385,7 @@ func CheckTextContent(sourcePath, text string) []Diagnostic {
 }
 
 func isAuthorizedGitActorLine(sourcePath, lowerLine string) bool {
-	if sourcePath != "git-history" {
+	if sourcePath != sourceGitHistory {
 		return false
 	}
 	const authorizedMaintainerHex = "706176656c206c617672756b68696e203c61646d696e40696e667261342e6465763e"

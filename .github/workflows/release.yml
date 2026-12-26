@@ -1,15 +1,18 @@
-name: Release Tag
+name: Release Recovery
 
 on:
-  push:
-    tags:
-      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Confirmed SemVer release tag on main to repair (for example v2.2.0)
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-tag-${{ github.ref }}
+  group: release-publication
   cancel-in-progress: false
 
 jobs:
@@ -17,10 +20,13 @@ jobs:
     name: Pre-Release Verification Gates
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
+    outputs:
+      resolved_sha: ${{ steps.tagcheck.outputs.resolved_sha }}
     steps:
-      - name: Check out tag
+      - name: Check out trusted main validator with full branch and tag history
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           fetch-depth: 0
           persist-credentials: false
 
@@ -39,8 +45,28 @@ jobs:
           restore-keys: |
             go-mod-${{ runner.os }}-
 
+      - name: Verify SemVer tag belongs to main, has a confirmed release, and does not roll back latest
+        id: tagcheck
+        env:
+          RECOVERY_TAG: ${{ inputs.tag }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: go run ./cmd/cimetadata verify-recovery-tag
+
+      - name: Check out verified immutable release commit SHA
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.tagcheck.outputs.resolved_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify go.mod and go.sum tidiness
+        run: go mod verify
+
       - name: Run repository policy gate
         run: go run ./cmd/repoquality
+
+      - name: Validate GitHub Actions workflow schemas and expression contexts
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
       - name: Run go vet
         run: go vet ./...
@@ -59,8 +85,15 @@ jobs:
           BLACKSMITH_GOCACHEPROG_DISABLE_TEST_SHARING: "1"
         run: go test -race -shuffle=on -covermode=atomic ./...
 
+      - name: Validate .goreleaser.yml v2 schema
+        uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
+        with:
+          distribution: goreleaser
+          version: v2.20.7
+          args: check
+
   publish:
-    name: GoReleaser Publish
+    name: GoReleaser Recovery Publish
     needs: verify
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
@@ -71,9 +104,10 @@ jobs:
       GOCACHEPROG: ""
       GOENV: "off"
     steps:
-      - name: Check out tag
+      - name: Check out verified immutable release commit SHA
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.verify.outputs.resolved_sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -83,6 +117,34 @@ jobs:
           go-version-file: go.mod
           check-latest: false
           cache: false
+
+      - name: Re-verify recovery tag SHA immutability before publish
+        env:
+          RECOVERY_TAG: ${{ inputs.tag }}
+          EXPECTED_COMMIT_SHA: ${{ needs.verify.outputs.resolved_sha }}
+          REQUIRE_EXPECTED_SHA: "true"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOCACHEPROG: ""
+          GOENV: "off"
+          GOCACHE: ${{ runner.temp }}/go-build-release
+          GOMODCACHE: ${{ runner.temp }}/go-mod-release
+        run: go run ./cmd/cimetadata verify-recovery-tag
+
+      - name: Run repository quality gate before recovery publish
+        env:
+          GOCACHEPROG: ""
+          GOENV: "off"
+          GOCACHE: ${{ runner.temp }}/go-build-release
+          GOMODCACHE: ${{ runner.temp }}/go-mod-release
+        run: go run ./cmd/repoquality
+
+      - name: Run race and goleak test suite before recovery publish
+        env:
+          GOCACHEPROG: ""
+          GOENV: "off"
+          GOCACHE: ${{ runner.temp }}/go-build-release
+          GOMODCACHE: ${{ runner.temp }}/go-mod-release
+        run: go test -race -shuffle=on -covermode=atomic ./...
 
       - name: Install Syft for CycloneDX and SPDX SBOM generation
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
@@ -118,6 +180,7 @@ jobs:
           args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GORELEASER_CURRENT_TAG: ${{ inputs.tag }}
           GOCACHEPROG: ""
           GOENV: "off"
           GOCACHE: ${{ runner.temp }}/go-build-release

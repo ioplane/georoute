@@ -1,0 +1,130 @@
+---
+owner: "@dantte-lp"
+last_reviewed: "2026-12-27"
+status: "active"
+---
+
+# Протокол двуххостового зеркалирования и выпуска релизов
+
+Этот контракт определяет порядок поддержания идентичной линейной истории Git между основным репозиторием планирования (`origin`) и публичным зеркалом распространения (`github`, `https://github.com/ioplane/georoute`), прохождения обязательных проверок на релизных pull request и публикации релизных артефактов с контрольными суммами `SHA-256` и CycloneDX/SPDX SBOM без дублирующего запуска издателя.
+
+## Архитектура и поток выпуска
+
+```mermaid
+flowchart LR
+    Topic["Тематическая ветка (<type>/<slug>)"] -->|"make podman-ci"| FFMerge["Fast-Forward слияние в origin (merge_method=ff)"]
+    FFMerge -->|"git push github main"| Mirror["GitHub main (requiresLinearHistory: true)"]
+    Mirror --> VerifyMain["release-please.yml: 9 предтеговых проверок + Pending-Head и Tip Guard"]
+    VerifyMain --> RP["Release Please (удержание Draft PR до GA-аудита)"]
+    RP -->|"gh workflow run ci.yml --ref release-please--branches--main"| PRChecks["Обязательные проверки (2/2 SUCCESS)"]
+    PRChecks -->|"Очистка CHANGELOG + Ready + Merge"| Tag["Тег vX.Y.Z + GitHub Release (связанный по SHA)"]
+    Tag --> GoReleaser["Единственный издатель: GoReleaser архивы, deb/rpm, SHA256SUMS, SBOM, GHCR OCI"]
+    GoReleaser -.->|"При частичном сбое: release.yml workflow_dispatch"| Recovery["Проверенное восстановление и аудит комплекта артефактов"]
+```
+
+## 1. Линейное слияние и привязка личности автора
+
+1. **Согласованность fast-forward слияний:** В основном проекте планирования (`origin`) включены `merge_method=ff` и `autoclose_referenced_issues=true`. Поскольку конвейеры CI выполняются на раннерах GitHub Actions Blacksmith без отслеживаемого `.gitlab-ci.yml`, параметр `only_allow_merge_if_pipeline_succeeds` на `origin` имеет значение `false`: каждый MR обязан пройти `make podman-ci` в закреплённом контейнерном образе до fast-forward слияния и подтвердить статус `SUCCESS` в GitHub Actions сразу после зеркалирования.
+2. **Привязка учётной записи автора:** Перед каждым коммитом и отправкой изменений проверьте почту автора Git и активную сессию GitHub CLI, чтобы один и тот же линейный SHA привязывался к аккаунту `@dantte-lp` на обоих хостах:
+
+   ```bash
+   git config --show-origin --show-scope --get user.email
+   gh auth status --hostname github.com
+   ```
+
+   Для коммитов используется `Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com>`.
+3. **Директивы закрытия задач размещаются только в описании MR:** Ключевые слова трекера (`Closes #<iid>`) указываются исключительно в описании merge request на `origin`, но не в сообщениях коммитов Git. Заголовки и тела коммитов оформляются на английском языке по Conventional Commits 1.0.0 без внутренних номеров задач и служебных меток.
+
+## 2. Машинные проверки в `cmd/repoquality`
+
+Инструмент `cmd/repoquality` выполняет три безусловные проверки истории и содержимого на каждом прогоне CI, а также явную проверку равенства ссылок при предрелизной и пострелизной сверке зеркал:
+
+| Правило | Режим запуска | Область проверки | Проверяемый инвариант |
+|---|---|---|---|
+| `linear-git-history` | Всегда включено | `e2292a4267899017e2678b91e155d821f3022522..HEAD` (либо `..<PR_HEAD_SHA>` на синтетических merge-коммитах `pull_request` в GitHub) | Завершается fail-closed при неполном клоне (`fetch-depth` должен быть `0`), отсутствии или непринадлежности базового коммита истории `HEAD`, а также при наличии более одного родителя у любого коммита (`0` новых merge-коммитов после `e2292a4`). |
+| `no-internal-commit-metadata` | Всегда включено | `e2292a4267899017e2678b91e155d821f3022522..HEAD` (либо `..<PR_HEAD_SHA>`) | Отвергает внутренние ссылки трекера (`Closes #N`, `Fixes #N`, `Related to #N`) и служебные метки (`workflow::`, `agent::`, `priority::`, `component::`, `type::`, `project::`) в телах коммитов. |
+| `no-private-leak` | Всегда включено | Отслеживаемые файлы, тело PR, `HEAD` и теги | Отвергает `.gitlab-ci.yml`, приватные домены, устаревшие идентификаторы, тестовые адреса вне RFC 5737/3849/5398 и трейлеры генераторов. |
+| `mirror-ref-parity` | Явно через `--require-equal-refs` | Пары ссылок `<refA>,<refB>`, разделённые `;` | Подтверждает при предрелизной и пострелизной сверке, что зеркалируемые ветки и теги указывают на один и тот же 40-символьный SHA коммита. |
+
+Контейнерная проверка синхронности зеркал после отправки `main`:
+
+```bash
+git fetch origin main --tags
+git fetch github main --tags
+podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
+  -v "$(pwd):/workspace" -w /workspace \
+  localhost/georoute-dev:go1.27.5-trixie \
+  go run ./cmd/repoquality --require-equal-refs=origin/main,github/main
+```
+
+## 3. Удержание Release Please PR в `Draft` и обязательные проверки
+
+Защита ветки `main` на `github.com/ioplane/georoute` требует `requiresLinearHistory: true` и успешного завершения двух обязательных проверок из [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml):
+
+- `Lint, Policy, Vuln & Race Tests`
+- `GoReleaser Configuration Check`
+
+При событии `pull_request` конвейер `ci.yml` передаёт `GEOROUTE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}` в `cmd/repoquality`, что позволяет проверять интеграционное дерево `refs/pull/<N>/merge` относительно `main` и одновременно гарантировать однородительскую линейность всех коммитов самой ветки PR.
+
+Так как `googleapis/release-please-action` работает со стандартным `GITHUB_TOKEN`, GitHub блокирует каскадный запуск `pull_request` событий от пушей бота, а политика одобрения `first_time_contributors` переводит `pull_request` прогоны от `github-actions[bot]` в состояние `ACTION_REQUIRED`.
+
+Для надёжного удержания релизного PR до завершения квалификации релиза и детерминированного запуска обеих обязательных проверок на его `HEAD`:
+
+1. **Автоматический режим `Draft`:** В [../../release-please-config.json](../../release-please-config.json) задан параметр `"draft-pull-request": true`. Открытый релизный PR удерживается в состоянии `Draft` (`gh pr ready --undo <pr>`) до закрытия финального квалификационного аудита вехи.
+2. **Запуск обязательных проверок на `HEAD` релизного PR:** В [../../.github/workflows/ci.yml](../../.github/workflows/ci.yml) включён триггер `workflow_dispatch`. Мейнтейнер запускает обе обязательные проверки напрямую на релизной ветке:
+
+   ```bash
+   gh workflow run ci.yml --ref release-please--branches--main
+   ```
+
+   Отправка финального коммита синхронизации двуязычного `CHANGELOG` в ветку `release-please--branches--main` от имени `@dantte-lp` также автоматически запускает `pull_request` проверки на интеграционном коммите без блокировки `ACTION_REQUIRED`.
+
+## 4. Единственный издатель артефактов и восстановление после частичного сбоя
+
+### Единственный автоматический издатель и связывание SHA
+
+- [../../.github/workflows/release-please.yml](../../.github/workflows/release-please.yml) является **единственным автоматическим издателем релизов** и разделяет сериализованную группу параллелизма `release-publication` с [../../.github/workflows/release.yml](../../.github/workflows/release.yml).
+- Каждый пуш в `main` сначала выполняет задание `verify`, запускающее все **9** предтеговых проверок (`go mod verify`, `cmd/repoquality`, `cmd/cimetadata verify-pending-release-head`, `actionlint`, `go vet`, `golangci-lint` `v2.16.0`, `govulncheck`, `go test -race` и `goreleaser check`) и экспортирующее `verified_sha: ${{ github.sha }}`.
+- Проверка `verify-pending-release-head` завершается fail-closed, если в истории перед `HEAD` остался неотмеченный тегом релизный коммит или слитый PR с меткой `autorelease: pending` (с полным обходом пагинации GitHub API). Задание `release-please` запрашивает живую вершину удалённой ветки (`git ls-remote --exit-code origin refs/heads/main`) через `cmd/cimetadata verify-main-tip`, запускает `googleapis/release-please-action` с `skip-github-release: true` только при совпадении живой вершины с `verified_sha` (обновляя черновой PR без самостоятельного создания тегов), а затем вызывает `cmd/cimetadata publish-verified-release`, который привязывает `refs/tags/vX.Y.Z` и GitHub Release непосредственно к `verified_sha` (`target_commitish == verified_sha`) с автоматическим откатом тега при ошибке создания релиза.
+- Задание `release-please` зависит от `needs: verify`. При слиянии релизного PR (`release_created == 'true'`) задание `goreleaser` переключается на `${{ needs.release-please.outputs.tag_name }}`, проверяет через `cmd/cimetadata verify-release-tag` равенство `HEAD == refs/tags/<tag> == verified_sha` и в изолированном окружении без внешнего кэша компиляции (`GOCACHEPROG=""`, `GOENV="off"`, изолированные каталоги `${{ runner.temp }}`, `cmd/cimetadata clean-buildkitd`) публикует архивы Linux, пакеты `.deb`/`.rpm`, `SHA256SUMS`, CycloneDX/SPDX SBOM (Syft) и мультиархитектурные (`linux/amd64`, `linux/arm64`) OCI-образы в `ghcr.io/ioplane/georoute`.
+
+### Детерминированное восстановление после частичного сбоя публикации
+
+Конвейер [../../.github/workflows/release.yml](../../.github/workflows/release.yml) (`Release Recovery`) запускается **только** вручную через `workflow_dispatch` (`inputs.tag`) и не срабатывает на `push: tags`. Отправка тегов между зеркалами никогда не вызывает двойной запуск `GoReleaser`.
+
+Параметр `replace_existing_artifacts: true` в [../../.goreleaser.yml](../../.goreleaser.yml) заменяет совпадающие файлы GitHub Release последовательно (удаление и повторная загрузка каждого артефакта), а не единой транзакцией над всем набором файлов; при прерывании восстановления конвейер запускается повторно до полного завершения с обязательной итоговой сверкой комплекта артефактов.
+
+Если `release-please` создал тег `vX.Y.Z`, но задание `goreleaser` прервалось после частичной загрузки:
+
+1. Запустите конвейер восстановления для подтверждённого SemVer-тега:
+
+   ```bash
+   gh workflow run release.yml -f tag=v2.2.0
+   ```
+
+   В `release.yml` задание `verify` сначала извлекает доверенную ветку `main` и запускает `cmd/cimetadata verify-recovery-tag`, проверяя, что `inputs.tag` является корректным тегом SemVer 2.0.0 из истории `origin/main`, имеет опубликованный нечерновой GitHub Release, не является устаревшим стабильным релизом (исключая откат `ghcr.io/ioplane/georoute:latest`) и указывает на один и тот же 40-символьный SHA как в задании `verify` (все 8 проверок кода и конфигурации на разрешённом SHA), так и в задании `publish` (`REQUIRE_EXPECTED_SHA=true` + `goreleaser release --clean`).
+2. Проверьте полноту опубликованного комплекта артефактов перед закрытием релизного гейта:
+   - Скачайте `SHA256SUMS`, оба архива `.tar.gz` (`linux_amd64`, `linux_arm64`) и пакеты `.deb`/`.rpm` из GitHub Release и выполните `sha256sum -c SHA256SUMS`.
+   - Убедитесь, что для каждого архива приложены непустые CycloneDX (`.cdx.json`) и SPDX (`.spdx.json`) SBOM.
+   - Проверьте мультиархитектурный OCI-манифест в GHCR (`docker buildx imagetools inspect ghcr.io/ioplane/georoute:v2.2.0`) для платформ `linux/amd64` и `linux/arm64`.
+3. Синхронизируйте ветку `main` и тег `vX.Y.Z` обратно в `origin` и проверьте совпадение SHA ветки и тега в закреплённом контейнере:
+
+   ```bash
+   git fetch github main refs/tags/v2.2.0:refs/remotes/github/tags/v2.2.0
+   git push origin github/main:refs/heads/main refs/remotes/github/tags/v2.2.0:refs/tags/v2.2.0
+   git fetch origin main refs/tags/v2.2.0:refs/remotes/origin/tags/v2.2.0
+   git tag -f v2.2.0 refs/remotes/github/tags/v2.2.0
+   podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
+     -v "$(pwd):/workspace" -w /workspace \
+     localhost/georoute-dev:go1.27.5-trixie \
+     go run ./cmd/repoquality --require-equal-refs="origin/main,github/main;refs/remotes/origin/tags/v2.2.0,refs/remotes/github/tags/v2.2.0;refs/tags/v2.2.0,refs/remotes/github/tags/v2.2.0"
+   ```
+
+## 5. Финальная очистка CHANGELOG на месте перед слиянием релиза
+
+Релизный PR от `Release Please` никогда не закрывается и не пересоздаётся ради косметических правок. После того как последний инженерный коммит вехи влит в `main` и `Release Please` выполнил финальное автоматическое обновление ветки `release-please--branches--main`:
+
+1. Получите и переключитесь локально на ветку `release-please--branches--main`.
+2. Удалите смысловые дубли в `CHANGELOG.md` и синхронизируйте русскую версию `CHANGELOG.ru.md` с точным соответствием секций 1:1.
+3. Запустите `make podman-ci` в закреплённом контейнерном образе для проверки `cmd/repoquality` (`bilingual-doc-parity`, `no-broken-doc-link`, `no-private-leak`).
+4. Зафиксируйте и отправьте коммит очистки в `release-please--branches--main` под `46395539+dantte-lp@users.noreply.github.com`, при необходимости обновите описание PR на месте (`gh pr edit 44 --body-file ...`), дождитесь статуса `SUCCESS` обеих обязательных проверок (`Lint, Policy, Vuln & Race Tests` и `GoReleaser Configuration Check`), выведите PR из черновика (`gh pr ready 44`), выполните линейное слияние в `main` и синхронизируйте `main` + `vX.Y.Z` обратно в `origin`.
