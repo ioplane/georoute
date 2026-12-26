@@ -15,7 +15,7 @@ const boundaryProbeCount = 4
 // Merge resolves multi-source observations into minimal disjoint IPv4/IPv6 covers
 // and per-policy covers for opts.TargetCountry using an exact 128-bit sweep-line.
 func Merge(observations []Observation, opts MergeOptions) (MergeResult, error) {
-	targetCC, err := normalizeCountry(opts.TargetCountry, true)
+	targetCC, err := ValidateTargetCountry(opts.TargetCountry)
 	if err != nil {
 		return MergeResult{}, err
 	}

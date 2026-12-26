@@ -52,14 +52,14 @@ func FetchIPLocate(ctx context.Context, fetcher *Fetcher, cfg IPLocateConfig) (*
 	if asnURL != "" {
 		err := loadIPLocateASNArchive(ctx, fetcher, asnURL, cfg.Token, useAuth, ttl, cfg.AllowOpen, snap)
 		if err != nil {
-			return nil, err
+			return nil, redactProviderError(err, cfg.Token)
 		}
 	}
 	err := loadIPLocateCountryArchive(
 		ctx, fetcher, countryURL, cfg.Token, useAuth, ttl, cfg.AllowOpen, cfg.TargetCountry, snap,
 	)
 	if err != nil {
-		return nil, err
+		return nil, redactProviderError(err, cfg.Token)
 	}
 
 	return snap, nil
@@ -103,19 +103,23 @@ func openIPLocateReader(
 			return nil, nil, err
 		}
 	}
+	primaryKey := "iplocate-open-" + cacheKey
+	if useAuth {
+		primaryKey = "iplocate-auth-" + cacheKey
+	}
 	path, cleanupFile, err := fetcher.Open(ctx, RequestSpec{
 		URLOrPath: fetchURL,
 		Token:     tok,
-		CacheKey:  cacheKey,
+		CacheKey:  primaryKey,
 		CacheTTL:  ttl,
 	})
-	if err != nil && fallbackURL != "" {
+	if err != nil && fallbackURL != "" && isUnauthorizedDownloadErr(err) {
 		// An IPLocate lookup-API key without a commercial data-feed subscription
 		// receives HTTP 401/403 on /download/; when AllowOpen is enabled, fall back
 		// to IPLocate's official daily CC BY 4.0 archive.
 		path, cleanupFile, err = fetcher.Open(ctx, RequestSpec{
 			URLOrPath: fallbackURL,
-			CacheKey:  "open-" + cacheKey,
+			CacheKey:  "iplocate-open-" + cacheKey,
 			CacheTTL:  ttl,
 		})
 	}
@@ -158,7 +162,7 @@ func loadIPLocateASNArchive(
 	if useAuth && allowOpenFallback && src == DefaultIPLocateAuthASNURL {
 		fallback = DefaultIPLocateOpenASNURL
 	}
-	r, cleanup, err := openIPLocateReader(ctx, fetcher, src, tok, useAuth, "iplocate-asn.zip", ttl, fallback)
+	r, cleanup, err := openIPLocateReader(ctx, fetcher, src, tok, useAuth, "asn.zip", ttl, fallback)
 	if err != nil {
 		return err
 	}
@@ -182,7 +186,7 @@ func loadIPLocateCountryArchive(
 	if useAuth && allowOpenFallback && src == DefaultIPLocateAuthCountryURL {
 		fallback = DefaultIPLocateOpenCountryURL
 	}
-	r, cleanup, err := openIPLocateReader(ctx, fetcher, src, tok, useAuth, "iplocate-country.zip", ttl, fallback)
+	r, cleanup, err := openIPLocateReader(ctx, fetcher, src, tok, useAuth, "country.zip", ttl, fallback)
 	if err != nil {
 		return err
 	}
@@ -212,7 +216,9 @@ func ParseIPLocateASNCSV(r io.Reader, snap *Snapshot) error {
 			}
 		}
 		rows++
-		consumeIPLocateASNRow(rec, snap)
+		if err := consumeIPLocateASNRow(rec, snap); err != nil {
+			return fmt.Errorf("iplocate asn row %d: %w", rows, err)
+		}
 	}
 	if rows == 0 {
 		return fmt.Errorf("%w: empty iplocate ASN CSV", ErrFormat)
@@ -221,19 +227,22 @@ func ParseIPLocateASNCSV(r io.Reader, snap *Snapshot) error {
 	return nil
 }
 
-func consumeIPLocateASNRow(rec []string, snap *Snapshot) {
+func consumeIPLocateASNRow(rec []string, snap *Snapshot) error {
 	if len(rec) < iplocateASNMinCols {
-		return
+		return fmt.Errorf("%w: iplocate ASN row has %d columns", ErrFormat, len(rec))
 	}
-	asn := ParseASNOptional(rec[1])
+	asn, err := ParseASNCatalogOptional(rec[1])
+	if err != nil {
+		return err
+	}
 	if asn == 0 {
-		return
+		return nil
 	}
 	if _, exists := snap.ASNs[asn]; exists {
-		return
+		return nil
 	}
 	cc := strings.ToUpper(strings.TrimSpace(rec[2]))
-	if len(cc) != isoAlpha2Len || cc == "ZZ" {
+	if !IsExternalCountryCode(cc) {
 		cc = ""
 	}
 	name := strings.TrimSpace(rec[3])
@@ -244,6 +253,8 @@ func consumeIPLocateASNRow(rec []string, snap *Snapshot) {
 	}
 	pt := provenance.ClassifyProvider(org, name, domain)
 	snap.ASNs[asn] = ASNMeta{Country: cc, Org: org, Domain: domain, Provider: pt}
+
+	return nil
 }
 
 // ParseIPLocateCountryCSV appends country CIDR observations from IPLocate's

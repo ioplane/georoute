@@ -43,22 +43,28 @@ func FetchIPInfo(ctx context.Context, fetcher *Fetcher, cfg IPInfoConfig) (*Snap
 
 	path, cleanup, err := openIPInfoArtifact(ctx, fetcher, src, cfg.Token, ttl)
 	if err != nil {
-		return nil, err
+		return nil, redactProviderError(err, cfg.Token)
 	}
 	defer cleanup()
 
 	r, closeStream, err := OpenMaybeGzipFile(path)
 	if err != nil {
-		return nil, err
+		return nil, redactProviderError(err, cfg.Token)
 	}
 	defer closeStream()
 
 	br := bufio.NewReader(r)
+	var snap *Snapshot
 	if isJSONLStream(src, br) {
-		return ParseIPInfoJSONL(br, cfg.TargetCountry)
+		snap, err = ParseIPInfoJSONL(br, cfg.TargetCountry)
+	} else {
+		snap, err = ParseIPInfoCSV(br, cfg.TargetCountry)
+	}
+	if err != nil {
+		return nil, redactProviderError(err, cfg.Token)
 	}
 
-	return ParseIPInfoCSV(br, cfg.TargetCountry)
+	return snap, nil
 }
 
 func openIPInfoArtifact(
@@ -174,10 +180,12 @@ func ParseIPInfoCSV(r io.Reader, targetCountry string) (*Snapshot, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: read ipinfo header: %w", ErrFormat, err)
 	}
+	headerCols := len(header)
 	cols, err := resolveIPInfoColumns(header)
 	if err != nil {
 		return nil, err
 	}
+	cr.FieldsPerRecord = headerCols
 
 	snap := NewSnapshot()
 	rows := 0
@@ -188,6 +196,9 @@ func ParseIPInfoCSV(r io.Reader, targetCountry string) (*Snapshot, error) {
 		}
 		if readErr != nil {
 			return nil, fmt.Errorf("%w: ipinfo row %d: %w", ErrFormat, rows+2, readErr)
+		}
+		if len(rec) != headerCols {
+			return nil, fmt.Errorf("%w: ipinfo row %d has %d columns, want %d", ErrFormat, rows+2, len(rec), headerCols)
 		}
 		rows++
 		if err := consumeIPInfoRow(rec, cols, targetCountry, snap); err != nil {
@@ -208,9 +219,19 @@ func resolveIPInfoColumns(header []string) (ipinfoColumnMap, error) {
 		isAnonymous: -1, isVPN: -1, isProxy: -1, isTor: -1, isRelay: -1,
 		isHosting: -1, isAnycast: -1, isMobile: -1,
 	}
+	seenNames := make(map[string]bool, len(header))
 	for idx, raw := range header {
 		name := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(raw, "\ufeff")))
-		assignIPInfoColumn(&cols, name, idx)
+		if name == "" {
+			continue
+		}
+		if seenNames[name] {
+			return cols, fmt.Errorf("%w: duplicate ipinfo CSV header column %q", ErrFormat, name)
+		}
+		seenNames[name] = true
+		if err := assignIPInfoColumn(&cols, name, idx); err != nil {
+			return cols, err
+		}
 	}
 	hasNetwork := cols.network >= 0
 	hasRange := cols.startIP >= 0 && cols.endIP >= 0
@@ -221,67 +242,74 @@ func resolveIPInfoColumns(header []string) (ipinfoColumnMap, error) {
 	return cols, nil
 }
 
-func assignIPInfoColumn(cols *ipinfoColumnMap, name string, idx int) {
+func assignIPInfoColumn(cols *ipinfoColumnMap, name string, idx int) error {
 	switch name {
 	case "network", "range":
-		if cols.network < 0 {
-			cols.network = idx
-		}
+		return bindUniqueCol(&cols.network, name, idx)
 	case "start_ip":
-		cols.startIP = idx
+		return bindUniqueCol(&cols.startIP, name, idx)
 	case "end_ip":
-		cols.endIP = idx
+		return bindUniqueCol(&cols.endIP, name, idx)
 	case "country_code":
 		cols.countryCode = idx
+
+		return nil
 	case "country":
 		if cols.countryCode < 0 {
 			cols.countryCode = idx
 		}
+
+		return nil
 	default:
-		assignIPInfoAttrColumn(cols, name, idx)
+		return assignIPInfoAttrColumn(cols, name, idx)
 	}
 }
 
-func assignIPInfoAttrColumn(cols *ipinfoColumnMap, name string, idx int) {
+func assignIPInfoAttrColumn(cols *ipinfoColumnMap, name string, idx int) error {
 	switch name {
 	case "asn":
-		cols.asn = idx
+		return bindUniqueCol(&cols.asn, name, idx)
 	case "as_name", "name":
-		if cols.asName < 0 {
-			cols.asName = idx
-		}
+		return bindUniqueCol(&cols.asName, name, idx)
 	case "as_domain", "domain":
-		if cols.asDomain < 0 {
-			cols.asDomain = idx
-		}
+		return bindUniqueCol(&cols.asDomain, name, idx)
 	case "as_type", "type":
-		if cols.asType < 0 {
-			cols.asType = idx
-		}
+		return bindUniqueCol(&cols.asType, name, idx)
 	default:
-		assignIPInfoFlagColumn(cols, name, idx)
+		return assignIPInfoFlagColumn(cols, name, idx)
 	}
 }
 
-func assignIPInfoFlagColumn(cols *ipinfoColumnMap, name string, idx int) {
+func assignIPInfoFlagColumn(cols *ipinfoColumnMap, name string, idx int) error {
 	switch name {
 	case "is_anonymous":
-		cols.isAnonymous = idx
+		return bindUniqueCol(&cols.isAnonymous, name, idx)
 	case "is_vpn", "vpn":
-		cols.isVPN = idx
+		return bindUniqueCol(&cols.isVPN, name, idx)
 	case "is_proxy", "proxy":
-		cols.isProxy = idx
+		return bindUniqueCol(&cols.isProxy, name, idx)
 	case "is_tor", "tor":
-		cols.isTor = idx
+		return bindUniqueCol(&cols.isTor, name, idx)
 	case "is_relay", "relay":
-		cols.isRelay = idx
+		return bindUniqueCol(&cols.isRelay, name, idx)
 	case "is_hosting", "hosting":
-		cols.isHosting = idx
+		return bindUniqueCol(&cols.isHosting, name, idx)
 	case "is_anycast", "anycast":
-		cols.isAnycast = idx
+		return bindUniqueCol(&cols.isAnycast, name, idx)
 	case "is_mobile", "mobile":
-		cols.isMobile = idx
+		return bindUniqueCol(&cols.isMobile, name, idx)
+	default:
+		return nil
 	}
+}
+
+func bindUniqueCol(slot *int, name string, idx int) error {
+	if *slot >= 0 {
+		return fmt.Errorf("%w: conflicting ipinfo CSV column alias %q", ErrFormat, name)
+	}
+	*slot = idx
+
+	return nil
 }
 
 func consumeIPInfoRow(
@@ -299,13 +327,16 @@ func consumeIPInfoRow(
 	}
 
 	rawCC := strings.ToUpper(strings.TrimSpace(colAt(rec, cols.countryCode)))
-	asn := ParseASNOptional(colAt(rec, cols.asn))
+	asn, asnErr := ParseASNOptional(colAt(rec, cols.asn))
+	if asnErr != nil {
+		return asnErr
+	}
 	asName := strings.TrimSpace(colAt(rec, cols.asName))
 	asDomain := strings.TrimSpace(colAt(rec, cols.asDomain))
 	anon := isCSVAnonymousRow(rec, cols)
 	pt := classifyIPInfoProvider(asName, asDomain, rec, cols, anon)
 
-	if asn != 0 && len(rawCC) == 2 && rawCC != "ZZ" {
+	if asn != 0 && IsExternalCountryCode(rawCC) {
 		if _, exists := snap.ASNs[asn]; !exists {
 			snap.ASNs[asn] = ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt}
 		}

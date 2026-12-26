@@ -141,7 +141,7 @@ When `--http-addr` is set, `/metrics` exports:
 - `georoute_fetches_total{country, source, result}` (`fresh` | `cache` | `ipintel`)
 - `georoute_nft_applies_total{country, result}`
 - `georoute_frr_reloads_total{country, result}` (`success` | `error` | `rolled_back`)
-- `georoute_skipped_overlap_total{country}`
+- `georoute_skipped_overlap_total{country}` and `georoute_degraded_sources_total{country, source, reason}`
 - `georoute_prefixes{country, family, source}` (`ripe` | `ipintel` | `extras` | `merged`)
 - `georoute_last_success_unixtime{country}` and `georoute_cache_age_seconds{country}`
 - histograms `georoute_run_duration_seconds{country, result}`, `georoute_fetch_duration_seconds`, `georoute_nft_apply_duration_seconds`, `georoute_frr_reload_duration_seconds`

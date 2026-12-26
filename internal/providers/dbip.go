@@ -155,9 +155,12 @@ func ParseDBIPASNCSV(r io.Reader, snap *Snapshot) error {
 		}
 		rows++
 		if len(rec) < dbipASNMinCols {
-			continue
+			return fmt.Errorf("%w: dbip ASN row %d has %d columns", ErrFormat, rows, len(rec))
 		}
-		asn := ParseASNOptional(rec[2])
+		asn, asnErr := ParseASNCatalogOptional(rec[2])
+		if asnErr != nil {
+			return fmt.Errorf("dbip asn row %d: %w", rows, asnErr)
+		}
 		if asn == 0 {
 			continue
 		}
@@ -198,12 +201,9 @@ func ParseDBIPGeoCSV(r io.Reader, targetCountry string, snap *Snapshot) error {
 			return fmt.Errorf("%w: unexpected dbip column count %d at row %d", ErrFormat, len(rec), rows)
 		}
 
-		// Skip unallocated / bogon rows ("ZZ") before decomposing range into CIDRs.
+		// Skip unallocated / bogon rows ("ZZ", "OT") before decomposing range into CIDRs.
 		effCC, ok := EffectiveCountry(rawCC, targetCountry)
 		if !ok {
-			continue
-		}
-		if rec[0] == "0.0.0.0" || rec[0] == "::" {
 			continue
 		}
 		ps, pErr := ParseNetworkOrRange("", rec[0], rec[1])

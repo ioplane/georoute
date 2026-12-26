@@ -39,6 +39,20 @@ var (
 	ErrConfig = errors.New("invalid provider configuration")
 )
 
+// HTTPStatusError reports a non-2xx HTTP status code from an upstream provider.
+type HTTPStatusError struct {
+	Host       string
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("%s: HTTP %d from %s", ErrDownload, e.StatusCode, e.Host)
+}
+
+func (e *HTTPStatusError) Unwrap() error {
+	return ErrDownload
+}
+
 // Fetcher downloads and caches external provider artifacts with HTTPS enforcement,
 // bounded redirects, size caps, and credential redaction.
 type Fetcher struct {
@@ -99,6 +113,9 @@ func validateRedirect(req *http.Request, via []*http.Request, allowLoopback bool
 	if err := validateFetchURL(req.URL, allowLoopback); err != nil {
 		return err
 	}
+	// Strip Referer on every redirect so query-authenticated URLs (?token=, ?apikey=)
+	// never leak credentials to CDN or mirror hosts via RFC 9110 Referer headers.
+	req.Header.Del("Referer")
 	if len(via) > 0 && !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
 		req.Header.Del("Authorization")
 	}
@@ -181,7 +198,7 @@ func (f *Fetcher) ProbeHEAD(ctx context.Context, rawURL string) (bool, error) {
 		return true, nil
 	}
 
-	return false, fmt.Errorf("%w: HEAD HTTP %d", ErrDownload, resp.StatusCode)
+	return false, &HTTPStatusError{Host: parsed.Host, StatusCode: resp.StatusCode}
 }
 
 func (f *Fetcher) downloadToCache(ctx context.Context, spec RequestSpec, publishPath string) error {
@@ -284,7 +301,7 @@ func (f *Fetcher) streamIntoFile(ctx context.Context, spec RequestSpec, dst *os.
 	if resp.StatusCode != http.StatusOK {
 		discardLimited(resp.Body)
 
-		return fmt.Errorf("%w: HTTP %d from %s", ErrDownload, resp.StatusCode, parsed.Host)
+		return &HTTPStatusError{Host: parsed.Host, StatusCode: resp.StatusCode}
 	}
 
 	maxB := f.effectiveMaxBytes()
@@ -341,6 +358,92 @@ func sanitizeTransportError(err error, tok *ipintel.Token) error {
 	}
 
 	return fmt.Errorf("%w: %s", ErrDownload, msg)
+}
+
+func redactProviderError(err error, tok *ipintel.Token) error {
+	if err == nil || tok == nil {
+		return err
+	}
+	orig := err.Error()
+	redacted := tok.Redact(orig)
+	wErr := tok.WithSecret(func(secret string) error {
+		if escaped := url.QueryEscape(secret); escaped != "" && escaped != secret {
+			redacted = replacePercentEncodedSecret(redacted, escaped)
+		}
+
+		return nil
+	})
+	if wErr != nil {
+		// fail-silent-ok: zeroed token holds no active secret material to redact
+		_ = wErr
+	}
+	if redacted == orig {
+		return err
+	}
+	switch {
+	case errors.Is(err, ErrFormat):
+		return fmt.Errorf("%w: %s", ErrFormat, redacted)
+	case errors.Is(err, ErrConfig):
+		return fmt.Errorf("%w: %s", ErrConfig, redacted)
+	case errors.Is(err, ErrDownload):
+		return fmt.Errorf("%w: %s", ErrDownload, redacted)
+	default:
+		return errors.New(redacted) //nolint:err113 // Redacted wrapper breaks secret-bearing inner string chain.
+	}
+}
+
+func replacePercentEncodedSecret(s, escaped string) string {
+	n := len(escaped)
+	if n == 0 || len(s) < n {
+		return s
+	}
+	var out strings.Builder
+	last := 0
+	for i := 0; i <= len(s)-n; {
+		if matchPercentEscaped(s[i:i+n], escaped) {
+			out.WriteString(s[last:i])
+			out.WriteString("[REDACTED]")
+			i += n
+			last = i
+
+			continue
+		}
+		i++
+	}
+	if last == 0 {
+		return s
+	}
+	out.WriteString(s[last:])
+
+	return out.String()
+}
+
+func matchPercentEscaped(candidate, escaped string) bool {
+	for j := 0; j < len(escaped); j++ {
+		if escaped[j] == '%' && j+2 < len(escaped) {
+			if candidate[j] != '%' ||
+				asciiLowerByte(candidate[j+1]) != asciiLowerByte(escaped[j+1]) ||
+				asciiLowerByte(candidate[j+2]) != asciiLowerByte(escaped[j+2]) {
+				return false
+			}
+			j += 2
+
+			continue
+		}
+		if candidate[j] != escaped[j] {
+			return false
+		}
+	}
+
+	return true
+}
+
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'F' {
+		return b + ('a' - 'A')
+	}
+
+	return b
 }
 
 func stripQuery(rawURL string) string {

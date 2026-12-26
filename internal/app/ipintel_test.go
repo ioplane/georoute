@@ -36,9 +36,11 @@ type fakeIPIntelServer struct {
 	token      atomic.Value
 	prefixes   atomic.Value
 	blocklists atomic.Value
+	onASNs     atomic.Value
 	server     *httptest.Server
 	caFile     string
 	statusCode atomic.Int32
+	emptyASNs  atomic.Bool
 }
 
 type ipintelPrefixItem struct {
@@ -130,6 +132,16 @@ func (fs *fakeIPIntelServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		if encErr := json.NewEncoder(w).Encode(ipintelBlocklistPage{Items: items}); encErr != nil {
 			http.Error(w, encErr.Error(), http.StatusInternalServerError)
 		}
+	case "/v1/asns":
+		if fn, ok := fs.onASNs.Load().(func()); ok && fn != nil {
+			fn()
+		}
+		if fs.emptyASNs.Load() {
+			_, _ = io.WriteString(w, `{"items":[],"nextCursor":null}`)
+
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}

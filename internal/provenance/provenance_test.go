@@ -185,3 +185,19 @@ func TestIPv6SweepAndSpecialUseExclusion(t *testing.T) {
 		t.Fatalf("IPv6 = %v, want %v", res.IPv6, want)
 	}
 }
+
+func TestRejectReservedTargetCountries(t *testing.T) {
+	t.Parallel()
+
+	obs := []Observation{
+		{Prefix: netip.MustParsePrefix("198.51.100.0/24"), Source: SourceRIR, Country: SyntheticForeignCountry},
+	}
+	for _, reserved := range []string{"", "OT", "ot", "ZZ", "zz", "U1", "USA"} {
+		if _, err := ValidateTargetCountry(reserved); err == nil {
+			t.Fatalf("ValidateTargetCountry(%q) succeeded, want error", reserved)
+		}
+		if _, err := Merge(obs, MergeOptions{TargetCountry: reserved}); err == nil {
+			t.Fatalf("Merge with TargetCountry=%q succeeded, want fail-closed error", reserved)
+		}
+	}
+}

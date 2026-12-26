@@ -1,6 +1,10 @@
 package app
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"flag"
 	"log/slog"
 	"net/netip"
 	"os"
@@ -8,6 +12,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/prometheus/client_golang/prometheus"
+
+	"github.com/ioplane/georoute/internal/telemetry"
 )
 
 func TestMultiSourceEndToEndPipeline(t *testing.T) {
@@ -143,6 +151,18 @@ func TestMultiSourceValidationErrors(t *testing.T) {
 				f.Multi.GoBGPPolicyFilter = "block"
 			},
 		},
+		{
+			name: "reserved synthetic country OT",
+			mutate: func(f *Flags) {
+				f.Country = "OT"
+			},
+		},
+		{
+			name: "reserved unallocated country ZZ",
+			mutate: func(f *Flags) {
+				f.Country = "ZZ"
+			},
+		},
 	}
 
 	for _, tc := range badCases {
@@ -157,4 +177,113 @@ func TestMultiSourceValidationErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIPIntelASNEndpointDegradationPolicy(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	const tokSecret = "test_ipintel_secret_token_value_123456"
+	fs := newFakeIPIntelServer(t, tokSecret, []ipintelPrefixItem{
+		{Prefix: "192.0.2.0/24", Country: "UZ", Source: testSourceBGP, Policy: "201"},
+	}, nil)
+	tokPath := filepath.Join(dir, "token.key")
+	if err := os.WriteFile(tokPath, []byte(tokSecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	parseCLIFlags := func(outName string, extraArgs ...string) Flags {
+		var f Flags
+		var showVer bool
+		flagSet := flag.NewFlagSet("georoute-test", flag.ContinueOnError)
+		RegisterMainFlags(flagSet, &f, &showVer)
+		args := append([]string{
+			"--country=UZ",
+			"--source=multi",
+			"--sources=ipintel",
+			"--target=file",
+			"--mode=render",
+			"--target-output=" + filepath.Join(dir, outName),
+			"--ipintel-url=" + fs.server.URL,
+			"--ipintel-ca-file=" + fs.caFile,
+			"--ipintel-token-file=" + tokPath,
+		}, extraArgs...)
+		if err := flagSet.Parse(args); err != nil {
+			t.Fatalf("flagSet.Parse: %v", err)
+		}
+		f.ApplyDefaults()
+
+		return f
+	}
+
+	discardLogger := slog.New(slog.DiscardHandler)
+
+	// 1. Failing /v1/asns must abort fail-closed under both --exclude-provider-types and --policy-by-provider.
+	for _, tc := range []struct {
+		arg     string
+		outFile string
+	}{
+		{arg: "--exclude-provider-types=vpn", outFile: "strict-excl.txt"},
+		{arg: "--policy-by-provider", outFile: "strict-pol.txt"},
+	} {
+		strictFlags := parseCLIFlags(tc.outFile, tc.arg)
+		strictErr := Run(t.Context(), strictFlags, "test", discardLogger, nil)
+		if strictErr == nil || !strings.Contains(strictErr.Error(), "fetch ipintel ASNs") {
+			t.Fatalf("expected fail-closed /v1/asns error with %s, got: %v", tc.arg, strictErr)
+		}
+		if _, statErr := os.Stat(strictFlags.TargetOutput); !os.IsNotExist(statErr) {
+			t.Fatalf("strict output published despite /v1/asns failure (%s): %v", tc.arg, statErr)
+		}
+	}
+
+	// 2. Real CLI defaults (--bgptools-auto-country-asns=true) without provider filtering must degrade with metric + warning.
+	var logBuf bytes.Buffer
+	warnLogger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	reg := prometheus.NewRegistry()
+	metrics := telemetry.NewMetrics(reg, "uz")
+	optFlags := parseCLIFlags("optional.txt")
+	if err := Run(t.Context(), optFlags, "test", warnLogger, metrics); err != nil {
+		t.Fatalf("optional /v1/asns failure aborted default CLI run: %v", err)
+	}
+	if !strings.Contains(logBuf.String(), "/v1/asns enrichment unavailable") {
+		t.Fatalf("expected structured warning on /v1/asns failure, got: %s", logBuf.String())
+	}
+	assertDegradedMetricRecorded(t, reg)
+
+	// 3. HTTP 200 empty /v1/asns catalog must also fail closed when provider classification is required.
+	fs.emptyASNs.Store(true)
+	emptyCatFlags := parseCLIFlags("empty-cat.txt", "--exclude-provider-types=vpn")
+	if err := Run(t.Context(), emptyCatFlags, "test", discardLogger, nil); err == nil {
+		t.Fatal("expected fail-closed error on empty /v1/asns catalog with --exclude-provider-types")
+	}
+
+	// 4. Parent context cancellation during optional /v1/asns must abort without degraded metric increment.
+	fs.emptyASNs.Store(false)
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	fs.onASNs.Store(func() { cancel() })
+	cancelFlags := parseCLIFlags("canceled-asns.txt")
+	if err := Run(cancelCtx, cancelFlags, "test", warnLogger, metrics); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled on /v1/asns cancellation, got: %v", err)
+	}
+	if _, statErr := os.Stat(cancelFlags.TargetOutput); !os.IsNotExist(statErr) {
+		t.Fatalf("output published despite context cancellation: %v", statErr)
+	}
+	assertDegradedMetricRecorded(t, reg)
+}
+
+func assertDegradedMetricRecorded(t *testing.T, reg *prometheus.Registry) {
+	t.Helper()
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	for _, fam := range fams {
+		if fam.GetName() == "georoute_degraded_sources_total" &&
+			len(fam.GetMetric()) == 1 &&
+			fam.GetMetric()[0].GetCounter().GetValue() == 1 {
+			return
+		}
+	}
+	t.Fatal("expected georoute_degraded_sources_total == 1")
 }

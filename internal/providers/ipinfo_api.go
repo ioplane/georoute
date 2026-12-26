@@ -4,7 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -120,10 +121,10 @@ func FetchIPInfoASNBatch(
 	if len(uniqueASNs) == 1 {
 		details, getErr := fetchSingleIPInfoASN(ctx, fetcher, baseURL, cfg.Token, uniqueASNs[0])
 		if getErr != nil {
-			return nil, getErr
+			return nil, redactProviderError(getErr, cfg.Token)
 		}
 		if err := consumeIPInfoASNDetails(details, cfg.TargetCountry, cfg.RejectRPKIInvalid, snap); err != nil {
-			return nil, err
+			return nil, redactProviderError(err, cfg.Token)
 		}
 
 		return snap, nil
@@ -133,10 +134,10 @@ func FetchIPInfoASNBatch(
 		end := min(start+ipinfoBatchMaxSize, len(uniqueASNs))
 		batchMap, batchErr := fetchIPInfoBatchChunk(ctx, fetcher, baseURL, cfg.Token, uniqueASNs[start:end])
 		if batchErr != nil {
-			return nil, batchErr
+			return nil, redactProviderError(batchErr, cfg.Token)
 		}
 		if err := consumeIPInfoBatchMap(batchMap, cfg.TargetCountry, cfg.RejectRPKIInvalid, snap); err != nil {
-			return nil, err
+			return nil, redactProviderError(err, cfg.Token)
 		}
 	}
 
@@ -186,7 +187,7 @@ func fetchSingleIPInfoASN(
 		return IPInfoASNDetails{}, err
 	}
 	var details IPInfoASNDetails
-	if err := json.Unmarshal(body, &details); err != nil {
+	if err := jsonv2.Unmarshal(body, &details); err != nil {
 		return IPInfoASNDetails{}, fmt.Errorf("%w: decode ipinfo AS%d JSON: %w", ErrFormat, asn, err)
 	}
 
@@ -199,12 +200,12 @@ func fetchIPInfoBatchChunk(
 	baseURL *url.URL,
 	tok *ipintel.Token,
 	chunk []uint32,
-) (map[string]json.RawMessage, error) {
+) (map[string]jsontext.Value, error) {
 	keys := make([]string, 0, len(chunk))
 	for _, asn := range chunk {
 		keys = append(keys, fmt.Sprintf("AS%d", asn))
 	}
-	payload, err := json.Marshal(keys)
+	payload, err := jsonv2.Marshal(keys)
 	if err != nil {
 		return nil, fmt.Errorf("%w: encode ipinfo batch request: %w", ErrFormat, err)
 	}
@@ -213,8 +214,8 @@ func fetchIPInfoBatchChunk(
 	if err != nil {
 		return nil, err
 	}
-	var rawMap map[string]json.RawMessage
-	if err := json.Unmarshal(body, &rawMap); err != nil {
+	var rawMap map[string]jsontext.Value
+	if err := jsonv2.Unmarshal(body, &rawMap); err != nil {
 		return nil, fmt.Errorf("%w: decode ipinfo batch response: %w", ErrFormat, err)
 	}
 
@@ -259,7 +260,7 @@ func doIPInfoJSONRequest(
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		discardLimited(resp.Body)
 
-		return nil, fmt.Errorf("%w: ipinfo API HTTP %d", ErrDownload, resp.StatusCode)
+		return nil, &HTTPStatusError{Host: req.URL.Host, StatusCode: resp.StatusCode}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, ipinfoMaxAPIBodyBytes+1))
 	if err != nil {
@@ -276,7 +277,7 @@ func doIPInfoJSONRequest(
 }
 
 func consumeIPInfoBatchMap(
-	batchMap map[string]json.RawMessage,
+	batchMap map[string]jsontext.Value,
 	targetCountry string,
 	rejectRPKIInvalid bool,
 	snap *Snapshot,
@@ -287,12 +288,14 @@ func consumeIPInfoBatchMap(
 	}
 	slices.Sort(keys)
 
+	consumed := 0
 	for _, key := range keys {
 		if !strings.HasPrefix(strings.ToUpper(key), "AS") {
 			continue
 		}
+		consumed++
 		var details IPInfoASNDetails
-		if err := json.Unmarshal(batchMap[key], &details); err != nil {
+		if err := jsonv2.Unmarshal(batchMap[key], &details); err != nil {
 			return fmt.Errorf("%w: decode ipinfo batch entry %q: %w", ErrFormat, key, err)
 		}
 		if details.ASN == "" {
@@ -301,6 +304,9 @@ func consumeIPInfoBatchMap(
 		if err := consumeIPInfoASNDetails(details, targetCountry, rejectRPKIInvalid, snap); err != nil {
 			return err
 		}
+	}
+	if consumed == 0 {
+		return fmt.Errorf("%w: ipinfo batch response contains zero AS entries", ErrFormat)
 	}
 
 	return nil
@@ -312,13 +318,13 @@ func consumeIPInfoASNDetails(
 	rejectRPKIInvalid bool,
 	snap *Snapshot,
 ) error {
-	asn := ParseASNOptional(d.ASN)
-	if asn == 0 {
+	asn, err := ParseASNOptional(d.ASN)
+	if err != nil || asn == 0 {
 		return fmt.Errorf("%w: invalid ASN %q in ipinfo response", ErrFormat, d.ASN)
 	}
 	asnCC := strings.ToUpper(strings.TrimSpace(d.Country))
 	pt := classifyIPInfoTypeAndOrg(d.Type, d.Name, d.Domain)
-	if len(asnCC) == 2 && asnCC != "ZZ" {
+	if IsExternalCountryCode(asnCC) {
 		snap.ASNs[asn] = ASNMeta{
 			Country:  asnCC,
 			Org:      strings.TrimSpace(d.Name),
@@ -350,12 +356,8 @@ func appendIPInfoASNPrefix(
 		return nil
 	}
 	p, err := netip.ParsePrefix(rawNet)
-	if err != nil {
-		return fmt.Errorf("%w: invalid ipinfo ASN netblock %q: %w", ErrFormat, rawNet, err)
-	}
-	p = p.Masked()
-	if p.Bits() == 0 || p.Addr().Is4In6() {
-		return nil
+	if err != nil || p != p.Masked() || p.Bits() == 0 || p.Addr().Is4In6() {
+		return fmt.Errorf("%w: invalid ipinfo ASN netblock %q", ErrFormat, rawNet)
 	}
 	if rejectRPKIInvalid && strings.HasPrefix(strings.ToLower(strings.TrimSpace(item.RPKIStatus)), "invalid") {
 		return nil
@@ -422,7 +424,12 @@ func classifyIPInfoTypeAndOrg(asType, asName, asDomain string) provenance.Provid
 // ParseIPInfoJSONL parses IPinfo newline-delimited JSON database downloads
 // (ipinfo_lite.json.gz, country_asn.json.gz, ipinfo_asn.json.gz, Core/Plus JSONL).
 func ParseIPInfoJSONL(r io.Reader, targetCountry string) (*Snapshot, error) {
-	sc := bufio.NewScanner(io.LimitReader(r, maxDecompressedCSVBytes))
+	return parseIPInfoJSONLWithLimit(r, targetCountry, maxDecompressedCSVBytes)
+}
+
+func parseIPInfoJSONLWithLimit(r io.Reader, targetCountry string, maxBytes int64) (*Snapshot, error) {
+	limited := &boundedReadVerifier{r: r, limit: maxBytes}
+	sc := bufio.NewScanner(limited)
 	sc.Buffer(make([]byte, 64<<10), ipinfoJSONScannerMaxBuf)
 
 	snap := NewSnapshot()
@@ -434,7 +441,7 @@ func ParseIPInfoJSONL(r io.Reader, targetCountry string) (*Snapshot, error) {
 		}
 		rows++
 		var row ipinfoJSONLRow
-		if err := json.Unmarshal(line, &row); err != nil {
+		if err := jsonv2.Unmarshal(line, &row); err != nil {
 			return nil, fmt.Errorf("%w: ipinfo JSONL line %d: %w", ErrFormat, rows, err)
 		}
 		if err := consumeIPInfoJSONLRow(&row, targetCountry, snap); err != nil {
@@ -472,18 +479,34 @@ func consumeIPInfoJSONLRow(row *ipinfoJSONLRow, targetCountry string, snap *Snap
 		return err
 	}
 	rawCC := strings.ToUpper(strings.TrimSpace(firstNonEmpty(row.CountryCode, row.Country)))
-	asn := ParseASNOptional(row.ASN)
+	asn, asnErr := ParseASNOptional(row.ASN)
+	if asnErr != nil {
+		return asnErr
+	}
 	asName := strings.TrimSpace(firstNonEmpty(row.ASName, row.Name))
 	asDomain := strings.TrimSpace(firstNonEmpty(row.ASDomain, row.Domain))
 	asType := firstNonEmpty(row.ASType, row.Type)
 	anon := isIPInfoRowAnonymous(row)
 	pt := classifyIPInfoJSONLProvider(row, asType, asName, asDomain, anon)
 
-	if asn != 0 && len(rawCC) == 2 && rawCC != "ZZ" {
+	if asn != 0 && IsExternalCountryCode(rawCC) {
 		if _, exists := snap.ASNs[asn]; !exists {
 			snap.ASNs[asn] = ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt}
 		}
 	}
+	appendIPInfoObservations(prefixes, rawCC, targetCountry, pt, asn, anon, snap)
+
+	return nil
+}
+
+func appendIPInfoObservations(
+	prefixes []netip.Prefix,
+	rawCC, targetCountry string,
+	pt provenance.ProviderType,
+	asn uint32,
+	anon bool,
+	snap *Snapshot,
+) {
 	if anon {
 		for _, p := range prefixes {
 			snap.Observations = append(snap.Observations, provenance.Observation{
@@ -495,11 +518,11 @@ func consumeIPInfoJSONLRow(row *ipinfoJSONLRow, targetCountry string, snap *Snap
 			})
 		}
 
-		return nil
+		return
 	}
 	effCC, ok := EffectiveCountry(rawCC, targetCountry)
 	if !ok {
-		return nil
+		return
 	}
 	for _, p := range prefixes {
 		snap.Observations = append(snap.Observations, provenance.Observation{
@@ -511,8 +534,6 @@ func consumeIPInfoJSONLRow(row *ipinfoJSONLRow, targetCountry string, snap *Snap
 			OriginASN: asn,
 		})
 	}
-
-	return nil
 }
 
 func isIPInfoRowAnonymous(row *ipinfoJSONLRow) bool {
@@ -556,10 +577,10 @@ func firstNonEmpty(a, b string) string {
 }
 
 func isUnauthorizedDownloadErr(err error) bool {
-	if err == nil || !errors.Is(err, ErrDownload) {
+	statusErr, ok := errors.AsType[*HTTPStatusError](err)
+	if !ok {
 		return false
 	}
-	msg := err.Error()
 
-	return strings.Contains(msg, "HTTP 401") || strings.Contains(msg, "HTTP 403")
+	return statusErr.StatusCode == http.StatusUnauthorized || statusErr.StatusCode == http.StatusForbidden
 }

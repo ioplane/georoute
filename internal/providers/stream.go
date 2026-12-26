@@ -23,7 +23,7 @@ const (
 	gzipMagic1              = 0x8b
 	asnDecBase              = 10
 	asnBits32               = 32
-	syntheticForeignCC      = "OT"
+	syntheticForeignCC      = provenance.SyntheticForeignCountry
 )
 
 // ASNMeta records autonomous system attributes learned from ASN feeds or catalogs.
@@ -97,35 +97,75 @@ func (s *Snapshot) CountryASNs(cc string) map[uint32]provenance.ProviderType {
 	return out
 }
 
+// IsExternalCountryCode reports whether cc is an uppercase ASCII alpha-2 code
+// other than unallocated ("ZZ") and internal synthetic foreign ("OT").
+func IsExternalCountryCode(cc string) bool {
+	return len(cc) == 2 &&
+		cc[0] >= 'A' && cc[0] <= 'Z' &&
+		cc[1] >= 'A' && cc[1] <= 'Z' &&
+		cc != provenance.UnallocatedCountry &&
+		cc != provenance.SyntheticForeignCountry
+}
+
 // EffectiveCountry maps foreign countries to a compact synthetic code ("OT")
 // when targetCountry is specified, preserving exact sweep-line carve-out
-// semantics while allowing adjacent foreign blocks to coalesce cleanly.
+// semantics while rejecting untrusted "OT" or "ZZ" inputs.
 func EffectiveCountry(rawCountry, targetCountry string) (string, bool) {
 	cc := strings.ToUpper(strings.TrimSpace(rawCountry))
-	if len(cc) != 2 || cc[0] < 'A' || cc[0] > 'Z' || cc[1] < 'A' || cc[1] > 'Z' || cc == "ZZ" {
+	if !IsExternalCountryCode(cc) {
 		return "", false
 	}
-	if targetCountry != "" && cc != strings.ToUpper(targetCountry) {
-		return syntheticForeignCC, true
+	if targetCountry != "" {
+		targetCC := strings.ToUpper(strings.TrimSpace(targetCountry))
+		if !IsExternalCountryCode(targetCC) {
+			return "", false
+		}
+		if cc != targetCC {
+			return syntheticForeignCC, true
+		}
 	}
 
 	return cc, true
 }
 
-// ParseASNOptional parses "AS12345" or "12345" into uint32, returning 0 when blank.
-func ParseASNOptional(raw string) uint32 {
+// ParseASNOptional parses an optional origin ASN ("AS64496" or "64496") into uint32.
+// Blank or "-" returns (0, nil); malformed or RFC 7607 AS0 values fail closed with ErrFormat
+// so corrupted ASN strings never coerce to 0 and bypass RFC 6811 RPKI origin checks.
+func ParseASNOptional(raw string) (uint32, error) {
+	return parseASNField(raw, false)
+}
+
+// ParseASNCatalogOptional parses an optional ASN in ASN-to-organization catalog rows,
+// allowing explicit "0"/"AS0" gap markers as (0, nil) while rejecting malformed strings.
+func ParseASNCatalogOptional(raw string) (uint32, error) {
+	return parseASNField(raw, true)
+}
+
+func parseASNField(raw string, allowZeroGap bool) (uint32, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "-" {
-		return 0
+		return 0, nil
 	}
-	trimmed = strings.TrimPrefix(trimmed, "AS")
-	trimmed = strings.TrimPrefix(trimmed, "as")
+	if len(trimmed) >= 2 && strings.EqualFold(trimmed[:2], "as") {
+		trimmed = trimmed[2:]
+	}
+	if trimmed == "" {
+		return 0, fmt.Errorf("%w: invalid ASN %q", ErrFormat, raw)
+	}
+	for i := range len(trimmed) {
+		if trimmed[i] < '0' || trimmed[i] > '9' {
+			return 0, fmt.Errorf("%w: invalid ASN %q", ErrFormat, raw)
+		}
+	}
 	n, err := strconv.ParseUint(trimmed, asnDecBase, asnBits32)
 	if err != nil {
-		return 0
+		return 0, fmt.Errorf("%w: invalid ASN %q: %w", ErrFormat, raw, err)
+	}
+	if n == 0 && !allowZeroGap {
+		return 0, fmt.Errorf("%w: AS0 is not a valid routable origin ASN (%q)", ErrFormat, raw)
 	}
 
-	return uint32(n)
+	return uint32(n), nil
 }
 
 // OpenMaybeGzipFile opens path and transparently decompresses gzip streams with

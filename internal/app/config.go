@@ -13,6 +13,7 @@ import (
 	"github.com/ioplane/georoute/internal/gobgp"
 	"github.com/ioplane/georoute/internal/iosxe"
 	"github.com/ioplane/georoute/internal/ipintel"
+	"github.com/ioplane/georoute/internal/provenance"
 	"github.com/ioplane/georoute/internal/ripe"
 	"github.com/ioplane/georoute/internal/telemetry"
 )
@@ -523,10 +524,15 @@ func (f *Flags) BGPToolsConfig() bgptools.Config {
 	}
 }
 
-// ValidateCountry checks that country is an ASCII two-letter ISO-3166 alpha-2 code.
+// ValidateCountry checks that country matches the two-letter ASCII alpha-2
+// format and rejects reserved synthetic ("OT") and unallocated ("ZZ") codes.
 func ValidateCountry(country string) error {
 	if !asciiCountryPattern.MatchString(country) {
 		return fmt.Errorf("%w: %q (must match ^[A-Za-z]{2}$)", ErrInvalidCountry, country)
+	}
+	if strings.EqualFold(country, provenance.SyntheticForeignCountry) ||
+		strings.EqualFold(country, provenance.UnallocatedCountry) {
+		return fmt.Errorf("%w: reserved country code %q is not routable", ErrInvalidCountry, country)
 	}
 
 	return nil

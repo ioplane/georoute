@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -77,6 +79,9 @@ func TestIPInfoRedirectAndRedaction(t *testing.T) {
 	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
 			t.Error("Authorization header leaked across redirect")
+		}
+		if r.Header.Get("Referer") != "" {
+			t.Error("Referer header leaked across redirect")
 		}
 		csvBody := "network,country,country_code,continent,continent_code,asn,as_name,as_domain\n" +
 			"192.0.2.0/25,Uzbekistan,UZ,Asia,AS,AS64496,Uztelecom JSC,uztelecom.uz\n" +
@@ -439,4 +444,259 @@ func buildSyntheticMRTTableDumpV2(p netip.Prefix, originASN uint32) []byte {
 	writeMRTRecord(mrtSubRIBIPv4Unicast, rib.Bytes())
 
 	return out.Bytes()
+}
+
+func TestFailClosedCountryAndASNParsing(t *testing.T) {
+	t.Parallel()
+
+	for _, badPair := range [][2]string{
+		{"OT", "UZ"},
+		{"ot", ""},
+		{"UZ", "OT"},
+		{"ZZ", "UZ"},
+		{"UZ", "ZZ"},
+	} {
+		if got, ok := EffectiveCountry(badPair[0], badPair[1]); ok {
+			t.Fatalf("EffectiveCountry(%q, %q) = (%q, true), want rejected", badPair[0], badPair[1], got)
+		}
+	}
+
+	for _, blank := range []string{"", "  ", "-"} {
+		asn, err := ParseASNOptional(blank)
+		if err != nil || asn != 0 {
+			t.Fatalf("ParseASNOptional(%q) = (%d, %v), want (0, nil)", blank, asn, err)
+		}
+	}
+	for _, badASN := range []string{"0", "AS0", "as0", "AS", "AS-64496", "AS64496x", "4294967296", "-5"} {
+		if asn, err := ParseASNOptional(badASN); !errors.Is(err, ErrFormat) {
+			t.Fatalf("ParseASNOptional(%q) = (%d, %v), want ErrFormat", badASN, asn, err)
+		}
+	}
+	if gapASN, err := ParseASNCatalogOptional("AS0"); err != nil || gapASN != 0 {
+		t.Fatalf("ParseASNCatalogOptional(AS0) = (%d, %v), want (0, nil)", gapASN, err)
+	}
+	if _, err := ParseASNCatalogOptional("AS_CORRUPT"); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseASNCatalogOptional(AS_CORRUPT) = %v, want ErrFormat", err)
+	}
+
+	// Malformed, short-row, duplicate-key, or AS0 origin ASNs in IPinfo CSV/JSONL must fail closed.
+	badCSV := "network,country_code,asn\n192.0.2.0/24,UZ,AS0\n"
+	if _, err := ParseIPInfoCSV(strings.NewReader(badCSV), "UZ"); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseIPInfoCSV with AS0 = %v, want ErrFormat", err)
+	}
+	shortCSV := "network,country_code,asn\n192.0.2.0/24,UZ\n"
+	if _, err := ParseIPInfoCSV(strings.NewReader(shortCSV), "UZ"); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseIPInfoCSV with truncated row = %v, want ErrFormat", err)
+	}
+	dupColCSV := "network,country_code,asn,asn\n192.0.2.0/24,UZ,AS0,\n"
+	if _, err := ParseIPInfoCSV(strings.NewReader(dupColCSV), "UZ"); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseIPInfoCSV with duplicate asn column = %v, want ErrFormat", err)
+	}
+	dupAliasCSV := "network,country_code,as_type,type\n192.0.2.0/24,UZ,vpn,isp\n"
+	if _, err := ParseIPInfoCSV(strings.NewReader(dupAliasCSV), "UZ"); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseIPInfoCSV with conflicting as_type/type aliases = %v, want ErrFormat", err)
+	}
+	badJSONL := `{"network":"192.0.2.0/24","country":"UZ","asn":"AS-INVALID"}` + "\n"
+	if _, err := ParseIPInfoJSONL(strings.NewReader(badJSONL), "UZ"); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseIPInfoJSONL with malformed ASN = %v, want ErrFormat", err)
+	}
+	dupKeyJSONL := `{"network":"192.0.2.0/24","country":"UZ","asn":"AS0","asn":""}` + "\n"
+	if _, err := ParseIPInfoJSONL(strings.NewReader(dupKeyJSONL), "UZ"); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseIPInfoJSONL duplicate asn key = %v, want ErrFormat", err)
+	}
+	if _, err := ParseASNCatalogJSON(strings.NewReader(`[{"asn":"AS-BAD","org":"Example"}]`)); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseASNCatalogJSON malformed ASN = %v, want ErrFormat", err)
+	}
+	if _, err := ParseASNCatalogJSON(strings.NewReader(`[{"asn":64496.000000000001,"org":"Example"}]`)); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseASNCatalogJSON fractional ASN = %v, want ErrFormat", err)
+	}
+	if _, err := ParseASNCatalogCSV(strings.NewReader("asn,org\nAS-BAD,Example\n")); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseASNCatalogCSV malformed ASN = %v, want ErrFormat", err)
+	}
+	shortCatCSV := "asn,country,provider_type,org,domain\nAS64496,UZ\n"
+	if _, err := ParseASNCatalogCSV(strings.NewReader(shortCatCSV)); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseASNCatalogCSV truncated row under header = %v, want ErrFormat", err)
+	}
+	// 5-column catalog rows with reserved "OT" or "-" country must keep 5-column org/provider layout.
+	for _, col2 := range []string{"OT", "-"} {
+		otCatSnap, err := ParseASNCatalogCSV(strings.NewReader("AS64496," + col2 + ",,Mullvad VPN,mullvad.example\n"))
+		if err != nil {
+			t.Fatalf("ParseASNCatalogCSV 5-column %q row failed: %v", col2, err)
+		}
+		if meta := otCatSnap.ASNs[64496]; meta.Country != "" || meta.Provider != provenance.ProviderVPN {
+			t.Fatalf("unexpected 5-column %q catalog meta: %+v", col2, meta)
+		}
+	}
+	// 4-column Stanford ASdb layout (including 2-letter ISP name under explicit header) must preserve Org.
+	asdbSnap, err := ParseASNCatalogCSV(
+		strings.NewReader("asn,org,category,subcategory\nAS64496,BT,Computer and Information Technology,ISP\n" +
+			"AS64497,Mullvad VPN,Computer and Information Technology,Other\n"),
+	)
+	if err != nil {
+		t.Fatalf("ParseASNCatalogCSV 4-column ASdb row failed: %v", err)
+	}
+	if meta := asdbSnap.ASNs[64496]; meta.Country != "" || meta.Org != "BT" {
+		t.Fatalf("unexpected 4-column 2-letter org ASdb meta: %+v", meta)
+	}
+	if meta := asdbSnap.ASNs[64497]; meta.Org != "Mullvad VPN" || meta.Provider != provenance.ProviderVPN {
+		t.Fatalf("unexpected 4-column ASdb meta: %+v", meta)
+	}
+}
+
+func TestFailClosedCIDRsTruncationAndIPLocateFallback(t *testing.T) {
+	t.Parallel()
+
+	for _, badNetblock := range []string{"192.0.2.5/24", "0.0.0.0/0", "::/0", "::ffff:192.0.2.0/120"} {
+		snap := NewSnapshot()
+		err := consumeIPInfoASNDetails(IPInfoASNDetails{
+			ASN:      "AS64496",
+			Country:  "UZ",
+			Prefixes: []IPInfoASNPrefix{{Netblock: badNetblock, Country: "UZ"}},
+		}, "UZ", true, snap)
+		if !errors.Is(err, ErrFormat) {
+			t.Fatalf("consumeIPInfoASNDetails(%q) = %v, want ErrFormat", badNetblock, err)
+		}
+	}
+
+	if err := ParseDBIPGeoCSV(strings.NewReader("0.0.0.0,255.255.255.255,UZ\n"), "UZ", NewSnapshot()); !errors.Is(err, ErrFormat) {
+		t.Fatalf("ParseDBIPGeoCSV /0 range = %v, want ErrFormat", err)
+	}
+	for _, badIP2Loc := range []string{
+		"0,4294967295,UZ,Uzbekistan\n",
+		"200,100,UZ,Uzbekistan\n",
+		"281478197936640,281473902969599,UZ,Uzbekistan\n",
+		"281473902969344,281470681743359,UZ,Uzbekistan\n",
+		"281470681743359,281470681743615,UZ,Uzbekistan\n",
+		"0,562949953421311,UZ,Uzbekistan\n",
+		"42540766411282592856903984951653826560,42540766411282592856903984951653826815,UZ,Uzbekistan\n" +
+			"16777216,4294967296,UZ,Uzbekistan\n",
+	} {
+		if err := ParseIP2LocationCSV(strings.NewReader(badIP2Loc), "UZ", false, NewSnapshot()); !errors.Is(err, ErrFormat) {
+			t.Fatalf("ParseIP2LocationCSV(%q) = %v, want ErrFormat", badIP2Loc, err)
+		}
+	}
+
+	// Verify Scanner + boundedReadVerifier exact boundary and +1 byte overflow in parseIPInfoJSONLWithLimit.
+	validLine := `{"network":"192.0.2.0/24","country":"UZ","asn":"AS64496"}` + "\n"
+	if _, err := parseIPInfoJSONLWithLimit(strings.NewReader(validLine), "UZ", int64(len(validLine))); err != nil {
+		t.Fatalf("parseIPInfoJSONLWithLimit exact boundary failed: %v", err)
+	}
+	if _, err := parseIPInfoJSONLWithLimit(strings.NewReader(validLine+" "), "UZ", int64(len(validLine))); !errors.Is(err, ErrFormat) {
+		t.Fatalf("parseIPInfoJSONLWithLimit +1 overflow = %v, want ErrFormat", err)
+	}
+	oversizedBGPKIT := bytes.Repeat([]byte(" "), (16<<20)+1)
+	if _, err := decodeBGPKITResponse(bytes.NewReader(oversizedBGPKIT), []string{"rrc00"}); !errors.Is(err, ErrDownload) {
+		t.Fatalf("decodeBGPKITResponse oversized = %v, want ErrDownload", err)
+	}
+
+	verifyIPLocateEntitlementFallback(t)
+	verifyReflectedSecretRedaction(t)
+}
+
+func verifyIPLocateEntitlementFallback(t *testing.T) {
+	t.Helper()
+
+	zipPayload := zipSingleCSV(t, "ip-to-country.csv",
+		"network,continent_code,country_code,country_name\n192.0.2.0/24,AS,UZ,Uzbekistan\n")
+	var fallbackHits atomic.Int32
+	fallbackSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		fallbackHits.Add(1)
+		_, _ = w.Write(zipPayload)
+	}))
+	t.Cleanup(fallbackSrv.Close)
+
+	var statusCode atomic.Int32
+	statusCode.Store(http.StatusInternalServerError)
+	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(int(statusCode.Load()))
+	}))
+	t.Cleanup(authSrv.Close)
+
+	cacheDir := t.TempDir()
+	fetcher := NewFetcher(cacheDir, "", 5*time.Second, false, true)
+	tok := mustToken(t, "iplocate_key_test")
+
+	// Pre-populate open cache key and ensure an authenticated non-fallback call does not reuse it.
+	_, cleanupOpen, err := openIPLocateReader(
+		t.Context(), fetcher, fallbackSrv.URL+"/open.zip", nil, false, "country.zip", time.Hour, "",
+	)
+	if err != nil {
+		t.Fatalf("openIPLocateReader unauth warm failed: %v", err)
+	}
+	cleanupOpen()
+	fallbackHits.Store(0)
+
+	// HTTP 500 must fail closed without falling back to the open archive or open cache key.
+	_, _, err = openIPLocateReader(
+		t.Context(), fetcher, authSrv.URL+"/country.zip", tok, true, "country.zip", time.Hour, fallbackSrv.URL+"/open.zip",
+	)
+	if err == nil || fallbackHits.Load() != 0 {
+		t.Fatalf("HTTP 500 triggered open fallback (hits=%d, err=%v)", fallbackHits.Load(), err)
+	}
+
+	// HTTP 401/403 entitlement denial must invoke fallbackURL.
+	statusCode.Store(http.StatusUnauthorized)
+	r, cleanup, err := openIPLocateReader(
+		t.Context(), fetcher, authSrv.URL+"/country.zip", tok, true, "country.zip", time.Hour, fallbackSrv.URL+"/open.zip",
+	)
+	if err != nil {
+		t.Fatalf("HTTP 401 did not resolve open fallback: %v", err)
+	}
+	cleanup()
+	_ = r
+}
+
+func verifyReflectedSecretRedaction(t *testing.T) {
+	t.Helper()
+
+	const reflectedSecret = "AbC+dEf/ipinfo_token_789=="
+	reflections := []string{
+		reflectedSecret,
+		"AbC%2BdEf%2Fipinfo_token_789%3D%3D",
+		"AbC%2bdEf%2fipinfo_token_789%3d%3d",
+		"AbC%2BdEf%2fipinfo_token_789%3d%3D",
+	}
+	tok := mustToken(t, reflectedSecret)
+	var reflectedVal atomic.Value
+	reflectedVal.Store(reflectedSecret)
+	var emptyBatch atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/batch" && emptyBatch.Load() {
+			_, _ = w.Write([]byte(`{}`))
+
+			return
+		}
+		val, _ := reflectedVal.Load().(string)
+		_, _ = w.Write([]byte(`{"asn":"` + val + `","country":"UZ","prefixes":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	fetcher := NewFetcher("", "", 5*time.Second, true, true)
+	for _, sample := range reflections {
+		reflectedVal.Store(sample)
+		_, err := FetchIPInfoASNBatch(t.Context(), fetcher, IPInfoASNBatchConfig{
+			Token:         tok,
+			APIBaseURL:    srv.URL,
+			TargetCountry: "UZ",
+			ASNs:          []uint32{64496},
+		})
+		if !errors.Is(err, ErrFormat) ||
+			strings.Contains(err.Error(), reflectedSecret) ||
+			strings.Contains(strings.ToLower(err.Error()), "abc%2bdef") {
+			t.Fatalf("expected ErrFormat with redacted secret (%q), got: %v", sample, err)
+		}
+	}
+
+	// Empty HTTP 200 {} on multi-ASN /batch endpoint must fail closed with ErrFormat.
+	emptyBatch.Store(true)
+	_, batchErr := FetchIPInfoASNBatch(t.Context(), fetcher, IPInfoASNBatchConfig{
+		Token:         tok,
+		APIBaseURL:    srv.URL,
+		TargetCountry: "UZ",
+		ASNs:          []uint32{64496, 64497},
+	})
+	if !errors.Is(batchErr, ErrFormat) {
+		t.Fatalf("expected ErrFormat on empty /batch JSON object, got: %v", batchErr)
+	}
 }

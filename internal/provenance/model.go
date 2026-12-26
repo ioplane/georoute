@@ -197,6 +197,27 @@ func (o Observation) Normalize() (Observation, error) {
 	return o, nil
 }
 
+const (
+	// SyntheticForeignCountry is the internal complement code used when
+	// non-target countries are collapsed prior to sweep-line resolution.
+	// External configurations and untrusted inputs must never use it as a target.
+	SyntheticForeignCountry = "OT"
+	// UnallocatedCountry marks unassigned or unknown RIR/GeoIP space.
+	UnallocatedCountry = "ZZ"
+)
+
+// ValidateTargetCountry normalizes and validates an operator target country,
+// rejecting reserved synthetic ("OT") and unallocated ("ZZ") codes.
+func ValidateTargetCountry(raw string) (string, error) {
+	trimmed := strings.ToUpper(strings.TrimSpace(raw))
+	if len(trimmed) != 2 || !isUpperASCII(trimmed[0]) || !isUpperASCII(trimmed[1]) ||
+		trimmed == UnallocatedCountry || trimmed == SyntheticForeignCountry {
+		return "", fmt.Errorf("%w: invalid target country code %q", ErrInvalidObservation, raw)
+	}
+
+	return trimmed, nil
+}
+
 func normalizeCountry(raw string, required bool) (string, error) {
 	trimmed := strings.ToUpper(strings.TrimSpace(raw))
 	if trimmed == "" {
@@ -206,7 +227,7 @@ func normalizeCountry(raw string, required bool) (string, error) {
 
 		return "", nil
 	}
-	if len(trimmed) != 2 || !isUpperASCII(trimmed[0]) || !isUpperASCII(trimmed[1]) || trimmed == "ZZ" {
+	if len(trimmed) != 2 || !isUpperASCII(trimmed[0]) || !isUpperASCII(trimmed[1]) || trimmed == UnallocatedCountry {
 		return "", fmt.Errorf("%w: invalid country code %q", ErrInvalidObservation, raw)
 	}
 

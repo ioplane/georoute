@@ -18,18 +18,21 @@ const (
 	metricLabelResult  = "result"
 	metricLabelSource  = "source"
 	metricLabelFamily  = "family"
+	metricLabelReason  = "reason"
 
-	metricRunsTotal   = "georoute_runs_total"
-	metricRunDuration = "georoute_run_duration_seconds"
+	metricRunsTotal        = "georoute_runs_total"
+	metricRunDuration      = "georoute_run_duration_seconds"
+	metricDegradedSrcTotal = "georoute_degraded_sources_total"
 )
 
 // Metrics owns every Prometheus collector exposed by georoute.
 type Metrics struct {
-	runsTotal           *prometheus.CounterVec
-	fetchesTotal        *prometheus.CounterVec
-	nftAppliesTotal     *prometheus.CounterVec
-	frrReloadsTotal     *prometheus.CounterVec
-	skippedOverlapTotal *prometheus.CounterVec
+	runsTotal            *prometheus.CounterVec
+	fetchesTotal         *prometheus.CounterVec
+	nftAppliesTotal      *prometheus.CounterVec
+	frrReloadsTotal      *prometheus.CounterVec
+	skippedOverlapTotal  *prometheus.CounterVec
+	degradedSourcesTotal *prometheus.CounterVec
 
 	prefixesCount   *prometheus.GaugeVec
 	lastSuccessUnix *prometheus.GaugeVec
@@ -67,6 +70,10 @@ func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 			Name: "georoute_skipped_overlap_total",
 			Help: "Refresh ticks dropped because the previous cycle was still running.",
 		}, []string{metricLabelCountry}),
+		degradedSourcesTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: metricDegradedSrcTotal,
+			Help: "Optional enrichment degradations tolerated without aborting the run.",
+		}, []string{metricLabelCountry, metricLabelSource, metricLabelReason}),
 		prefixesCount: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "georoute_prefixes",
 			Help: "Number of prefixes in the last aggregated set by family and source.",
@@ -83,7 +90,8 @@ func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 	m.initDurationHistograms()
 
 	for _, c := range []prometheus.Collector{
-		m.runsTotal, m.fetchesTotal, m.nftAppliesTotal, m.frrReloadsTotal, m.skippedOverlapTotal,
+		m.runsTotal, m.fetchesTotal, m.nftAppliesTotal, m.frrReloadsTotal,
+		m.skippedOverlapTotal, m.degradedSourcesTotal,
 		m.prefixesCount, m.lastSuccessUnix, m.cacheAge,
 		m.runDuration, m.fetchDuration, m.nftApplyDuration, m.frrReloadDuration,
 	} {
@@ -143,6 +151,11 @@ func (m *Metrics) ObserveFrrReload(result string, dur time.Duration) {
 // IncSkippedOverlap increments the dropped-tick overlap counter.
 func (m *Metrics) IncSkippedOverlap() {
 	m.skippedOverlapTotal.WithLabelValues(m.country).Inc()
+}
+
+// IncDegradedSource increments the degraded optional-enrichment counter.
+func (m *Metrics) IncDegradedSource(source, reason string) {
+	m.degradedSourcesTotal.WithLabelValues(m.country, source, reason).Inc()
 }
 
 // SetPrefixCount sets the current number of prefixes for a family and source.

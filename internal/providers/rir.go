@@ -166,7 +166,7 @@ func ParseRIRDelegated(r io.Reader, targetCountry string) (*Snapshot, error) {
 
 func consumeRIRRecord(parts []string, targetCountry string, snap *Snapshot) (bool, error) {
 	rawCC := strings.ToUpper(strings.TrimSpace(parts[1]))
-	if len(rawCC) != 2 || rawCC == "ZZ" {
+	if !IsExternalCountryCode(rawCC) {
 		return false, nil
 	}
 	recType := strings.ToLower(strings.TrimSpace(parts[2]))

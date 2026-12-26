@@ -352,7 +352,7 @@ func collectAllSources(
 	var extraBlocks []netip.Prefix
 	for _, name := range ordered {
 		pStart := time.Now()
-		sub, blocks, err := runSingleProvider(ctx, f, version, fetcher, name, combined)
+		sub, blocks, err := runSingleProvider(ctx, f, version, fetcher, name, combined, logger, m)
 		if m != nil {
 			res := telemetry.ResultSuccess
 			if err != nil {
@@ -419,6 +419,8 @@ func runSingleProvider(
 	fetcher *providers.Fetcher,
 	name string,
 	accumulated *providers.Snapshot,
+	logger *slog.Logger,
+	m *telemetry.Metrics,
 ) (*providers.Snapshot, []netip.Prefix, error) {
 	cc := strings.ToUpper(f.Country)
 	switch name {
@@ -443,7 +445,7 @@ func runSingleProvider(
 
 		return wrapProviderResult("bgptools", snap, err)
 	case providerIPIntel:
-		return ingestIPIntelProvider(ctx, f, cc)
+		return ingestIPIntelProvider(ctx, f, cc, logger, m)
 	default:
 		return nil, nil, fmt.Errorf("%w: unsupported provider %q", ErrMultiSource, name)
 	}
@@ -699,8 +701,10 @@ func ingestIPIntelProvider(
 	ctx context.Context,
 	f Flags,
 	cc string,
+	logger *slog.Logger,
+	m *telemetry.Metrics,
 ) (*providers.Snapshot, []netip.Prefix, error) {
-	records, blocks, asns, err := fetchIPIntelRecords(ctx, f, cc)
+	records, blocks, asns, err := fetchIPIntelRecords(ctx, f, cc, logger, m)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -733,6 +737,8 @@ func fetchIPIntelRecords(
 	ctx context.Context,
 	f Flags,
 	cc string,
+	logger *slog.Logger,
+	m *telemetry.Metrics,
 ) ([]ipintel.PrefixRecord, []netip.Prefix, []ipintel.ASNRecord, error) {
 	blockNames, err := ipintel.ParseBlocklistNames(f.IPIntelBlocklists)
 	if err != nil {
@@ -774,12 +780,46 @@ func fetchIPIntelRecords(
 		}
 		blocks = append(blocks, bl...)
 	}
-	asns, asnErr := client.FetchASNs(ctx)
-	if asnErr != nil {
-		asns = nil
+	asns, err := fetchIPIntelASNs(ctx, client, f, logger, m)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 
 	return records, blocks, asns, nil
+}
+
+func fetchIPIntelASNs(
+	ctx context.Context,
+	client *ipintel.Client,
+	f Flags,
+	logger *slog.Logger,
+	m *telemetry.Metrics,
+) ([]ipintel.ASNRecord, error) {
+	asns, asnErr := client.FetchASNs(ctx)
+	if asnErr != nil {
+		if ctx.Err() != nil || requiresASNClassification(f) {
+			return nil, fmt.Errorf("fetch ipintel ASNs: %w", asnErr)
+		}
+		if m != nil {
+			m.IncDegradedSource(providerIPIntel, "asns_unavailable")
+		}
+		if logger != nil {
+			logger.Warn("ipintel /v1/asns enrichment unavailable; continuing without ASN org metadata",
+				slog.String("error", asnErr.Error()))
+		}
+
+		// fail-silent-ok: optional /v1/asns org metadata when provider-type policy and exclusions are disabled
+		return nil, nil
+	}
+	if len(asns) == 0 && requiresASNClassification(f) {
+		return nil, fmt.Errorf("%w: empty ipintel /v1/asns catalog with provider policy/filter active", ErrMultiSource)
+	}
+
+	return asns, nil
+}
+
+func requiresASNClassification(f Flags) bool {
+	return f.Multi.PolicyByProvider || strings.TrimSpace(f.Multi.ExcludeProviderTypes) != ""
 }
 
 func appendOperatorExtrasAndBlocklists(

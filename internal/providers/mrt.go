@@ -154,6 +154,8 @@ func DiscoverBGPKITRIBs(
 }
 
 func decodeBGPKITResponse(r io.Reader, wantCollectors []string) ([]string, error) {
+	const bgpkitMaxResponseBytes = 16 << 20
+
 	var payload struct {
 		Data []struct {
 			CollectorID string `json:"collector_id"`
@@ -161,9 +163,12 @@ func decodeBGPKITResponse(r io.Reader, wantCollectors []string) ([]string, error
 			URL         string `json:"url"`
 		} `json:"data"`
 	}
-	raw, err := io.ReadAll(io.LimitReader(r, 16<<20))
+	raw, err := io.ReadAll(io.LimitReader(r, bgpkitMaxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("%w: read BGPKIT response: %w", ErrDownload, err)
+	}
+	if len(raw) > bgpkitMaxResponseBytes {
+		return nil, fmt.Errorf("%w: BGPKIT response exceeds %d bytes", ErrDownload, bgpkitMaxResponseBytes)
 	}
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("%w: decode BGPKIT JSON: %w", ErrFormat, err)

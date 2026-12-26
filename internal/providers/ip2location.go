@@ -61,12 +61,12 @@ func FetchIP2Location(ctx context.Context, fetcher *Fetcher, cfg IP2LocationConf
 	if dbSpec != "" {
 		r, cleanup, err := openIP2LocationSource(ctx, fetcher, baseURL, dbSpec, cfg.Token, "ip2location-db.zip", ttl)
 		if err != nil {
-			return nil, err
+			return nil, redactProviderError(err, cfg.Token)
 		}
 		parseErr := ParseIP2LocationCSV(r, cfg.TargetCountry, false, snap)
 		cleanup()
 		if parseErr != nil {
-			return nil, parseErr
+			return nil, redactProviderError(parseErr, cfg.Token)
 		}
 	}
 
@@ -74,12 +74,12 @@ func FetchIP2Location(ctx context.Context, fetcher *Fetcher, cfg IP2LocationConf
 	if pxSpec != "" {
 		r, cleanup, err := openIP2LocationSource(ctx, fetcher, baseURL, pxSpec, cfg.Token, "ip2proxy-px.zip", ttl)
 		if err != nil {
-			return nil, err
+			return nil, redactProviderError(err, cfg.Token)
 		}
 		parseErr := ParseIP2LocationCSV(r, cfg.TargetCountry, true, snap)
 		cleanup()
 		if parseErr != nil {
-			return nil, parseErr
+			return nil, redactProviderError(parseErr, cfg.Token)
 		}
 	}
 
@@ -214,9 +214,12 @@ func appendIP2LocationRow(
 		return err
 	}
 	ps := provenance.RangeToCIDRs(startAddr, endAddr)
+	if len(ps) == 0 {
+		return fmt.Errorf("%w: empty ip2location range %q..%q", ErrFormat, rawStart, rawEnd)
+	}
 	for _, p := range ps {
 		if p.Bits() == 0 {
-			continue
+			return fmt.Errorf("%w: default route range forbidden", ErrFormat)
 		}
 		if isProxyFeed {
 			snap.Observations = append(snap.Observations, provenance.Observation{
@@ -262,19 +265,46 @@ func decodeIP2LocationRange(rawStart, rawEnd string, seenIPv6 *bool) (netip.Addr
 }
 
 func mapIP2LocationAddrs(sHi, sLo, eHi, eLo uint64, isIPv6Stream bool) (netip.Addr, netip.Addr, bool, error) {
+	if u128Greater(sHi, sLo, eHi, eLo) {
+		return netip.Addr{}, netip.Addr{}, false, fmt.Errorf("%w: inverted ip2location range", ErrFormat)
+	}
 	// Unmap ::ffff:0:0/96 (281470681743360..281474976710655) embedded in *IPV6.CSV files.
-	if sHi == ipv4MappedPrefixHi && eHi == ipv4MappedPrefixHi &&
-		sLo >= ipv4MappedMinLo && eLo <= ipv4MappedMaxLo {
+	if overlapsIPv4MappedBlock(sHi, sLo, eHi, eLo) {
+		if !isIPv4MappedU128(sHi, sLo) || !isIPv4MappedU128(eHi, eLo) {
+			return netip.Addr{}, netip.Addr{}, false, fmt.Errorf(
+				"%w: ip2location range spans ::ffff:0:0/96 boundary",
+				ErrFormat,
+			)
+		}
+
 		return u64ToIPv4(sLo - ipv4MappedMinLo), u64ToIPv4(eLo - ipv4MappedMinLo), true, nil
 	}
 	if !isIPv6Stream && sHi == 0 && eHi == 0 && eLo <= maxIPv4U64 {
 		return u64ToIPv4(sLo), u64ToIPv4(eLo), true, nil
 	}
 	if sHi == 0 && eHi == 0 && eLo < ipv4MappedMinLo {
-		return netip.Addr{}, netip.Addr{}, false, nil
+		return netip.Addr{}, netip.Addr{}, false, fmt.Errorf(
+			"%w: deprecated ::/96 IPv4-compatible range in IPv6 stream",
+			ErrFormat,
+		)
 	}
 
 	return u128PairToIPv6(sHi, sLo), u128PairToIPv6(eHi, eLo), true, nil
+}
+
+func u128Greater(aHi, aLo, bHi, bLo uint64) bool {
+	return aHi > bHi || (aHi == bHi && aLo > bLo)
+}
+
+func overlapsIPv4MappedBlock(sHi, sLo, eHi, eLo uint64) bool {
+	startsAtOrBeforeMax := sHi == ipv4MappedPrefixHi && sLo <= ipv4MappedMaxLo
+	endsAtOrAfterMin := eHi > ipv4MappedPrefixHi || eLo >= ipv4MappedMinLo
+
+	return startsAtOrBeforeMax && endsAtOrAfterMin
+}
+
+func isIPv4MappedU128(hi, lo uint64) bool {
+	return hi == ipv4MappedPrefixHi && lo >= ipv4MappedMinLo && lo <= ipv4MappedMaxLo
 }
 
 func u64ToIPv4(v uint64) netip.Addr {
