@@ -18,19 +18,38 @@ concurrency:
 jobs:
   quality:
     name: Lint, Policy, Vuln & Race Tests
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Set up Go 1.27.5
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
           check-latest: false
+          cache: false
+
+      - name: Restore colocated Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ hashFiles('go.mod', 'go.sum') }}
+          restore-keys: |
+            go-mod-${{ runner.os }}-
+
+      - name: Restore colocated Go fuzz corpus cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/go-build/fuzz
+          key: go-fuzz-${{ runner.os }}-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            go-fuzz-${{ runner.os }}-${{ github.ref_name }}-
+            go-fuzz-${{ runner.os }}-
 
       - name: Verify go.mod and go.sum tidiness
         run: go mod verify
@@ -39,6 +58,9 @@ jobs:
         env:
           GEOROUTE_PR_BODY: ${{ github.event.pull_request.body }}
         run: go run ./cmd/repoquality
+
+      - name: Validate GitHub Actions workflow schemas and expression contexts
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
       - name: Run go vet
         run: go vet ./...
@@ -53,6 +75,8 @@ jobs:
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Run unit tests with race detector and goleak
+        env:
+          BLACKSMITH_GOCACHEPROG_DISABLE_TEST_SHARING: "1"
         run: go test -race -shuffle=on -covermode=atomic ./...
 
       - name: Smoke-test CIDR set difference fuzz target
@@ -104,11 +128,13 @@ jobs:
 
   goreleaser-check:
     name: GoReleaser Configuration Check
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Validate .goreleaser.yml v2 schema
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0

@@ -201,3 +201,33 @@ func TestDeterministicUUIDValidation(t *testing.T) {
 		t.Fatalf("valid digest: got %q err=%v", got, err)
 	}
 }
+
+func TestCleanBuildkitdConfigs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+
+	for _, name := range []string{"buildkitd.toml", "docker-container-buildkitd.toml"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("[worker.oci]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cleanBuildkitdConfigs(dir); err != nil {
+		t.Fatalf("cleanBuildkitdConfigs failed: %v", err)
+	}
+	for _, name := range []string{"buildkitd.toml", "docker-container-buildkitd.toml"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed, stat err=%v", name, err)
+		}
+	}
+	if err := cleanBuildkitdConfigs(dir); err != nil {
+		t.Fatalf("idempotent cleanBuildkitdConfigs failed: %v", err)
+	}
+
+	blockedDir := filepath.Join(dir, "buildkitd.toml")
+	if err := os.MkdirAll(filepath.Join(blockedDir, "nested"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanBuildkitdConfigs(dir); err == nil {
+		t.Fatal("expected error when buildkitd.toml is a non-empty directory")
+	}
+}

@@ -17,19 +17,21 @@ import (
 )
 
 const (
-	ruleNoEmptyGoWorkspace  = "no-empty-go-workspace"
-	ruleNoShellScript       = "no-shell-script"
-	ruleNoTrackerArtifact   = "no-tracker-artifact"
-	ruleNoAIArtifact        = "no-ai-artifact"
-	ruleNoAIAttribution     = "no-ai-attribution"
-	ruleNoAIMention         = "no-ai-mention"
-	ruleNoPrivateLeak       = "no-private-leak"
-	ruleNoUntaggedCodeFence = "no-untagged-code-fence"
-	ruleNoBrokenDocLink     = "no-broken-doc-link"
-	ruleBilingualDocParity  = "bilingual-doc-parity"
-	ruleWorkflowSHAPin      = "workflow-action-sha-pin"
-	ruleWorkflowSingleRun   = "workflow-single-command-run"
-	ruleWorkflowPermissions = "workflow-explicit-permissions"
+	ruleNoEmptyGoWorkspace       = "no-empty-go-workspace"
+	ruleNoShellScript            = "no-shell-script"
+	ruleNoTrackerArtifact        = "no-tracker-artifact"
+	ruleNoAIArtifact             = "no-ai-artifact"
+	ruleNoAIAttribution          = "no-ai-attribution"
+	ruleNoAIMention              = "no-ai-mention"
+	ruleNoPrivateLeak            = "no-private-leak"
+	ruleNoUntaggedCodeFence      = "no-untagged-code-fence"
+	ruleNoBrokenDocLink          = "no-broken-doc-link"
+	ruleBilingualDocParity       = "bilingual-doc-parity"
+	ruleWorkflowSHAPin           = "workflow-action-sha-pin"
+	ruleWorkflowSingleRun        = "workflow-single-command-run"
+	ruleWorkflowPermissions      = "workflow-explicit-permissions"
+	ruleWorkflowBlacksmithRunner = "workflow-blacksmith-runner"
+	ruleWorkflowBlockYAML        = "workflow-block-yaml"
 
 	maxScannedFileBytes = 8 << 20
 	minSplitParts       = 2
@@ -126,6 +128,10 @@ func inspectTrackedFile(root, rel string, report *Report) error {
 	if ext == ".go" {
 		report.GoFiles++
 	}
+	isWorkflow := strings.HasPrefix(rel, ".github/workflows/") && (ext == ".yml" || ext == ".yaml")
+	if isWorkflow {
+		report.Workflows++
+	}
 	if isBinaryAssetPath(rel) {
 		return nil
 	}
@@ -136,6 +142,15 @@ func inspectTrackedFile(root, rel string, report *Report) error {
 		return fmt.Errorf("read tracked file %s: %w", rel, err)
 	}
 	if len(raw) > maxScannedFileBytes || bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+		if isWorkflow {
+			report.Diagnostics = append(report.Diagnostics, Diagnostic{
+				Path:    rel,
+				Line:    1,
+				Rule:    ruleWorkflowBlockYAML,
+				Message: "workflow YAML must be valid UTF-8 without NUL bytes and within size bounds",
+			})
+		}
+
 		return nil
 	}
 	content := string(raw)
@@ -145,8 +160,7 @@ func inspectTrackedFile(root, rel string, report *Report) error {
 		report.MarkdownDocs++
 		report.Diagnostics = append(report.Diagnostics, CheckMarkdown(root, rel, content)...)
 	}
-	if strings.HasPrefix(rel, ".github/workflows/") && (ext == ".yml" || ext == ".yaml") {
-		report.Workflows++
+	if isWorkflow {
 		report.Diagnostics = append(report.Diagnostics, CheckWorkflowYAML(rel, content)...)
 	}
 

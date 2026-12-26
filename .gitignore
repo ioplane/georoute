@@ -1,5 +1,6 @@
 # Build artifacts
 /georoute
+/georoute-linux-amd64
 /dist/
 /build/
 *.exe
@@ -38,3 +39,4 @@ Thumbs.db
 # Runtime/generated controller output
 .cache/
 artifacts/
+*buildkitd.toml

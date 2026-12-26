@@ -796,8 +796,15 @@ func fetchIPIntelASNs(
 	m *telemetry.Metrics,
 ) ([]ipintel.ASNRecord, error) {
 	asns, asnErr := client.FetchASNs(ctx)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if asnErr != nil && !errors.Is(asnErr, ctxErr) {
+			return nil, fmt.Errorf("fetch ipintel ASNs: %w", errors.Join(ctxErr, asnErr))
+		}
+
+		return nil, fmt.Errorf("fetch ipintel ASNs: %w", ctxErr)
+	}
 	if asnErr != nil {
-		if ctx.Err() != nil || requiresASNClassification(f) {
+		if requiresASNClassification(f) {
 			return nil, fmt.Errorf("fetch ipintel ASNs: %w", asnErr)
 		}
 		if m != nil {

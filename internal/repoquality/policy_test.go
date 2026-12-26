@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"go.uber.org/goleak"
@@ -151,7 +152,7 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test
@@ -172,8 +173,265 @@ jobs:
           echo multi
 `
 	got := CheckWorkflowYAML(".github/workflows/bad.yml", invalid)
-	if len(got) != 4 {
-		t.Fatalf("expected 4 workflow diagnostics (permissions, floating tag, &&, multiline), got %v", got)
+	if len(got) != 5 {
+		t.Fatalf("expected 5 workflow diagnostics (permissions, runner, floating tag, &&, multiline), got %v", got)
+	}
+	if got[0].Rule != ruleWorkflowBlacksmithRunner || got[0].Line != 4 {
+		t.Fatalf("expected first diagnostic to be %s at line 4, got %+v", ruleWorkflowBlacksmithRunner, got[0])
+	}
+
+	for _, badRunner := range []string{"", "blacksmith-invalid", "macos-latest"} {
+		badRunnerYAML := "name: BadRunner\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: " + badRunner + "\n"
+		diags := CheckWorkflowYAML(".github/workflows/runner.yml", badRunnerYAML)
+		if len(diags) != 1 || diags[0].Rule != ruleWorkflowBlacksmithRunner || diags[0].Line != 6 {
+			t.Fatalf("runner %q: expected 1 %s diagnostic at line 6, got %+v",
+				badRunner, ruleWorkflowBlacksmithRunner, diags)
+		}
+	}
+
+	bypassCases := []struct {
+		name      string
+		yaml      string
+		wantRule  string
+		wantLine  int
+		wantCount int
+	}{
+		{
+			name:     "double-quoted runs-on key",
+			yaml:     "name: Q\npermissions:\n  contents: read\njobs:\n  t:\n    \"runs-on\": ubuntu-latest\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 6,
+		},
+		{
+			name:     "single-quoted runs-on key",
+			yaml:     "name: Q\npermissions:\n  contents: read\njobs:\n  t:\n    'runs-on': 'ubuntu-latest'\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 6,
+		},
+		{
+			name:     "hex-escaped runs-on key",
+			yaml:     "name: Q\npermissions:\n  contents: read\njobs:\n  t:\n    \"runs\\x2don\": ubuntu-latest\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 6,
+		},
+		{
+			name:     "space before colon runs-on key",
+			yaml:     "name: Q\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on : ubuntu-latest\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 6,
+		},
+		{
+			name:     "missing runs-on on job",
+			yaml:     "name: Missing\npermissions:\n  contents: read\njobs:\n  t:\n    steps:\n      - run: go test ./...\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 5,
+		},
+		{
+			name:     "inline flow mapping on job",
+			yaml:     "name: FlowJob\npermissions:\n  contents: read\njobs:\n  t: { \"runs-on\": ubuntu-latest }\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 5,
+		},
+		{
+			name:     "flow sequence on runs-on",
+			yaml:     "name: FlowSeq\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: [ubuntu-latest]\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 6,
+		},
+		{
+			name:     "duplicate runs-on key in job",
+			yaml:     "name: Dup\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    \"runs-on\": blacksmith-4vcpu-ubuntu-2404\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 7,
+		},
+		{
+			name:     "quoted uses and run keys",
+			yaml:     "name: QuotedStep\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - \"uses\": actions/checkout@v4\n",
+			wantRule: ruleWorkflowSHAPin,
+			wantLine: 8,
+		},
+		{
+			name:     "inline flow mapping on step",
+			yaml:     "name: FlowStep\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - { uses: actions/checkout@v4 }\n",
+			wantRule: ruleWorkflowBlockYAML,
+			wantLine: 8,
+		},
+		{
+			name:     "yaml tag hiding flow sequence on steps",
+			yaml:     "name: TagSeq\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps: !!seq [{uses: actions/checkout@v4}]\n",
+			wantRule: ruleWorkflowBlockYAML,
+			wantLine: 7,
+		},
+		{
+			name:     "top-level runs-on outside jobs",
+			yaml:     "name: TopRunsOn\nruns-on: blacksmith-4vcpu-ubuntu-2404\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 2,
+		},
+		{
+			name:     "nested runs-on inside steps",
+			yaml:     "name: StepRunsOn\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - name: x\n        runs-on: blacksmith-4vcpu-ubuntu-2404\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 9,
+		},
+		{
+			name:     "backspace escape in runs-on value",
+			yaml:     "name: BadEsc\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: \"\\blacksmith-4vcpu-ubuntu-2404\"\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 6,
+		},
+		{
+			name:      "unsupported escape in runs-on value",
+			yaml:      "name: UnknownEsc\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: \"\\zblacksmith-4vcpu-ubuntu-2404\"\n",
+			wantRule:  ruleWorkflowBlockYAML,
+			wantLine:  6,
+			wantCount: 2,
+		},
+		{
+			name:     "multiline plain scalar continuation on run",
+			yaml:     "name: FoldRun\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - run: go test ./...\n          && echo pwned\n",
+			wantRule: ruleWorkflowBlockYAML,
+			wantLine: 9,
+		},
+		{
+			name:     "multiline plain scalar continuation starting with hyphen",
+			yaml:     "name: DashFold\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - run: echo first\n          - second; echo third\n",
+			wantRule: ruleWorkflowBlockYAML,
+			wantLine: 9,
+		},
+		{
+			name:      "signed hex escape in runs-on value",
+			yaml:      "name: SignedHex\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: \"\\u+062lacksmith-4vcpu-ubuntu-2404\"\n",
+			wantRule:  ruleWorkflowBlockYAML,
+			wantLine:  6,
+			wantCount: 2,
+		},
+		{
+			name:     "decoded newline inside double-quoted run step",
+			yaml:     "name: QuotedLF\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - run: \"echo first\\necho second\"\n",
+			wantRule: ruleWorkflowSingleRun,
+			wantLine: 8,
+		},
+		{
+			name:     "github expression injection inside run step",
+			yaml:     "name: ExprRun\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - run: echo ${{ github.event.head_commit.message }}\n",
+			wantRule: ruleWorkflowSingleRun,
+			wantLine: 8,
+		},
+		{
+			name:      "bare CR after comment smuggling runner override",
+			yaml:      "name: BareCR\npermissions:\n  contents: read\njobs:\n  t:\n    # comment\r    runs-on: ubuntu-latest\n",
+			wantRule:  ruleWorkflowBlockYAML,
+			wantLine:  1,
+			wantCount: 2,
+		},
+		{
+			name:      "NUL byte after comment smuggling runner override",
+			yaml:      "name: NulSep\npermissions:\n  contents: read\njobs:\n  t:\n    # comment\x00    runs-on: ubuntu-latest\n",
+			wantRule:  ruleWorkflowBlockYAML,
+			wantLine:  1,
+			wantCount: 2,
+		},
+		{
+			name:      "BOM after comment smuggling runner override",
+			yaml:      "name: BomSep\npermissions:\n  contents: read\njobs:\n  t:\n    # comment\ufeff    runs-on: ubuntu-latest\n",
+			wantRule:  ruleWorkflowBlockYAML,
+			wantLine:  1,
+			wantCount: 2,
+		},
+		{
+			name:      "NEL U+0085 after comment smuggling runner override",
+			yaml:      "name: NelSep\npermissions:\n  contents: read\njobs:\n  t:\n    # comment\u0085    runs-on: ubuntu-latest\n",
+			wantRule:  ruleWorkflowBlockYAML,
+			wantLine:  1,
+			wantCount: 2,
+		},
+		{
+			name:      "LS U+2028 after comment smuggling runner override",
+			yaml:      "name: LsSep\npermissions:\n  contents: read\njobs:\n  t:\n    # comment\u2028    runs-on: ubuntu-latest\n",
+			wantRule:  ruleWorkflowBlockYAML,
+			wantLine:  1,
+			wantCount: 2,
+		},
+		{
+			name:      "PS U+2029 after comment smuggling runner override",
+			yaml:      "name: PsSep\npermissions:\n  contents: read\njobs:\n  t:\n    # comment\u2029    runs-on: ubuntu-latest\n",
+			wantRule:  ruleWorkflowBlockYAML,
+			wantLine:  1,
+			wantCount: 2,
+		},
+		{
+			name:     "trailing token after quoted list item",
+			yaml:     "name: ListTrail\non:\n  push:\n    tags:\n      - \"v*\" trailing\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n",
+			wantRule: ruleWorkflowBlockYAML,
+			wantLine: 5,
+		},
+		{
+			name:     "trailing literal NBSP after quoted list item",
+			yaml:     "name: ListNBSP\non:\n  push:\n    tags:\n      - \"v*\"\u00a0\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n",
+			wantRule: ruleWorkflowBlockYAML,
+			wantLine: 5,
+		},
+		{
+			name:     "leading literal NBSP before quoted list item",
+			yaml:     "name: LeadListNBSP\non:\n  push:\n    tags:\n      - \u00a0\"v*\"\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n",
+			wantRule: ruleWorkflowBlockYAML,
+			wantLine: 5,
+		},
+		{
+			name:     "vertical tab control character in local uses target",
+			yaml:     "name: VTUses\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - uses: \"./local\\u000baction\"\n",
+			wantRule: ruleWorkflowSHAPin,
+			wantLine: 8,
+		},
+		{
+			name:     "nbsp whitespace character in local uses target",
+			yaml:     "name: NBSPUses\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - uses: \"./local\\u00a0action\"\n",
+			wantRule: ruleWorkflowSHAPin,
+			wantLine: 8,
+		},
+		{
+			name:     "leading literal NBSP on unquoted local uses target",
+			yaml:     "name: LeadNBSPUses\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - uses: \u00a0./local-action\n",
+			wantRule: ruleWorkflowSHAPin,
+			wantLine: 8,
+		},
+		{
+			name:     "trailing literal NBSP on unquoted local uses target",
+			yaml:     "name: TrailNBSPUses\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - uses: ./local-action\u00a0\n",
+			wantRule: ruleWorkflowSHAPin,
+			wantLine: 8,
+		},
+		{
+			name:     "trailing literal NBSP on unquoted runs-on value",
+			yaml:     "name: TrailNBSPRunner\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\u00a0\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 6,
+		},
+		{
+			name:     "leading literal NBSP on unquoted runs-on value",
+			yaml:     "name: LeadNBSPRunner\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: \u00a0blacksmith-4vcpu-ubuntu-2404\n",
+			wantRule: ruleWorkflowBlacksmithRunner,
+			wantLine: 6,
+		},
+	}
+	for _, tc := range bypassCases {
+		wantCount := tc.wantCount
+		if wantCount == 0 {
+			wantCount = 1
+		}
+		diags := CheckWorkflowYAML(".github/workflows/bypass.yml", tc.yaml)
+		if len(diags) != wantCount || diags[0].Rule != tc.wantRule || diags[0].Line != tc.wantLine {
+			t.Fatalf("%s: expected %d diagnostic(s) starting with %s at line %d, got %+v",
+				tc.name, wantCount, tc.wantRule, tc.wantLine, diags)
+		}
+		if strings.Contains(tc.name, "after comment smuggling runner override") {
+			if diags[1].Rule != ruleWorkflowBlacksmithRunner ||
+				diags[1].Line != 7 ||
+				!strings.Contains(diags[1].Message, "ubuntu-latest") {
+				t.Fatalf("%s: expected second diagnostic to catch smuggled ubuntu-latest at line 7, got %+v", tc.name, diags[1])
+			}
+		}
 	}
 }
 
@@ -213,7 +471,7 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	writeRepoFile("cmd/georoute/main.go", "package main\n\nfunc main() {}\n")
 	writeRepoFile("docs/en/index.md", "# Docs\n\n```text\nok\n```\n")
 	writeRepoFile("docs/ru/index.md", "# Документация\n\n```text\nok\n```\n")
-	writeRepoFile(".github/workflows/ci.yml", "name: CI\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n      - run: go test ./...\n")
+	writeRepoFile(".github/workflows/ci.yml", "name: CI\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n      - run: go test ./...\n")
 	runGit("add", ".")
 	runGit("commit", "-m", "chore: initial clean repository")
 	runGit("checkout", "-b", "archive/unmerged")
@@ -242,6 +500,30 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	}
 	if len(report.Diagnostics) == 0 {
 		t.Fatal("quality gate accepted deliberately invalid fixture")
+	}
+
+	// Restore valid docs and prove NUL, invalid UTF-8, and oversize workflow YAMLs fail CheckRepository.
+	writeRepoFile("docs/en/index.md", "# Docs\n\n```text\nok\n```\n")
+	for _, badRaw := range []struct {
+		name    string
+		payload string
+	}{
+		{name: "NUL byte", payload: "name: CI\x00\njobs:\n  t:\n    runs-on: ubuntu-latest\n"},
+		{name: "invalid UTF-8", payload: "name: CI\xff\njobs:\n  t:\n    runs-on: ubuntu-latest\n"},
+		{name: "oversize >8MiB", payload: strings.Repeat("#", maxScannedFileBytes+1)},
+	} {
+		writeRepoFile(".github/workflows/ci.yml", badRaw.payload)
+		badReport, badErr := CheckRepository(context.Background(), Options{
+			Root:            dir,
+			CheckGitHistory: true,
+		})
+		if badErr != nil {
+			t.Fatalf("CheckRepository %s workflow error: %v", badRaw.name, badErr)
+		}
+		if len(badReport.Diagnostics) != 1 || badReport.Diagnostics[0].Rule != ruleWorkflowBlockYAML {
+			t.Fatalf("%s: expected workflow-block-yaml diagnostic, got %+v",
+				badRaw.name, badReport.Diagnostics)
+		}
 	}
 }
 

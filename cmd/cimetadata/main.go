@@ -183,9 +183,22 @@ func run(args []string, binary, epochEnv string) error {
 		}
 
 		return writeAtomicOutput(spdxPath, data)
+	case "clean-buildkitd":
+		return cleanBuildkitdConfigs(".")
 	default:
 		return fmt.Errorf("%w: %q", errUnknownType, args[0])
 	}
+}
+
+func cleanBuildkitdConfigs(dir string) error {
+	for _, name := range []string{"buildkitd.toml", "docker-container-buildkitd.toml"} {
+		target := filepath.Join(dir, name)
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove %s: %w", target, err)
+		}
+	}
+
+	return nil
 }
 
 func writeCmdOutput(path string, cmd *exec.Cmd) error {
