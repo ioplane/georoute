@@ -209,7 +209,7 @@ func checkGitHistory(ctx context.Context, root string) ([]Diagnostic, error) {
 		"git",
 		"-c", "safe.directory=*",
 		"-c", "core.fsmonitor=false",
-		"log", "--all", "--format=commit %H%nAuthor: %an <%ae>%nCommitter: %cn <%ce>%n%B%n---END---",
+		"log", "HEAD", "--tags", "--format=commit %H%nAuthor: %an <%ae>%nCommitter: %cn <%ce>%n%B%n---END---",
 	)
 	cmd.Dir = root
 	out, err := cmd.Output()

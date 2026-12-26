@@ -198,6 +198,9 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	writeRepoFile(".github/workflows/ci.yml", "name: CI\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n      - run: go test ./...\n")
 	runGit("add", ".")
 	runGit("commit", "-m", "chore: initial clean repository")
+	runGit("checkout", "-b", "archive/unmerged")
+	runGit("commit", "--allow-empty", "-m", "chore: side branch\n\nCo-Authored-By: Helper <noreply@example.com>")
+	runGit("checkout", "main")
 
 	report, err := CheckRepository(context.Background(), Options{
 		Root:            dir,
