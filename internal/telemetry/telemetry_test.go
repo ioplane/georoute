@@ -75,7 +75,8 @@ func TestMetricsAndHealthServer(t *testing.T) {
 
 	reg := prometheus.NewRegistry()
 	m := NewMetrics(reg, "ru")
-	m.ObserveRun(ResultSuccess, time.Second)
+	m.ObserveRun(ResultSuccess, 1250*time.Millisecond)
+	m.ObserveRun(ResultError, -500*time.Millisecond)
 	m.ObserveFetch("fresh", ResultSuccess, 200*time.Millisecond)
 	m.ObserveNftApply(ResultSuccess, 50*time.Millisecond)
 	m.ObserveFrrReload(ResultRolledBack, time.Second)
@@ -89,6 +90,7 @@ func TestMetricsAndHealthServer(t *testing.T) {
 	if v := testutil.ToFloat64(m.prefixesCount.WithLabelValues("ru", "v4", "merged")); v != 8626 {
 		t.Fatalf("prefixesCount = %v, want 8626", v)
 	}
+	assertRunDurationHistogram(t, reg)
 
 	dir := t.TempDir()
 	markerPath := filepath.Join(dir, "last-success-ru")
@@ -262,4 +264,71 @@ func newTestHealthServer(t *testing.T, lastSuccessPath string, maxAge time.Durat
 	t.Cleanup(hs.stopBackgroundLoop)
 
 	return hs
+}
+
+func assertRunDurationHistogram(t *testing.T, reg *prometheus.Registry) {
+	t.Helper()
+
+	wantBounds := []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300}
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("Gather: %v", err)
+	}
+	var foundSuccess, foundError bool
+	for _, fam := range families {
+		if fam.GetName() != metricRunDuration {
+			continue
+		}
+		for _, metric := range fam.GetMetric() {
+			var countryLabel, resultLabel string
+			for _, lp := range metric.GetLabel() {
+				switch lp.GetName() {
+				case metricLabelCountry:
+					countryLabel = lp.GetValue()
+				case metricLabelResult:
+					resultLabel = lp.GetValue()
+				}
+			}
+			if countryLabel != "ru" {
+				t.Fatalf("country label = %q, want ru", countryLabel)
+			}
+			hist := metric.GetHistogram()
+			if hist == nil || len(hist.GetBucket()) != len(wantBounds) {
+				t.Fatalf("unexpected histogram buckets on georoute_run_duration_seconds: %+v", hist)
+			}
+			for i, b := range hist.GetBucket() {
+				if b.GetUpperBound() != wantBounds[i] {
+					t.Fatalf("bucket[%d] upper bound = %v, want %v", i, b.GetUpperBound(), wantBounds[i])
+				}
+			}
+			verifyRunDurationSeries(t, resultLabel, hist, &foundSuccess, &foundError)
+		}
+	}
+	if !foundSuccess || !foundError {
+		t.Fatalf("missing georoute_run_duration_seconds series: success=%v error=%v", foundSuccess, foundError)
+	}
+}
+
+func verifyRunDurationSeries(
+	t *testing.T,
+	resultLabel string,
+	hist interface {
+		GetSampleCount() uint64
+		GetSampleSum() float64
+	},
+	foundSuccess, foundError *bool,
+) {
+	t.Helper()
+	switch resultLabel {
+	case ResultSuccess:
+		*foundSuccess = true
+		if hist.GetSampleCount() != 1 || hist.GetSampleSum() != 1.25 {
+			t.Fatalf("success runDuration count=%d sum=%v, want 1 and 1.25", hist.GetSampleCount(), hist.GetSampleSum())
+		}
+	case ResultError:
+		*foundError = true
+		if hist.GetSampleCount() != 1 || hist.GetSampleSum() != 0 {
+			t.Fatalf("clamped negative runDuration count=%d sum=%v, want 1 and 0", hist.GetSampleCount(), hist.GetSampleSum())
+		}
+	}
 }

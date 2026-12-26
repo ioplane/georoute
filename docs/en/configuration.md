@@ -144,6 +144,6 @@ When `--http-addr` is set, `/metrics` exports:
 - `georoute_skipped_overlap_total{country}`
 - `georoute_prefixes{country, family, source}` (`ripe` | `ipintel` | `extras` | `merged`)
 - `georoute_last_success_unixtime{country}` and `georoute_cache_age_seconds{country}`
-- `georoute_fetch_duration_seconds`, `georoute_nft_apply_duration_seconds`, `georoute_frr_reload_duration_seconds`
+- histograms `georoute_run_duration_seconds{country, result}`, `georoute_fetch_duration_seconds`, `georoute_nft_apply_duration_seconds`, `georoute_frr_reload_duration_seconds`
 
 Exit codes: `0` on clean execution or verified artifact, `1` on runtime/validation/policy failure, `2` on CLI flag syntax error.

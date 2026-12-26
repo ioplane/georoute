@@ -56,19 +56,34 @@ jobs:
         run: go test -race -shuffle=on -covermode=atomic ./...
 
       - name: Smoke-test CIDR set difference fuzz target
-        run: go test -run=^$ -fuzz=FuzzDifferenceAndMinimalCover -fuzztime=5s ./internal/cover
+        run: go test -run=^$ -fuzz=^FuzzDifferenceAndMinimalCover$ -fuzztime=5s ./internal/cover
+
+      - name: Smoke-test CIDR idempotent aggregation fuzz target
+        run: go test -run=^$ -fuzz=^FuzzAggregateIdempotentAndMinimal$ -fuzztime=5s ./internal/cover
 
       - name: Smoke-test extras parser fuzz target
-        run: go test -run=^$ -fuzz=FuzzLoadExtras -fuzztime=5s ./internal/extras
+        run: go test -run=^$ -fuzz=^FuzzLoadExtras$ -fuzztime=5s ./internal/extras
 
       - name: Smoke-test RFC 8785 manifest fuzz target
-        run: go test -run=^$ -fuzz=FuzzManifestCanonicalRoundTrip -fuzztime=5s ./internal/manifest
+        run: go test -run=^$ -fuzz=^FuzzManifestCanonicalRoundTrip$ -fuzztime=5s ./internal/manifest
 
       - name: Smoke-test 128-bit provenance sweep-line fuzz target
-        run: go test -run=^$ -fuzz=FuzzProvenanceMergeAssociative -fuzztime=5s ./internal/provenance
+        run: go test -run=^$ -fuzz=^FuzzProvenanceMergeAssociative$ -fuzztime=5s ./internal/provenance
 
-      - name: Smoke-test IPinfo JSONL and MRT binary parser fuzz targets
-        run: go test -run=^$ -fuzz=FuzzParseIPInfoJSONL -fuzztime=5s ./internal/providers
+      - name: Smoke-test RPKI VRP JSON parser fuzz target
+        run: go test -run=^$ -fuzz=^FuzzParseVRPJSON$ -fuzztime=5s ./internal/provenance
+
+      - name: Smoke-test IPinfo JSONL parser fuzz target
+        run: go test -run=^$ -fuzz=^FuzzParseIPInfoJSONL$ -fuzztime=5s ./internal/providers
+
+      - name: Smoke-test MRT TABLE_DUMP_V2 binary parser fuzz target
+        run: go test -run=^$ -fuzz=^FuzzParseMRTTableDumpV2$ -fuzztime=5s ./internal/providers
+
+      - name: Smoke-test RIR delegated parser fuzz target
+        run: go test -run=^$ -fuzz=^FuzzParseRIRDelegated$ -fuzztime=5s ./internal/providers
+
+      - name: Smoke-test RFC 8805 geofeed CSV parser fuzz target
+        run: go test -run=^$ -fuzz=^FuzzParseGeofeedCSV$ -fuzztime=5s ./internal/providers
 
       - name: Build static Linux binary
         env:

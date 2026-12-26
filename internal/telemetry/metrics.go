@@ -19,7 +19,8 @@ const (
 	metricLabelSource  = "source"
 	metricLabelFamily  = "family"
 
-	metricRunsTotal = "georoute_runs_total"
+	metricRunsTotal   = "georoute_runs_total"
+	metricRunDuration = "georoute_run_duration_seconds"
 )
 
 // Metrics owns every Prometheus collector exposed by georoute.
@@ -34,6 +35,7 @@ type Metrics struct {
 	lastSuccessUnix *prometheus.GaugeVec
 	cacheAge        *prometheus.GaugeVec
 
+	runDuration       *prometheus.HistogramVec
 	fetchDuration     *prometheus.HistogramVec
 	nftApplyDuration  *prometheus.HistogramVec
 	frrReloadDuration *prometheus.HistogramVec
@@ -77,27 +79,13 @@ func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 			Name: "georoute_cache_age_seconds",
 			Help: "Age of the on-disk RIPE feed cache in seconds.",
 		}, []string{metricLabelCountry}),
-		fetchDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "georoute_fetch_duration_seconds",
-			Help:    "Duration of the prefix feed fetch (including retries and cache fallback).",
-			Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120},
-		}, []string{metricLabelCountry, metricLabelSource}),
-		nftApplyDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "georoute_nft_apply_duration_seconds",
-			Help:    "Duration of the nft set replacement.",
-			Buckets: []float64{0.01, 0.05, 0.1, 0.5, 1, 5, 30},
-		}, []string{metricLabelCountry}),
-		frrReloadDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
-			Name:    "georoute_frr_reload_duration_seconds",
-			Help:    "Duration of FRR reload or incremental vtysh invocation.",
-			Buckets: []float64{0.5, 1, 2, 5, 10, 30, 60, 120, 180},
-		}, []string{metricLabelCountry}),
 	}
+	m.initDurationHistograms()
 
 	for _, c := range []prometheus.Collector{
 		m.runsTotal, m.fetchesTotal, m.nftAppliesTotal, m.frrReloadsTotal, m.skippedOverlapTotal,
 		m.prefixesCount, m.lastSuccessUnix, m.cacheAge,
-		m.fetchDuration, m.nftApplyDuration, m.frrReloadDuration,
+		m.runDuration, m.fetchDuration, m.nftApplyDuration, m.frrReloadDuration,
 	} {
 		reg.MustRegister(c)
 	}
@@ -105,9 +93,33 @@ func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 	return m
 }
 
-// ObserveRun records a completed georoute run.
-func (m *Metrics) ObserveRun(result string, _ time.Duration) {
+func (m *Metrics) initDurationHistograms() {
+	m.runDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    metricRunDuration,
+		Help:    "End-to-end duration of a full georoute synchronization cycle in seconds by result.",
+		Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300},
+	}, []string{metricLabelCountry, metricLabelResult})
+	m.fetchDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "georoute_fetch_duration_seconds",
+		Help:    "Duration of the prefix feed fetch (including retries and cache fallback).",
+		Buckets: []float64{0.1, 0.5, 1, 2, 5, 10, 30, 60, 120},
+	}, []string{metricLabelCountry, metricLabelSource})
+	m.nftApplyDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "georoute_nft_apply_duration_seconds",
+		Help:    "Duration of the nft set replacement.",
+		Buckets: []float64{0.01, 0.05, 0.1, 0.5, 1, 5, 30},
+	}, []string{metricLabelCountry})
+	m.frrReloadDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "georoute_frr_reload_duration_seconds",
+		Help:    "Duration of FRR reload or incremental vtysh invocation.",
+		Buckets: []float64{0.5, 1, 2, 5, 10, 30, 60, 120, 180},
+	}, []string{metricLabelCountry})
+}
+
+// ObserveRun records a completed georoute run counter and its wall-clock duration in seconds.
+func (m *Metrics) ObserveRun(result string, dur time.Duration) {
 	m.runsTotal.WithLabelValues(m.country, result).Inc()
+	m.runDuration.WithLabelValues(m.country, result).Observe(max(0, dur.Seconds()))
 }
 
 // ObserveFetch records a prefix feed fetch attempt.

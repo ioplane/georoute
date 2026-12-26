@@ -144,6 +144,6 @@ status: "active"
 - `georoute_skipped_overlap_total{country}`
 - `georoute_prefixes{country, family, source}` (`ripe` | `ipintel` | `extras` | `merged`)
 - `georoute_last_success_unixtime{country}` и `georoute_cache_age_seconds{country}`
-- гистограммы `georoute_fetch_duration_seconds`, `georoute_nft_apply_duration_seconds`, `georoute_frr_reload_duration_seconds`
+- гистограммы `georoute_run_duration_seconds{country, result}`, `georoute_fetch_duration_seconds`, `georoute_nft_apply_duration_seconds`, `georoute_frr_reload_duration_seconds`
 
 Коды возврата: `0` — успешное выполнение, `1` — ошибка выполнения или валидации, `2` — синтаксическая ошибка флагов CLI.

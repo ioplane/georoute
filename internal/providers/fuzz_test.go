@@ -2,6 +2,7 @@ package providers
 
 import (
 	"bytes"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -47,11 +48,12 @@ func FuzzParseMRTTableDumpV2(f *testing.F) {
 		0, 0, 0, 1, // timestamp
 		0, 13, // TABLE_DUMP_V2
 		0, 1, // PEER_INDEX_TABLE
-		0, 0, 0, 7, // length 7
+		0, 0, 0, 8, // length 8 (RFC 6396 §4.3.1: 4B BGP ID + 2B view len + 2B peer count)
 		0, 0, 0, 0, // collector BGP ID
 		0, 0, // view name len
-		0, // peer count 0
+		0, 0, // peer count 0
 	})
+	f.Add(buildSyntheticMRTTableDumpV2(netip.MustParsePrefix("192.0.2.0/25"), 64496))
 
 	targetASNs := map[uint32]provenance.ProviderType{64496: provenance.ProviderISP}
 	f.Fuzz(func(t *testing.T, raw []byte) {
