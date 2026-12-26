@@ -54,17 +54,17 @@ func RunCLI(sigCtx context.Context, args []string, version string) int {
 	if envErr := ApplyEnv(fs); envErr != nil {
 		_, _ = fmt.Fprintln(os.Stderr, envErr) // fail-silent-ok: exits with failure
 
-		return 1
+		return 2
 	}
 	if handled, code := flags.HandleArtifacts(fs); handled {
 		return code
 	}
 
 	flags.ApplyDefaults()
-	if err := ValidateStartup(flags); err != nil {
+	if err := validateStartup(flags, fs); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
 
-		return 1
+		return 2
 	}
 
 	logger, err := telemetry.NewLogger(flags.LogFormat, flags.LogLevel, os.Stderr)
@@ -230,12 +230,21 @@ func Run(
 	logger *slog.Logger,
 	m *telemetry.Metrics,
 ) error {
+	// A daemon can encounter different symlinks on a later cycle.
+	if err := f.CheckArtifactPaths(); err != nil {
+		return err
+	}
 	if IsMultiSourceMode(f) {
 		return runMultiSource(ctx, f, version, logger, m)
 	}
 	if f.Source == SourceIPIntel {
 		return runIPIntel(ctx, f, logger, m)
 	}
+
+	return runRIPE(ctx, f, version, logger, m)
+}
+
+func runRIPE(ctx context.Context, f Flags, version string, logger *slog.Logger, m *telemetry.Metrics) error {
 	logger.Info("fetching RIPE Stat resources")
 
 	fetchStart := time.Now()
@@ -269,62 +278,94 @@ func Run(
 		slog.String("source", source.String()),
 		slog.Duration("duration", time.Since(fetchStart)))
 
-	v4Agg, v6Agg, extrasV4Count, extrasV6Count, err := buildRIPEAggregates(ctx, f, logger, raw.Data.Resources)
-	if err != nil {
-		return err
+	res := raw.Data.Resources
+	if err := ripe.ValidateResources(res); err != nil {
+		return fmt.Errorf("validate ripe resources: %w", err)
 	}
 
-	if m != nil {
-		m.SetPrefixCount("v4", "ripe", len(raw.Data.Resources.IPv4))
-		m.SetPrefixCount("v6", "ripe", len(raw.Data.Resources.IPv6))
-		m.SetPrefixCount("v4", "extras", extrasV4Count)
-		m.SetPrefixCount("v6", "extras", extrasV6Count)
-		m.SetPrefixCount("v4", "merged", len(v4Agg))
-		m.SetPrefixCount("v6", "merged", len(v6Agg))
-	}
-
-	return dispatchTarget(ctx, f, logger, m, v4Agg, v6Agg)
+	return runSingleSource(ctx, f, logger, m, sourceSnapshot{
+		v4:    ripe.ParsePrefixes(res.IPv4),
+		v6:    ripe.ParsePrefixes(res.IPv6),
+		rawV4: len(res.IPv4),
+		rawV6: len(res.IPv6),
+	})
 }
 
-func buildRIPEAggregates(
+type sourceSnapshot struct {
+	v4       []netip.Prefix
+	v6       []netip.Prefix
+	blocksV4 []netip.Prefix
+	blocksV6 []netip.Prefix
+	rawV4    int
+	rawV6    int
+}
+
+func runSingleSource(
 	ctx context.Context,
 	f Flags,
 	logger *slog.Logger,
-	res ripe.Resources,
-) ([]netip.Prefix, []netip.Prefix, int, int, error) {
-	if err := ripe.ValidateResources(res); err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("validate ripe resources: %w", err)
-	}
+	m *telemetry.Metrics,
+	snap sourceSnapshot,
+) error {
 	extrasV4, extrasV6, err := loadAndLogExtras(f, logger)
 	if err != nil {
-		return nil, nil, 0, 0, err
+		return err
 	}
-	v4Parsed := ripe.ParsePrefixes(res.IPv4)
-	v6Parsed := ripe.ParsePrefixes(res.IPv6)
-	candidates, err := bgptools.Extras(ctx, f.BGPToolsConfig(), v4Parsed, v6Parsed)
+	candidates, err := bgptools.Extras(ctx, f.BGPToolsConfig(), snap.v4, snap.v6)
 	if err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("bgp.tools: %w", err)
+		return fmt.Errorf("bgp.tools: %w", err)
 	}
-	extrasV4, extrasV6 = appendCandidates(extrasV4, extrasV6, candidates)
-	v4Agg := cover.Aggregate(append(v4Parsed, extrasV4...))
-	v6Agg := cover.Aggregate(append(v6Parsed, extrasV6...))
-	if err := cover.RejectZeroLength(v4Agg, "aggregated ripe v4"); err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("validate ripe v4: %w", err)
+	if f.BGPToolsMerge {
+		extrasV4, extrasV6 = appendCandidates(extrasV4, extrasV6, candidates)
 	}
-	if err := cover.RejectZeroLength(v6Agg, "aggregated ripe v6"); err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("validate ripe v6: %w", err)
-	}
-	if len(v4Agg)+len(v6Agg) == 0 {
-		return nil, nil, 0, 0, cover.ErrEmptyCover
-	}
-	if f.Target != TargetFRR && f.Target != TargetGoBGPFeed && len(v4Agg) == 0 {
-		return nil, nil, 0, 0, cover.ErrEmptyCover
-	}
-	logger.Info("aggregated",
-		slog.Int("v4_count", len(v4Agg)),
-		slog.Int("v6_count", len(v6Agg)))
 
-	return v4Agg, v6Agg, len(extrasV4), len(extrasV6), nil
+	v4, v6, err := aggregateSource(f.Source, snap, extrasV4, extrasV6)
+	if err != nil {
+		return err
+	}
+	if len(v4)+len(v6) == 0 || (f.Target != TargetFRR && f.Target != TargetGoBGPFeed && len(v4) == 0) {
+		return cover.ErrEmptyCover
+	}
+	logger.Info("aggregated", slog.Int("v4_count", len(v4)), slog.Int("v6_count", len(v6)))
+	if m != nil {
+		m.SetPrefixCount("v4", f.Source, snap.rawV4)
+		m.SetPrefixCount("v6", f.Source, snap.rawV6)
+		m.SetPrefixCount("v4", "extras", len(extrasV4))
+		m.SetPrefixCount("v6", "extras", len(extrasV6))
+		m.SetPrefixCount("v4", "merged", len(v4))
+		m.SetPrefixCount("v6", "merged", len(v6))
+	}
+	if err := dispatchTarget(ctx, f, logger, m, v4, v6); err != nil {
+		return err
+	}
+	if f.DryRun || f.BGPToolsOutput == "" {
+		return nil
+	}
+	if err := fsio.AtomicWrite(f.BGPToolsOutput, []byte(cover.RenderLines(candidates))); err != nil {
+		return fmt.Errorf("write bgptools output: %w", err)
+	}
+
+	return nil
+}
+
+func aggregateSource(
+	source string,
+	snap sourceSnapshot,
+	extrasV4, extrasV6 []netip.Prefix,
+) ([]netip.Prefix, []netip.Prefix, error) {
+	if source == SourceIPIntel {
+		return buildIPIntelAggregates(snap, extrasV4, extrasV6)
+	}
+	v4 := cover.Aggregate(append(snap.v4, extrasV4...))
+	v6 := cover.Aggregate(append(snap.v6, extrasV6...))
+	if err := cover.RejectZeroLength(v4, "aggregated ripe v4"); err != nil {
+		return nil, nil, fmt.Errorf("validate ripe v4: %w", err)
+	}
+	if err := cover.RejectZeroLength(v6, "aggregated ripe v6"); err != nil {
+		return nil, nil, fmt.Errorf("validate ripe v6: %w", err)
+	}
+
+	return v4, v6, nil
 }
 
 func appendCandidates(v4, v6, candidates []netip.Prefix) ([]netip.Prefix, []netip.Prefix) {

@@ -53,17 +53,16 @@ var (
 	ErrOptions = errors.New("require numeric ASNs, contact User-Agent, dedicated cache and output or merge")
 )
 
-// Config holds --bgptools-* runtime parameters and collision-checked paths.
+// Config holds --bgptools-* runtime parameters.
 type Config struct {
-	ASNs          string
-	UserAgent     string
-	CacheDir      string
-	OutputPath    string
-	ReservedPaths []string
-	HTTPTimeout   time.Duration
-	Merge         bool
-	DryRun        bool
-	AutoASNs      bool
+	ASNs        string
+	UserAgent   string
+	CacheDir    string
+	OutputPath  string
+	HTTPTimeout time.Duration
+	Merge       bool
+	DryRun      bool
+	AutoASNs    bool
 }
 
 // ParseASN parses a positive 32-bit decimal ASN string (with optional "AS" prefix).
@@ -79,8 +78,7 @@ func ParseASN(value string) (uint32, error) {
 	return uint32(n), nil
 }
 
-// Extras cross-checks ASNs against bgp.tools, optionally writes missing
-// candidate prefixes to cfg.OutputPath, and returns them when cfg.Merge is set.
+// Extras returns missing prefixes for the caller to merge or publish after validation.
 func Extras(ctx context.Context, cfg Config, v4, v6 []netip.Prefix) ([]netip.Prefix, error) {
 	if cfg.ASNs == "" && !cfg.Merge && cfg.OutputPath == "" && cfg.UserAgent == "" && cfg.CacheDir == "" {
 		return nil, nil
@@ -106,14 +104,6 @@ func Extras(ctx context.Context, cfg Config, v4, v6 []netip.Prefix) ([]netip.Pre
 		return nil, err
 	}
 	add, _ := cover.PrefixDiff(slices.Concat(v4, v6), table)
-	if cfg.OutputPath != "" && !cfg.DryRun {
-		if err := fsio.AtomicWrite(cfg.OutputPath, []byte(cover.RenderLines(add))); err != nil {
-			return nil, fmt.Errorf("write bgptools output: %w", err)
-		}
-	}
-	if !cfg.Merge {
-		return nil, nil
-	}
 
 	return add, nil
 }
@@ -440,9 +430,6 @@ func selectedASNs(cfg Config) (map[uint32]bool, error) {
 		cfg.ASNs == "" || len(cfg.ASNs) > maxASNListStrLen || cfg.HTTPTimeout < 0 {
 		return nil, ErrOptions
 	}
-	if err := checkOutputPathCollisions(cfg); err != nil {
-		return nil, err
-	}
 	want := make(map[uint32]bool)
 	for value := range strings.SplitSeq(cfg.ASNs, ",") {
 		n, parseErr := ParseASN(value)
@@ -453,22 +440,4 @@ func selectedASNs(cfg Config) (map[uint32]bool, error) {
 	}
 
 	return want, nil
-}
-
-func checkOutputPathCollisions(cfg Config) error {
-	if cfg.OutputPath == "" {
-		return nil
-	}
-	reserved := append([]string{
-		filepath.Join(cfg.CacheDir, "asns.csv"),
-		filepath.Join(cfg.CacheDir, "table.jsonl"),
-	}, cfg.ReservedPaths...)
-	cleanOut := filepath.Clean(cfg.OutputPath)
-	for _, path := range reserved {
-		if path != "" && filepath.Clean(path) == cleanOut {
-			return ErrOptions
-		}
-	}
-
-	return nil
 }

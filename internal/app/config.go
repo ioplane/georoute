@@ -268,7 +268,6 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 	fs.StringVar(&flags.NftBinary, "nft-binary", "", "path to nft binary (default /usr/sbin/nft)")
 	fs.StringVar(&flags.Target, "target", "", "prefix-loader target: frr|file|iosxe|gobgp-feed (default frr)")
 	RegisterFeedFlags(fs, flags)
-	fs.StringVar(&flags.TargetMode, "mode", "", "target mode: render|apply (default apply)")
 	fs.StringVar(&flags.TargetOutput, "target-output", "", "rendered target artifact path; '-' writes to stdout")
 	registerIOSXEFlags(fs, flags)
 	fs.DurationVar(&flags.RefreshInterval, "refresh-interval", 0,
@@ -278,7 +277,23 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 // RegisterFeedFlags binds GoBGP feed and offline artifact flags onto fs.
 func RegisterFeedFlags(fs *flag.FlagSet, f *Flags) {
 	f.RegisterArtifacts(fs)
-	fs.StringVar(&f.TargetMode, "target-mode", "", "alias for --mode")
+	var mode, alias string
+	bindMode := func(name, usage string, current, other *string) {
+		fs.Func(name, usage, func(value string) error {
+			if value == "" {
+				return fmt.Errorf("%w: empty --%s", ErrInvalidStartup, name)
+			}
+			if *other != "" && *other != value {
+				return fmt.Errorf("%w: --mode and --target-mode must agree", ErrInvalidStartup)
+			}
+			*current = value
+			f.TargetMode = value
+
+			return nil
+		})
+	}
+	bindMode("mode", "target mode: render|apply (default apply)", &mode, &alias)
+	bindMode("target-mode", "alias for --mode", &alias, &mode)
 	fs.StringVar(&f.GoBGPCommunity, "gobgp-community", "", "comma-separated standard BGP communities")
 	fs.StringVar(&f.GoBGPLocalPref, "gobgp-local-pref", "", "decimal uint32 local preference")
 	fs.StringVar(&f.GoBGPNextHop, "gobgp-next-hop", "", "IPv4 or IPv6 next hop")
@@ -512,15 +527,6 @@ func (f *Flags) BGPToolsConfig() bgptools.Config {
 		Merge:       f.BGPToolsMerge,
 		DryRun:      f.DryRun,
 		AutoASNs:    f.Multi.BGPToolsAutoCountryASNs,
-		ReservedPaths: []string{
-			f.FRRConf,
-			f.LockFile,
-			f.CacheFile,
-			f.LastSuccessFile,
-			f.ExtrasV4File,
-			f.ExtrasV6File,
-			f.TargetOutput,
-		},
 	}
 }
 
@@ -540,10 +546,14 @@ func ValidateCountry(country string) error {
 
 // ValidateStartup checks country, source, timeout, and target flag invariants before runtime starts.
 func ValidateStartup(f Flags) error {
+	return validateStartup(f, nil)
+}
+
+func validateStartup(f Flags, fs *flag.FlagSet) error {
 	if err := ValidateCountry(f.Country); err != nil {
 		return err
 	}
-	if err := validateSourceFlags(f); err != nil {
+	if err := validateSourceFlags(f, fs); err != nil {
 		return err
 	}
 	if err := validateTimingAndReloadFlags(f); err != nil {
@@ -552,13 +562,19 @@ func ValidateStartup(f Flags) error {
 
 	eff := f
 	eff.ApplyDefaults()
+	if err := eff.CheckArtifactPaths(); err != nil {
+		return err
+	}
 
 	return validateEffectiveTargetFlags(eff)
 }
 
-func validateSourceFlags(f Flags) error {
+func validateSourceFlags(f Flags, fs *flag.FlagSet) error {
 	if IsMultiSourceMode(f) {
 		return ValidateMultiSourceFlags(f)
+	}
+	if err := rejectMultiSourceGuards(f.Multi, fs); err != nil {
+		return err
 	}
 	switch f.Source {
 	case "", SourceRIPE:
@@ -586,6 +602,30 @@ func validateSourceFlags(f Flags) error {
 		return fmt.Errorf("%w: %q (want %s, %s, or %s)",
 			ErrInvalidSource, f.Source, SourceRIPE, SourceIPIntel, SourceMulti)
 	}
+}
+
+func rejectMultiSourceGuards(m MultiSourceFlags, fs *flag.FlagSet) error {
+	explicit := make(map[string]bool)
+	if fs != nil {
+		fs.Visit(func(opt *flag.Flag) { explicit[opt.Name] = true })
+	}
+	for _, guard := range []struct {
+		name string
+		set  bool
+	}{
+		{"blocklist-sources", m.BlocklistSources != ""},
+		{"require-dfz-announced", m.RequireDFZAnnounced},
+		{"rpki-vrp-source", m.RPKIVRPSource != ""},
+		{"asn-catalog", m.ASNCatalogSource != ""},
+		{"exclude-provider-types", m.ExcludeProviderTypes != ""},
+		{"policy-by-provider", m.PolicyByProvider},
+	} {
+		if guard.set || explicit[guard.name] {
+			return fmt.Errorf("%w: --%s requires multi-source mode", ErrInvalidStartup, guard.name)
+		}
+	}
+
+	return nil
 }
 
 func validateTimingAndReloadFlags(f Flags) error {

@@ -1,6 +1,7 @@
 package bgptools
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"net/netip"
@@ -98,31 +99,25 @@ func TestBGPCachedCandidates(t *testing.T) {
 		CacheDir:   dir,
 		OutputPath: filepath.Join(dir, "extras"),
 		UserAgent:  "test test@example.org",
-		ASNs:       "42",
+		ASNs:       "64496",
 	}
 	for name, data := range map[string]string{
-		"asns.csv": "asn,name,class\nAS42,\"Test, Inc\",Unknown",
-		"table.jsonl": `{"CIDR":"2001:db8:1::/48","ASN":42,"Hits":5}
-{"CIDR":"10.0.0.0/8","ASN":42}
-{"CIDR":"192.0.2.0/24","ASN":43}
-{"CIDR":"2001:db8:1::/48","ASN":42}`,
+		"asns.csv": "asn,name,class\nAS64496,\"Test, Inc\",Unknown",
+		"table.jsonl": `{"CIDR":"2001:db8:1::/48","ASN":64496,"Hits":5}
+{"CIDR":"198.51.100.0/24","ASN":64496}
+{"CIDR":"192.0.2.0/24","ASN":64497}
+{"CIDR":"2001:db8:1::/48","ASN":64496}`,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	ripe := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	ripe := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/24")}
 	ps, err := Extras(t.Context(), cfg, ripe, nil)
-	if err != nil || len(ps) != 0 {
-		t.Fatal("unexpected merge", err)
-	}
-	data, err := os.ReadFile(cfg.OutputPath)
-	if err != nil || string(data) != "2001:db8:1::/48" {
-		t.Fatal("invalid output", err)
-	}
-	cfg.Merge = true
-	ps, err = Extras(t.Context(), cfg, ripe, nil)
 	if err != nil || len(ps) != 1 || ps[0].String() != "2001:db8:1::/48" {
-		t.Fatal("invalid merge", err)
+		t.Fatal("invalid candidates", err)
+	}
+	if _, err = os.Stat(cfg.OutputPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("published candidates during collection: %v", err)
 	}
 }

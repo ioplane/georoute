@@ -10,9 +10,36 @@ This reference documents every command-line flag, `GEOROUTE_*` environment varia
 
 ## Precedence rules
 
-1. Explicit CLI flags (`--<flag>=<value>`) take highest precedence.
+1. Each explicit CLI flag (`--<flag>=<value>`) overrides its own environment variable.
 2. Unvisited flags fall back to `GEOROUTE_<FLAG_NAME>` (hyphens replaced with underscores, uppercase). Empty environment variables (`""`) are ignored so systemd `EnvironmentFile` templates never overwrite defaults.
 3. Unset country-dependent parameters derive automatically from `--country` (`<CC>` uppercase, `<cc>` lowercase).
+
+`--mode` and `--target-mode` name the same setting. GeoRoute resolves each name against its own variable,
+`GEOROUTE_MODE` or `GEOROUTE_TARGET_MODE`. If both names supply a value, the values must match.
+For example, combining `--mode=render` with `GEOROUTE_TARGET_MODE=apply` causes GeoRoute to exit with code `2`.
+
+## Startup checks
+
+In single-source mode (`--source=ripe` or `--source=ipintel`), omit the following multi-source options
+and their `GEOROUTE_*` variables. Even an explicit `false` causes exit code `2`.
+
+- `--blocklist-sources`, `--require-dfz-announced`, `--rpki-vrp-source`
+- `--asn-catalog`, `--exclude-provider-types`, `--policy-by-provider`
+
+For IP intelligence blocklists, use `--ipintel-blocklists`.
+To apply multi-source filters, select providers with `--sources`.
+
+Before creating the lock or writing files, GeoRoute checks that these paths are distinct, including defaults.
+
+- `--frr-conf`, `--lock-file`, `--cache-file`, `--last-success-file`
+- `--extras-v4-file`, `--extras-v6-file`, `--gobgp-exclude-file`, `--manifest-key-file`
+- `--target-output` (except stdout `-`), `--bgptools-output`, `--manifest-out`
+- `asns.csv` and `table.jsonl` under `--bgptools-cache-dir`
+
+GeoRoute resolves relative paths from the physical working directory and compares absolute paths after
+resolving symbolic links. For a new file, it resolves the nearest existing parent directory and appends
+the missing components. GeoRoute rejects `..` after a missing directory. A collision reports both flags and exits
+with code `2`. Broken links and resolution errors also stop startup.
 
 ## Core, country, and FRR/nftables flags
 
@@ -52,8 +79,12 @@ This reference documents every command-line flag, `GEOROUTE_*` environment varia
 | `--bgptools-asns` | `GEOROUTE_BGPTOOLS_ASNS` | `""` | Comma-separated numeric origin ASNs to cross-check against `bgp.tools`. |
 | `--bgptools-user-agent` | `GEOROUTE_BGPTOOLS_USER_AGENT` | `""` | Contact `User-Agent` (must contain `@` or `https://`). |
 | `--bgptools-cache-dir` | `GEOROUTE_BGPTOOLS_CACHE_DIR` | `""` | Dedicated cache directory for `asns.csv` (24h) and `table.jsonl` (2h). |
-| `--bgptools-output` | `GEOROUTE_BGPTOOLS_OUTPUT` | `""` | Candidate extras output path. |
+| `--bgptools-output` | `GEOROUTE_BGPTOOLS_OUTPUT` | `""` | Candidate prefix file for single-source mode. |
 | `--bgptools-merge` | `GEOROUTE_BGPTOOLS_MERGE` | `false` | Merge `bgp.tools` ASN candidates directly into the routing cover. |
+
+GeoRoute writes the candidate file only after the main target succeeds. A failed check or `--dry-run`
+leaves the previous file intact. Only `--bgptools-merge` adds candidates to the routing cover.
+If the candidate write fails, the cycle fails and the main target remains updated.
 
 ## Autonomous multi-source, API-key provider, and RPKI flags
 
@@ -151,4 +182,5 @@ When `--http-addr` is set, `/metrics` exports:
 - `georoute_last_success_unixtime{country}` and `georoute_cache_age_seconds{country}`
 - histograms `georoute_run_duration_seconds{country, result}`, `georoute_fetch_duration_seconds`, `georoute_nft_apply_duration_seconds`, `georoute_frr_reload_duration_seconds`
 
-Exit codes: `0` on clean execution or verified artifact, `1` on runtime/validation/policy failure, `2` on CLI flag syntax error.
+GeoRoute exits with `0` on success, `1` on runtime, artifact or policy failure, and `2` on CLI syntax,
+environment binding or startup validation errors.

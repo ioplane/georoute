@@ -2,12 +2,14 @@ package app
 
 import (
 	"bytes"
+	"errors"
 	"flag"
 	"fmt"
 	"math/big"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/extras"
@@ -62,6 +64,10 @@ func (f *Flags) HandleArtifacts(fs *flag.FlagSet) (bool, int) {
 	}
 	_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
 
+	if errors.Is(err, ErrInvalidStartup) {
+		return true, 2
+	}
+
 	return true, 1
 }
 
@@ -74,10 +80,8 @@ func (f *Flags) ProcessArtifacts() (bool, error) {
 		return true, f.executeDiffArtifacts(verify)
 	case verify:
 		return true, f.executeVerifyArtifacts()
-	case f.ManifestOut != "":
+	case f.ManifestOut != "" || f.KeyFile != "":
 		return f.validateManifestOutputFlags()
-	case f.KeyFile != "":
-		return true, fmt.Errorf("%w: missing manifest operation", gobgp.ErrFeed)
 	default:
 		return false, nil
 	}
@@ -100,38 +104,95 @@ func (f *Flags) executeVerifyArtifacts() error {
 }
 
 func (f *Flags) validateManifestOutputFlags() (bool, error) {
-	if f.Target != TargetGoBGPFeed || f.ManifestOut == TargetOutputStdout {
-		return true, fmt.Errorf("%w: expected a separate GoBGP manifest path", gobgp.ErrFeed)
-	}
 	if err := f.CheckArtifactPaths(); err != nil {
 		return true, err
+	}
+	if f.ManifestOut == "" {
+		return true, fmt.Errorf("%w: missing manifest operation", gobgp.ErrFeed)
+	}
+	if f.Target != TargetGoBGPFeed || f.ManifestOut == TargetOutputStdout {
+		return true, fmt.Errorf("%w: expected a separate GoBGP manifest path", gobgp.ErrFeed)
 	}
 
 	return false, nil
 }
 
-// CheckArtifactPaths verifies that key, feed, and manifest file paths resolve to distinct files.
+// CheckArtifactPaths rejects shared paths before the first lock or cache write.
 func (f *Flags) CheckArtifactPaths() error {
-	seen := make(map[string]bool)
-	for _, path := range []string{f.ManifestOut, f.TargetOutput, f.KeyFile} {
-		if path == "" || path == TargetOutputStdout {
+	type file struct{ flag, path string }
+	files := []file{
+		{"frr-conf", f.FRRConf},
+		{"lock-file", f.LockFile},
+		{"cache-file", f.CacheFile},
+		{"last-success-file", f.LastSuccessFile},
+		{"extras-v4-file", f.ExtrasV4File},
+		{"extras-v6-file", f.ExtrasV6File},
+		{"bgptools-output", f.BGPToolsOutput},
+		{"gobgp-exclude-file", f.GoBGPExcludeFile},
+		{"manifest-key-file", f.KeyFile},
+		{"manifest-out", f.ManifestOut},
+	}
+	if f.TargetOutput != TargetOutputStdout {
+		files = append(files, file{"target-output", f.TargetOutput})
+	}
+	if f.BGPToolsCache != "" {
+		for _, name := range []string{"asns.csv", "table.jsonl"} {
+			files = append(files, file{"bgptools-cache-dir", filepath.Join(f.BGPToolsCache, name)})
+		}
+	}
+	seen := make(map[string]string, len(files))
+	for _, item := range files {
+		if item.path == "" {
 			continue
 		}
-		dir, err := filepath.EvalSymlinks(filepath.Dir(path))
+		path, err := canonicalPath(item.path)
 		if err != nil {
-			return fmt.Errorf("resolve artifact directory: %w", err)
+			return fmt.Errorf("%w: resolve --%s: %w", ErrInvalidStartup, item.flag, err)
 		}
-		name, err := filepath.Abs(filepath.Join(dir, filepath.Base(path)))
-		if err != nil {
-			return fmt.Errorf("resolve artifact path: %w", err)
+		if other, ok := seen[path]; ok {
+			return fmt.Errorf("%w: --%s and --%s resolve to the same path", ErrInvalidStartup, other, item.flag)
 		}
-		if seen[name] {
-			return fmt.Errorf("%w: key, feed and manifest paths must differ", gobgp.ErrFeed)
-		}
-		seen[name] = true
+		seen[path] = item.flag
 	}
 
 	return nil
+}
+
+func canonicalPath(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("get working directory: %w", err)
+		}
+		// Preserve ".." until EvalSymlinks resolves links in both PWD and path.
+		path = wd + string(filepath.Separator) + path
+	}
+	// Lstat distinguishes dangling links from missing files.
+	var suffix string
+	for {
+		_, err := os.Lstat(path)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect path: %w", err)
+		}
+		dir, base := filepath.Split(path)
+		if base == ".." {
+			return "", fmt.Errorf("cannot resolve .. through a missing directory: %w", err)
+		}
+		suffix = filepath.Join(base, suffix)
+		path = strings.TrimRight(dir, string(filepath.Separator))
+		if path == "" {
+			path = string(filepath.Separator)
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve symlinks: %w", err)
+	}
+
+	return filepath.Join(resolved, suffix), nil
 }
 
 // LoadKey loads and parses the 32-byte hex HMAC-SHA-256 manifest key from KeyFile or GEOROUTE_MANIFEST_KEY_HEX.

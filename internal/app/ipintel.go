@@ -9,19 +9,11 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ioplane/georoute/internal/bgptools"
 	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/ipintel"
 	"github.com/ioplane/georoute/internal/provenance"
 	"github.com/ioplane/georoute/internal/telemetry"
 )
-
-type ipintelSnapshot struct {
-	v4       []netip.Prefix
-	v6       []netip.Prefix
-	blocksV4 []netip.Prefix
-	blocksV6 []netip.Prefix
-}
 
 func runIPIntel(ctx context.Context, f Flags, logger *slog.Logger, m *telemetry.Metrics) error {
 	logger.Info("fetching IP intelligence snapshot")
@@ -46,25 +38,13 @@ func runIPIntel(ctx context.Context, f Flags, logger *slog.Logger, m *telemetry.
 		slog.String("source", SourceIPIntel),
 		slog.Duration("duration", time.Since(fetchStart)))
 
-	v4Agg, v6Agg, extrasV4Count, extrasV6Count, err := buildIPIntelAggregates(ctx, f, logger, snap)
-	if err != nil {
-		return err
-	}
+	snap.rawV4, snap.rawV6 = len(snap.v4), len(snap.v6)
 
-	if m != nil {
-		m.SetPrefixCount("v4", SourceIPIntel, len(snap.v4))
-		m.SetPrefixCount("v6", SourceIPIntel, len(snap.v6))
-		m.SetPrefixCount("v4", "extras", extrasV4Count)
-		m.SetPrefixCount("v6", "extras", extrasV6Count)
-		m.SetPrefixCount("v4", "merged", len(v4Agg))
-		m.SetPrefixCount("v6", "merged", len(v6Agg))
-	}
-
-	return dispatchTarget(ctx, f, logger, m, v4Agg, v6Agg)
+	return runSingleSource(ctx, f, logger, m, snap)
 }
 
-func fetchIPIntel(ctx context.Context, f Flags) (ipintelSnapshot, error) {
-	var snap ipintelSnapshot
+func fetchIPIntel(ctx context.Context, f Flags) (sourceSnapshot, error) {
+	var snap sourceSnapshot
 	blocklists, err := ipintel.ParseBlocklistNames(f.IPIntelBlocklists)
 	if err != nil {
 		return snap, fmt.Errorf("parse blocklists: %w", err)
@@ -102,8 +82,8 @@ func fetchIPIntelDataWithPolicy(
 	country string,
 	blocklists []string,
 	policyFilter map[provenance.Policy]bool,
-) (ipintelSnapshot, error) {
-	var snap ipintelSnapshot
+) (sourceSnapshot, error) {
+	var snap sourceSnapshot
 	records, err := client.FetchPrefixRecords(ctx, country)
 	if err != nil {
 		return snap, fmt.Errorf("fetch prefixes: %w", err)
@@ -184,45 +164,24 @@ func partitionPrefixes(ps []netip.Prefix, rejectDefaultRoute bool) ([]netip.Pref
 }
 
 func buildIPIntelAggregates(
-	ctx context.Context,
-	f Flags,
-	logger *slog.Logger,
-	snap ipintelSnapshot,
-) ([]netip.Prefix, []netip.Prefix, int, int, error) {
-	extrasV4, extrasV6, err := loadAndLogExtras(f, logger)
-	if err != nil {
-		return nil, nil, 0, 0, err
+	snap sourceSnapshot,
+	extrasV4, extrasV6 []netip.Prefix,
+) ([]netip.Prefix, []netip.Prefix, error) {
+	if err := cover.RejectZeroLength(extrasV4, "extras v4"); err != nil {
+		return nil, nil, fmt.Errorf("validate extras v4: %w", err)
 	}
-	candidates, err := bgptools.Extras(ctx, f.BGPToolsConfig(), snap.v4, snap.v6)
-	if err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("bgp.tools: %w", err)
-	}
-	extrasV4, extrasV6 = appendCandidates(extrasV4, extrasV6, candidates)
-
-	if err = cover.RejectZeroLength(extrasV4, "extras v4"); err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("validate extras v4: %w", err)
-	}
-	if err = cover.RejectZeroLength(extrasV6, "extras v6"); err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("validate extras v6: %w", err)
+	if err := cover.RejectZeroLength(extrasV6, "extras v6"); err != nil {
+		return nil, nil, fmt.Errorf("validate extras v6: %w", err)
 	}
 
 	v4Agg, err := cover.SubtractAndVerifyFamily(append(slices.Clone(snap.v4), extrasV4...), snap.blocksV4)
 	if err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("subtract v4: %w", err)
+		return nil, nil, fmt.Errorf("subtract v4: %w", err)
 	}
 	v6Agg, err := cover.SubtractAndVerifyFamily(append(slices.Clone(snap.v6), extrasV6...), snap.blocksV6)
 	if err != nil {
-		return nil, nil, 0, 0, fmt.Errorf("subtract v6: %w", err)
+		return nil, nil, fmt.Errorf("subtract v6: %w", err)
 	}
-	if len(v4Agg)+len(v6Agg) == 0 {
-		return nil, nil, 0, 0, cover.ErrEmptyCover
-	}
-	if f.Target != TargetFRR && f.Target != TargetGoBGPFeed && len(v4Agg) == 0 {
-		return nil, nil, 0, 0, cover.ErrEmptyCover
-	}
-	logger.Info("aggregated",
-		slog.Int("v4_count", len(v4Agg)),
-		slog.Int("v6_count", len(v6Agg)))
 
-	return v4Agg, v6Agg, len(extrasV4), len(extrasV6), nil
+	return v4Agg, v6Agg, nil
 }

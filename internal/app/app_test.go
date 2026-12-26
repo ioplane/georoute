@@ -502,6 +502,100 @@ func TestGoBGPFeedTargetAndPipeline(t *testing.T) {
 	}
 }
 
+func seedBGPTools(t *testing.T, f *Flags) {
+	t.Helper()
+	f.BGPToolsCache = t.TempDir()
+	f.BGPToolsASNs = "64496"
+	f.BGPToolsAgent = "test ops@example.org"
+	f.BGPToolsOutput = filepath.Join(t.TempDir(), "candidates")
+	for name, data := range map[string]string{
+		"asns.csv":    "asn,name,class\nAS64496,Test,Unknown\n",
+		"table.jsonl": `{"CIDR":"203.0.113.0/24","ASN":64496}`,
+	} {
+		if err := os.WriteFile(filepath.Join(f.BGPToolsCache, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBGPToolsPublishAfterTarget(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
+			t.Errorf("write RIPE response: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, tc := range []struct {
+		name   string
+		merge  bool
+		dryRun bool
+		reject bool
+	}{
+		{name: "output only"},
+		{name: "merge", merge: true},
+		{name: "dry run", dryRun: true},
+		{name: "invalid exclusions", reject: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := testFeedFlags(t)
+			f.FeedURL = srv.URL
+			f.CacheFile = filepath.Join(t.TempDir(), "cache")
+			f.DryRun = tc.dryRun
+			f.BGPToolsMerge = tc.merge
+			seedBGPTools(t, &f)
+			f.ApplyDefaults()
+			if err := os.WriteFile(f.BGPToolsOutput, []byte("previous"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			exclusions := testPrefix1
+			if tc.reject {
+				exclusions = "invalid"
+			}
+			if err := os.WriteFile(f.GoBGPExcludeFile, []byte(exclusions), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := Run(t.Context(), f, "test", discardLogger(), nil)
+			if (tc.reject && !errors.Is(err, gobgp.ErrFeed)) || (!tc.reject && err != nil) {
+				t.Fatalf("Run: %v", err)
+			}
+			want := "203.0.113.0/24"
+			if tc.reject || tc.dryRun {
+				assertMissing(t, f.TargetOutput)
+				want = "previous"
+			} else {
+				feed, readErr := os.ReadFile(f.TargetOutput)
+				if readErr != nil || strings.Contains(string(feed), want) != tc.merge {
+					t.Fatalf("merge=%t, feed=%s, err=%v", tc.merge, feed, readErr)
+				}
+			}
+			if got, readErr := os.ReadFile(f.BGPToolsOutput); readErr != nil || string(got) != want {
+				t.Fatalf("candidates=%q, want %q, err=%v", got, want, readErr)
+			}
+		})
+	}
+}
+
+func TestBGPToolsPublishError(t *testing.T) {
+	t.Parallel()
+	f := Flags{Country: "UZ", Target: TargetFile, TargetMode: TargetModeRender}
+	f.TargetOutput = filepath.Join(t.TempDir(), "feed")
+	seedBGPTools(t, &f)
+	f.BGPToolsOutput = filepath.Join(t.TempDir(), "missing", "candidates")
+	f.ApplyDefaults()
+	snap := sourceSnapshot{v4: feedPrefixes(t, testPrefix1)}
+	err := runSingleSource(t.Context(), f, discardLogger(), nil, snap)
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "write bgptools output") {
+		t.Fatalf("expected candidate write error, got %v", err)
+	}
+	assertMissing(t, f.BGPToolsOutput)
+	if feed, readErr := os.ReadFile(f.TargetOutput); readErr != nil || string(feed) != testPrefix1+"\n" {
+		t.Fatalf("expected completed main output, got %q, err=%v", feed, readErr)
+	}
+}
+
 func TestRunTargetModeGuards(t *testing.T) {
 	t.Parallel()
 	fileFlags := Flags{

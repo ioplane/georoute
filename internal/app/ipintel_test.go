@@ -213,9 +213,22 @@ func TestRunIPIntelRejectsEmptyV4ForFileTarget(t *testing.T) {
 		TargetMode:       TargetModeRender,
 		TargetOutput:     filepath.Join(dir, "out.txt"),
 	}
+	seedBGPTools(t, &f)
 	f.ApplyDefaults()
 	if err := Run(t.Context(), f, "test", discardLogger(), nil); !errors.Is(err, cover.ErrEmptyCover) {
 		t.Fatalf("v4-only target with empty v4 got %v, want cover.ErrEmptyCover", err)
+	}
+	assertMissing(t, f.TargetOutput)
+	assertMissing(t, f.BGPToolsOutput)
+
+	f.BGPToolsMerge = true
+	if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]string{f.TargetOutput: "203.0.113.0/24\n", f.BGPToolsOutput: "203.0.113.0/24"} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != want {
+			t.Fatalf("%s = %q, want %q, err=%v", path, data, want, err)
+		}
 	}
 }
 

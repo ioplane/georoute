@@ -43,8 +43,9 @@ func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error 
 		if trimmed == "" {
 			return
 		}
-		if setErr := fl.Value.Set(trimmed); setErr != nil {
-			applyErr = fmt.Errorf("%w: %s=%q: %w", ErrInvalidEnv, envName, trimmed, setErr)
+		// Record explicit environment settings, including false, for source validation.
+		if setErr := fs.Set(fl.Name, trimmed); setErr != nil {
+			applyErr = fmt.Errorf("%w: %s: %w", ErrInvalidEnv, envName, setErr)
 		}
 	})
 
