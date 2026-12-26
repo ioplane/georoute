@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-26"
+last_reviewed: "2026-12-27"
 status: "active"
 ---
 
@@ -117,3 +117,23 @@ This runbook provides step-by-step diagnostic and recovery procedures for on-cal
    ```
 
 4. Rollback (restore service): re-enable `georoute@ru.timer` and run `sudo georoute --country=RU --force`.
+
+## Procedure 5 — Check an interrupted FRR and nftables update
+
+1. Read the last cycle in `journalctl -u georoute@ru.service`. Check the mode before retrying. With `--nft=true`, enable `--reload=true` and select `--frr-reload-mode=reload` or `incremental`. GeoRoute rejects `--reload=false` or `--frr-reload-mode=none` unless you set `--nft=false`. These modes stage only `frr.conf` and require read access to running FRR. Neither live plane changes.
+
+   A marker, snapshot, `vtysh -C` or `nft -c -f -` failure leaves `frr.conf` and both live planes unchanged. Check both marker pairs, router, VRF and address families. Verify that `frr.conf` is a regular file of at most 8 MiB. For an nftables error, check both sets in step 4. GeoRoute sends the exact checked batch to `nft -f -`.
+2. If the log says `apply failed and rollback verified`, the file bytes, running networks and enabled sets match their individual snapshots. The cycle still failed. Correct the original error before retrying.
+3. If the log says `rollback failed`, the process exits with code 1 and leaves `last-success` unchanged. Stop automatic retries and other writers sharing the file. The independent 10-second rollback budget includes the final checks under `.georoute-frr.lock`. A timeout leaves the state unconfirmed.
+
+   GeoRoute restores and verifies both nftables sets before restoring running routes. If restoration or verification fails, it skips FRR reload and incremental commands. It also skips both if the restored PBR sets do not fully cover every prefix FRR would reannounce. The file may already contain the previous configuration while FRR still has a partial update. Do not reload FRR until you verify both sets.
+4. Compare each view with the last known good state. Check IPv4 and IPv6 separately, including withdrawn prefixes. Check the country route-map in the correct VRF.
+
+   ```bash
+   sudo vtysh -C -f /etc/frr/frr.conf
+   sudo vtysh -c 'show running-config'
+   sudo nft -j list set inet pbr ru_v4
+   sudo nft -j list set inet pbr ru_v6
+   ```
+
+5. If the views differ, restore the approved file and both PBR sets before reannouncing routes. Verify the expected address coverage and exact BGP prefixes with step 4. Resume scheduling only after the checks pass. Use procedure 3 for the next approved feed. `--force` does not recover a lost in-memory snapshot.

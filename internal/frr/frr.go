@@ -27,7 +27,7 @@ const (
 	ReloadModeReload = "reload"
 	// ReloadModeIncremental applies make-before-break vtysh deltas before writing frr.conf.
 	ReloadModeIncremental = "incremental"
-	// ReloadModeNone writes frr.conf atomically without invoking frr-reload or vtysh.
+	// ReloadModeNone writes frr.conf atomically without changing the running configuration.
 	ReloadModeNone = "none"
 	// ModeApply is the only supported target mode for FRRouting.
 	ModeApply = "apply"
@@ -148,7 +148,7 @@ func RenderNetworks(ps []netip.Prefix, routeMap string) string {
 
 	var sb strings.Builder
 	for _, p := range ps {
-		_, _ = fmt.Fprintf(&sb, "  network %s route-map %s\n", p.String(), routeMap)
+		sb.WriteString("  network " + p.String() + " route-map " + routeMap + "\n")
 	}
 
 	return strings.TrimRight(sb.String(), "\n")
@@ -186,10 +186,35 @@ func Apply(
 	m *telemetry.Metrics,
 	v4Agg, v6Agg []netip.Prefix,
 ) error {
+	tx := transaction{cfg: cfg, run: runCommand, write: fsio.AtomicWrite}
+
+	return tx.apply(ctx, logger, m, networks{v4Agg, v6Agg})
+}
+
+func (tx *transaction) apply(ctx context.Context, logger *slog.Logger, m *telemetry.Metrics, target networks) error {
+	cfg := &tx.cfg
 	if err := ValidateMode(cfg.TargetMode); err != nil {
 		return err
 	}
-	if err := ValidateIdentifiers(cfg); err != nil {
+	if err := ValidateReloadMode(cfg.ReloadMode); err != nil {
+		return err
+	}
+	if err := ValidateIdentifiers(*cfg); err != nil {
+		return err
+	}
+	if cfg.UpdateNft && !tx.changesRuntime() {
+		return fmt.Errorf("%w: --nft=true requires --reload=true and --frr-reload-mode=reload or incremental",
+			ErrInvalidConfig)
+	}
+
+	v4Agg, v6Agg := target[ipv4], target[ipv6]
+	if len(v4Agg)+len(v6Agg) == 0 {
+		return ErrFeedBlock
+	}
+	if cfg.UpdateNft && (len(v4Agg) > maxSetPrefixes || len(v6Agg) > maxSetPrefixes) {
+		return fmt.Errorf("%w: too many nft prefixes", ErrInvalidConfig)
+	}
+	if err := target.validate(); err != nil {
 		return err
 	}
 
@@ -209,135 +234,161 @@ func Apply(
 		return nil
 	}
 
-	sharedLockPath := filepath.Join(filepath.Dir(cfg.ConfPath), SharedLockName)
-	frrLock, err := fsio.AcquireLockWait(ctx, sharedLockPath)
+	return tx.applyLocked(ctx, logger, m, target, [familyCount]string{v4Block, v6Block})
+}
+
+type transaction struct {
+	run      commandRunner
+	write    func(string, []byte) error
+	nftBatch string
+	routers  routers
+	cfg      Config
+}
+
+type snapshot struct {
+	config  string
+	file    networks
+	runtime networks
+	nft     networks
+}
+
+func (tx *transaction) applyLocked(
+	ctx context.Context,
+	logger *slog.Logger,
+	m *telemetry.Metrics,
+	target networks,
+	blocks [familyCount]string,
+) error {
+	cfg := &tx.cfg
+	lock, err := fsio.AcquireLockWait(ctx, filepath.Join(filepath.Dir(cfg.ConfPath), SharedLockName))
 	if err != nil {
 		return fmt.Errorf("acquire shared frr lock: %w", err)
 	}
-	defer fsio.CloseQuietly(frrLock)
+	defer fsio.CloseQuietly(lock)
 
-	return applyLocked(ctx, cfg, logger, m, v4Agg, v6Agg, v4Block, v6Block)
-}
-
-func applyLocked(
-	ctx context.Context,
-	cfg Config,
-	logger *slog.Logger,
-	m *telemetry.Metrics,
-	v4Agg, v6Agg []netip.Prefix,
-	v4Block, v6Block string,
-) error {
-	cur, err := os.ReadFile(cfg.ConfPath)
+	before, after, err := tx.prepare(ctx, target, blocks)
 	if err != nil {
-		return fmt.Errorf("read frr.conf: %w", err)
+		return err
 	}
-
-	beginV4, endV4, beginV6, endV6 := Markers(cfg.MarkerPrefix)
-	next, err := Splice(string(cur), beginV4, endV4, v4Block)
-	if err != nil {
-		return fmt.Errorf("splice v4: %w", err)
-	}
-	next, err = Splice(next, beginV6, endV6, v6Block)
-	if err != nil {
-		return fmt.Errorf("splice v6: %w", err)
-	}
-
-	incremental := cfg.ReloadOK && cfg.ReloadMode == ReloadModeIncremental
-	skipReload := !cfg.ReloadOK || cfg.ReloadMode == ReloadModeNone
-	changed := cfg.Force || string(cur) != next
-
-	var batch string
-	if incremental {
-		batch, err = IncrementalBatch(string(cur), cfg, v4Agg, v6Agg)
-		if err != nil {
-			return err
-		}
-	} else if changed && !skipReload {
-		err = StageAndCheckConfig(ctx, cfg.ConfPath, next, ApplyOpts{
-			VtyshBinary: cfg.VtyshBinary,
-		})
-		if err != nil {
-			return err
-		}
-	}
-
-	if cfg.UpdateNft {
-		if err := runNftPhase(ctx, cfg, logger, m, v4Agg, v6Agg); err != nil {
-			return err
-		}
-	}
-	if !changed {
+	changed := cfg.Force || before.config != after.config
+	if !changed && !cfg.UpdateNft {
 		logger.Info("frr.conf unchanged — skipping reload")
 
 		return nil
 	}
+	if err = ctx.Err(); err != nil {
+		return fmt.Errorf("before apply: %w", err)
+	}
+	if cfg.UpdateNft {
+		if err = tx.runNftPhase(ctx, logger, m, target); err != nil {
+			return tx.rollback(ctx, before, err, false)
+		}
+	}
 
-	return commitPhase(ctx, cfg, logger, m, cur, next, batch, incremental, skipReload)
+	return tx.commitAndReport(ctx, logger, m, before, after, changed)
 }
 
-func runNftPhase(
+func (tx *transaction) commitAndReport(
 	ctx context.Context,
-	cfg Config,
 	logger *slog.Logger,
 	m *telemetry.Metrics,
-	v4Agg, v6Agg []netip.Prefix,
+	before, after snapshot,
+	changed bool,
 ) error {
-	nftStart := time.Now()
-	err := ApplyNft(ctx, cfg, v4Agg, v6Agg)
-	if m != nil {
-		nftResult := telemetry.ResultSuccess
-		if err != nil {
-			nftResult = telemetry.ResultError
-		}
-		m.ObserveNftApply(nftResult, time.Since(nftStart))
-	}
-	if err != nil {
-		return fmt.Errorf("apply nft: %w", err)
-	}
-	logger.Info("nft sets updated",
-		slog.String("v4_set", cfg.NftSetV4), slog.Int("v4_count", len(v4Agg)),
-		slog.String("v6_set", cfg.NftSetV6), slog.Int("v6_count", len(v6Agg)),
-		slog.Duration("duration", time.Since(nftStart)))
-
-	return nil
-}
-
-func commitPhase(
-	ctx context.Context,
-	cfg Config,
-	logger *slog.Logger,
-	m *telemetry.Metrics,
-	cur []byte,
-	next, batch string,
-	incremental, skipReload bool,
-) error {
-	frrStart := time.Now()
-	var err error
-	if incremental {
-		err = ApplyIncrementalLocked(ctx, cfg, cur, next, batch)
-	} else {
-		err = ApplyConfigOpts(ctx, cfg.ConfPath, next, ApplyOpts{
-			SkipReload:    skipReload,
-			PreValidated:  !skipReload,
-			VtyshBinary:   cfg.VtyshBinary,
-			ReloadScript:  cfg.ReloadScript,
-			ReloadTimeout: cfg.ReloadTimeout,
-		})
-	}
-	if m != nil {
-		frrResult := telemetry.ResultSuccess
-		if err != nil {
-			frrResult = telemetry.ResultError
-			if errors.Is(err, ErrRolledBack) {
-				frrResult = telemetry.ResultRolledBack
-			}
-		}
-		m.ObserveFrrReload(frrResult, time.Since(frrStart))
+	start := time.Now()
+	err := tx.commitPhase(ctx, before, after, changed)
+	if changed && tx.changesRuntime() && m != nil {
+		m.ObserveFrrReload(transactionResult(err), time.Since(start))
 	}
 	if err != nil {
 		return fmt.Errorf("apply frr.conf: %w", err)
 	}
-	logger.Info("frr.conf updated", slog.Duration("duration", time.Since(frrStart)))
+	switch {
+	case !tx.changesRuntime():
+		logger.Info("frr.conf staged without live updates")
+	case changed:
+		logger.Info("frr.conf updated", slog.Duration("duration", time.Since(start)))
+	default:
+		logger.Info("frr.conf unchanged — skipping reload")
+	}
 
 	return nil
+}
+
+func transactionResult(err error) string {
+	switch {
+	case err == nil:
+		return telemetry.ResultSuccess
+	case errors.Is(err, ErrRolledBack):
+		return telemetry.ResultRolledBack
+	default:
+		return telemetry.ResultError
+	}
+}
+
+func spliceBlocks(current, marker string, blocks [familyCount]string) (string, error) {
+	b4, e4, b6, e6 := Markers(marker)
+	next, err := Splice(current, b4, e4, blocks[ipv4])
+	if err != nil {
+		return "", err
+	}
+
+	return Splice(next, b6, e6, blocks[ipv6])
+}
+
+func (tx *transaction) changesRuntime() bool {
+	return tx.cfg.ReloadOK && tx.cfg.ReloadMode != ReloadModeNone
+}
+
+func (tx *transaction) prepare(
+	ctx context.Context,
+	target networks,
+	blocks [familyCount]string,
+) (snapshot, snapshot, error) {
+	cfg := &tx.cfg
+	raw, err := fsio.ReadRegularBounded(cfg.ConfPath, maxConfigBytes, false)
+	if err != nil {
+		return snapshot{}, snapshot{}, fmt.Errorf("read frr.conf: %w", err)
+	}
+	before := snapshot{config: string(raw)}
+	tx.routers, before.file, err = markerNetworks(before.config, *cfg)
+	if err != nil {
+		return snapshot{}, snapshot{}, err
+	}
+
+	next, err := spliceBlocks(before.config, cfg.MarkerPrefix, blocks)
+	if err != nil {
+		return snapshot{}, snapshot{}, err
+	}
+	changed := cfg.Force || before.config != next
+	if !changed && !cfg.UpdateNft {
+		return before, before, nil
+	}
+	if err = tx.StageAndCheckConfig(ctx, next); err != nil {
+		return snapshot{}, snapshot{}, err
+	}
+	before.runtime, err = tx.readRuntime(ctx, target)
+	if err != nil {
+		return snapshot{}, snapshot{}, err
+	}
+	after := snapshot{config: next, runtime: before.runtime}
+	if tx.changesRuntime() {
+		if !changed && !before.runtime.equal(target) {
+			return snapshot{}, snapshot{}, fmt.Errorf("%w: running networks differ, use --force", ErrFeedBlock)
+		}
+		after.runtime = target
+	}
+	if cfg.UpdateNft {
+		before.nft, err = tx.readNft(ctx)
+		if err != nil {
+			return snapshot{}, snapshot{}, err
+		}
+		tx.nftBatch = tx.renderNft(target)
+		if _, err = tx.nftCommand(ctx, tx.nftBatch, "-c", "-f", "-"); err != nil {
+			return snapshot{}, snapshot{}, err
+		}
+		after.nft = target
+	}
+
+	return before, after, nil
 }

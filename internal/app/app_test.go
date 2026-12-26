@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"errors"
 	"flag"
@@ -29,7 +30,35 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	if filepath.Base(os.Args[0]) == "test-vtysh" {
+		os.Exit(testVtysh(os.Args))
+	}
 	goleak.VerifyTestMain(m)
+}
+
+// Mirror the live file for read-back. The FRR package tests partial runtime updates separately.
+func testVtysh(args []string) int {
+	if len(args) == 4 && args[1] == "-C" && args[2] == "-f" {
+		return 0
+	}
+	if len(args) != 3 {
+		return 1
+	}
+	if args[1] == "-f" {
+		return 0
+	}
+	if args[1] != "-c" || args[2] != "show running-config" {
+		return 1
+	}
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(args[0]), "frr.conf"))
+	if err != nil {
+		return 1
+	}
+	if _, err := os.Stdout.Write(append(raw, "end\n"...)); err != nil {
+		return 1
+	}
+
+	return 0
 }
 
 const (
@@ -43,10 +72,10 @@ const (
 	iosxeRUStaticRouteMap    = "RM-GEOROUTE-RU-STATIC"
 	iosxeRUStaticRouteName   = "GEOROUTE_RU"
 
-	oldIncrementalConfig = `router bgp 65001
+	oldIncrementalConfig = `router bgp 64496
  address-family ipv4 unicast
   ! BEGIN-RU-FEED-V4
-  network 10.1.2.3/8 route-map MARK-RU-EXIT
+  network 203.0.113.0/24 route-map MARK-RU-EXIT
   ! END-RU-FEED-V4
   neighbor edge route-map RM-EDGE-OUT-DOWN out
  exit-address-family
@@ -393,16 +422,32 @@ func TestDryRunProducesZeroDiskSideEffects(t *testing.T) {
 	}
 }
 
+func testVtyshPath(t *testing.T, dir string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	vtysh := filepath.Join(dir, "test-vtysh")
+	if err := os.Symlink(exe, vtysh); err != nil {
+		t.Fatal(err)
+	}
+
+	return vtysh
+}
+
 func TestIncrementalRun(t *testing.T) {
 	t.Parallel()
-	trueBin := mustLookPath(t, "true")
 	falseBin := mustLookPath(t, "false")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = io.WriteString(w, minimalRipeBody)
+		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
+			t.Error(err)
+		}
 	}))
 	t.Cleanup(srv.Close)
 
 	dir := t.TempDir()
+	vtysh := testVtyshPath(t, dir)
 	f := Flags{
 		Country:       "RU",
 		FeedURL:       srv.URL,
@@ -411,7 +456,7 @@ func TestIncrementalRun(t *testing.T) {
 		FRRReloadMode: frr.ReloadModeIncremental,
 		ReloadOK:      true,
 		UpdateNft:     false,
-		VtyshBinary:   trueBin,
+		VtyshBinary:   vtysh,
 	}
 	f.ApplyDefaults()
 	if err := os.WriteFile(f.FRRConf, []byte(oldIncrementalConfig), 0o600); err != nil {
@@ -422,7 +467,7 @@ func TestIncrementalRun(t *testing.T) {
 	}
 	want := strings.Replace(
 		oldIncrementalConfig,
-		"10.1.2.3/8",
+		"203.0.113.0/24",
 		testPrefix1+" route-map MARK-RU-EXIT\n  network "+testPrefix2,
 		1,
 	)
@@ -441,9 +486,71 @@ func TestIncrementalRun(t *testing.T) {
 	if err := Run(t.Context(), f, "test", discardLogger(), nil); err == nil {
 		t.Fatal("expected forced incremental resync to invoke vtysh")
 	}
-	f.VtyshBinary = trueBin
+	f.VtyshBinary = vtysh
 	if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestFailedRollbackExitsWithoutWritingLastSuccess(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	for _, tc := range []struct {
+		name     string
+		previous string
+		interval time.Duration
+	}{
+		{"oneshot without marker", "", 0},
+		{"daemon with marker", "2000-01-01T00:00:00Z\n", time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			f := Flags{
+				Country:         "RU",
+				FeedURL:         srv.URL,
+				CacheFile:       filepath.Join(dir, "cache"),
+				LockFile:        filepath.Join(dir, "lock"),
+				FRRConf:         filepath.Join(dir, "frr.conf"),
+				FRRReloadMode:   frr.ReloadModeReload,
+				ReloadOK:        true,
+				VtyshBinary:     testVtyshPath(t, dir),
+				FRRReloadScript: mustLookPath(t, "false"),
+				RefreshInterval: tc.interval,
+				LastSuccessFile: filepath.Join(dir, "last-success"),
+			}
+			f.ApplyDefaults()
+			if tc.previous != "" {
+				if err := os.WriteFile(f.LastSuccessFile, []byte(tc.previous), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(f.FRRConf, []byte(oldIncrementalConfig), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			var log bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&log, nil))
+			code := ExecuteRuntime(ctx, f, "test", logger)
+			if code != 1 || ctx.Err() != nil || !strings.Contains(log.String(), frr.ErrRollbackFailed.Error()) {
+				t.Fatalf("code=%d ctx=%v log=%s", code, ctx.Err(), log.String())
+			}
+			got, err := os.ReadFile(f.LastSuccessFile)
+			if tc.previous == "" {
+				if !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected no last-success file, got %q, err=%v", got, err)
+				}
+			} else if err != nil || string(got) != tc.previous {
+				t.Fatalf("last-success changed after rollback failure: %q, err=%v", got, err)
+			}
+		})
 	}
 }
 

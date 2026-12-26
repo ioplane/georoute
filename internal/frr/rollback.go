@@ -4,187 +4,178 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
-	"os/exec"
-	"path/filepath"
+	"slices"
+	"sort"
 	"time"
 
+	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/fsio"
 )
 
-const rollbackBudgetMultiplier = 2
+// Leave five seconds for shutdown under the daemon's 15-second stop deadline.
+const rollbackTimeout = 10 * time.Second
 
-// ErrRolledBack indicates frr-reload failed and the previous live frr.conf was restored.
-var ErrRolledBack = errors.New("frr reload failed and backup restored")
-
-type (
-	// SyntaxCheckFunc validates a staged FRR configuration candidate via vtysh -C.
-	SyntaxCheckFunc func(ctx context.Context, vtyshPath, candidatePath string) error
-	// ReloadFunc applies a candidate FRR configuration to the running daemon.
-	ReloadFunc func(ctx context.Context, livePath, scriptPath string, timeout time.Duration) error
+var (
+	// ErrRolledBack indicates that all pre-transaction snapshots passed verification.
+	ErrRolledBack = errors.New("apply failed and rollback verified")
+	// ErrRollbackFailed reports a failed restore or an unverifiable final state.
+	ErrRollbackFailed = errors.New("rollback failed")
+	errPostCheck      = errors.New("transaction post-check failed")
+	errNftCoverage    = errors.New("restored nftables sets do not cover BGP prefix")
 )
 
-// ApplyOpts configures StageAndCheckConfig and ApplyConfigOpts.
-type ApplyOpts struct {
-	SyntaxCheck   SyntaxCheckFunc
-	Reload        ReloadFunc
-	ReloadScript  string
-	VtyshBinary   string
-	ReloadTimeout time.Duration
-	SkipReload    bool
-	PreValidated  bool
-}
-
-func (o ApplyOpts) resolvedVtysh() string {
-	if o.VtyshBinary != "" {
-		return o.VtyshBinary
+func (tx *transaction) commitPhase(ctx context.Context, before, after snapshot, changed bool) error {
+	cfg := &tx.cfg
+	var reloadAttempted bool
+	err := ctx.Err()
+	if err == nil && changed && cfg.ReloadOK && cfg.ReloadMode == ReloadModeIncremental {
+		err = tx.syncRuntime(ctx, before.runtime, after.runtime, cfg.Force)
 	}
-
-	return DefaultVtyshBinary
-}
-
-func (o ApplyOpts) resolvedSyntaxCheck() SyntaxCheckFunc {
-	if o.SyntaxCheck != nil {
-		return o.SyntaxCheck
+	if err == nil && changed {
+		err = tx.writeConfig(ctx, after.config)
 	}
-
-	return defaultSyntaxCheck
-}
-
-func (o ApplyOpts) resolvedReload() ReloadFunc {
-	if o.Reload != nil {
-		return o.Reload
+	if err == nil && changed && cfg.ReloadOK && cfg.ReloadMode == ReloadModeReload {
+		reloadAttempted = true
+		err = tx.reload(ctx)
 	}
-
-	return defaultReload
-}
-
-// StageAndCheckConfig writes newContents to a sibling staging file and runs
-// `vtysh -C -f` without modifying livePath.
-func StageAndCheckConfig(ctx context.Context, livePath, newContents string, opts ApplyOpts) error {
-	dir := filepath.Dir(livePath)
-	tmp, err := os.CreateTemp(dir, filepath.Base(livePath)+".staging.*")
+	if err == nil {
+		err = tx.verify(ctx, after)
+	}
 	if err != nil {
-		return fmt.Errorf("create staging temp: %w", err)
-	}
-	stagedPath := tmp.Name()
-	defer fsio.RemoveQuietly(stagedPath)
-
-	if _, err := tmp.WriteString(newContents); err != nil {
-		fsio.CloseQuietly(tmp)
-
-		return fmt.Errorf("write staging: %w", err)
-	}
-	if err := tmp.Chmod(fsio.DefaultConfigMode); err != nil {
-		fsio.CloseQuietly(tmp)
-
-		return fmt.Errorf("chmod staging: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("close staging: %w", err)
-	}
-
-	if err := opts.resolvedSyntaxCheck()(ctx, opts.resolvedVtysh(), stagedPath); err != nil {
-		return fmt.Errorf("syntax check: %w", err)
+		return tx.rollback(ctx, before, err, reloadAttempted)
 	}
 
 	return nil
 }
 
-// ApplyConfigOpts atomically swaps livePath and runs frr-reload with byte-exact
-// rollback on reload failure.
-func ApplyConfigOpts(ctx context.Context, livePath, newContents string, opts ApplyOpts) error {
-	if opts.SkipReload {
-		if err := fsio.AtomicWrite(livePath, []byte(newContents)); err != nil {
-			return fmt.Errorf("write live without reload: %w", err)
-		}
-
-		return nil
+func (tx *transaction) writeConfig(ctx context.Context, text string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("before writing frr.conf: %w", err)
 	}
-
-	if !opts.PreValidated {
-		if err := StageAndCheckConfig(ctx, livePath, newContents, opts); err != nil {
-			return err
-		}
-	}
-
-	backup, readErr := os.ReadFile(livePath)
-	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
-		return fmt.Errorf("read live for backup: %w", readErr)
-	}
-
-	timeout := opts.ReloadTimeout
-	if timeout <= 0 {
-		timeout = DefaultReloadTimeout
-	}
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackBudgetMultiplier*timeout)
-	defer cancel()
-
-	if err := fsio.AtomicWrite(livePath, []byte(newContents)); err != nil {
-		return fmt.Errorf("write live: %w", err)
-	}
-
-	reloadFn := opts.resolvedReload()
-	reloadErr := reloadFn(commitCtx, livePath, opts.ReloadScript, timeout)
-	if reloadErr == nil {
-		return nil
-	}
-
-	return rollbackConfig(commitCtx, livePath, backup, reloadErr, reloadFn, opts.ReloadScript, timeout)
-}
-
-func rollbackConfig(
-	ctx context.Context,
-	livePath string,
-	backup []byte,
-	reloadErr error,
-	reloadFn ReloadFunc,
-	scriptPath string,
-	timeout time.Duration,
-) error {
-	if backup == nil {
-		return fmt.Errorf("reload: %w (no backup to restore — fresh install path)", reloadErr)
-	}
-	restoreErr := fsio.AtomicWrite(livePath, backup)
-	if restoreErr != nil {
-		return errors.Join(
-			fmt.Errorf("reload: %w", reloadErr),
-			fmt.Errorf("restore: %w", restoreErr),
-		)
-	}
-	rollbackReloadErr := reloadFn(ctx, livePath, scriptPath, timeout)
-	if rollbackReloadErr != nil {
-		return errors.Join(
-			fmt.Errorf("reload: %w", reloadErr),
-			fmt.Errorf("rollback reload: %w", rollbackReloadErr),
-		)
-	}
-
-	return fmt.Errorf("%w: %w", ErrRolledBack, reloadErr)
-}
-
-func defaultSyntaxCheck(ctx context.Context, vtyshPath, path string) error {
-	cmd := exec.CommandContext(ctx, vtyshPath, "-C", "-f", path)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Env = []string{envPATH}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("vtysh -C: %w", err)
+	if err := tx.write(tx.cfg.ConfPath, []byte(text)); err != nil {
+		return fmt.Errorf("write frr.conf: %w", err)
 	}
 
 	return nil
 }
 
-func defaultReload(ctx context.Context, path, scriptPath string, timeout time.Duration) error {
-	reloadCtx, cancel := context.WithTimeout(ctx, timeout)
+func (tx *transaction) rollback(ctx context.Context, before snapshot, cause error, reloadAttempted bool) error {
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(reloadCtx, scriptPath, "--reload", path)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Env = []string{envPATH}
-	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("frr-reload: %w", err)
+	restore := *tx
+	restore.cfg.ReloadTimeout = rollbackTimeout
+	restore.cfg.NftTimeout = rollbackTimeout
+	err := restore.restoreState(restoreCtx, before, reloadAttempted)
+	if err != nil {
+		return errors.Join(cause, ErrRollbackFailed, err)
+	}
+
+	return errors.Join(cause, ErrRolledBack)
+}
+
+func (tx *transaction) restoreState(ctx context.Context, before snapshot, reloadAttempted bool) error {
+	var nftErr, reloadErr, runtimeErr error
+	syncNeeded := reloadAttempted || (tx.cfg.ReloadOK && tx.cfg.ReloadMode == ReloadModeIncremental)
+	if tx.cfg.UpdateNft {
+		nftErr = tx.applyNft(ctx, tx.renderNft(before.nft))
+		nftErr = errors.Join(nftErr, tx.verifyNft(ctx, before.nft))
+		// A full reload can announce file prefixes before reconciliation restores the runtime snapshot.
+		if nftErr == nil && reloadAttempted {
+			nftErr = before.nft.checkCoverage(before.file)
+		}
+		if nftErr == nil && syncNeeded {
+			nftErr = before.nft.checkCoverage(before.runtime)
+		}
+	}
+	fileErr := tx.restoreConfig(ctx, before.config)
+	if nftErr != nil {
+		// Never reannounce routes without confirmed policy routing for both families.
+		return errors.Join(nftErr, fileErr, tx.verify(ctx, before))
+	}
+	if reloadAttempted && fileErr == nil {
+		reloadErr = tx.reload(ctx)
+	}
+	if syncNeeded {
+		var current networks
+		current, runtimeErr = tx.readRuntime(ctx, before.runtime)
+		if runtimeErr == nil {
+			runtimeErr = tx.syncRuntime(ctx, current, before.runtime, false)
+		}
+	}
+	checkErr := tx.verify(ctx, before)
+
+	return errors.Join(fileErr, reloadErr, runtimeErr, checkErr)
+}
+
+func (n networks) checkCoverage(routes networks) error {
+	for i, set := range n {
+		for _, p := range routes[i] {
+			// nftCover merges siblings, so one interval must contain the entire prefix.
+			idx := sort.Search(len(set), func(j int) bool {
+				return cover.LastAddr(set[j]).Compare(p.Addr()) >= 0
+			})
+			if idx == len(set) || !set[idx].Contains(p.Addr()) || set[idx].Bits() > p.Bits() {
+				return fmt.Errorf("%w: %s", errNftCoverage, p)
+			}
+		}
+	}
+
+	return nil
+}
+
+func (tx *transaction) restoreConfig(ctx context.Context, backup string) error {
+	raw, err := fsio.ReadRegularBounded(tx.cfg.ConfPath, maxConfigBytes, false)
+	if err != nil {
+		return fmt.Errorf("read frr.conf before restore: %w", err)
+	}
+	if string(raw) == backup {
+		return nil
+	}
+
+	return tx.writeConfig(ctx, backup)
+}
+
+func (tx *transaction) verify(ctx context.Context, want snapshot) error {
+	raw, fileErr := fsio.ReadRegularBounded(tx.cfg.ConfPath, maxConfigBytes, false)
+	if fileErr == nil && string(raw) != want.config {
+		fileErr = fmt.Errorf("%w: frr.conf differs", errPostCheck)
+	}
+	runtime, runtimeErr := tx.readRuntime(ctx, want.runtime)
+	if runtimeErr == nil && !runtime.equal(want.runtime) {
+		runtimeErr = fmt.Errorf("%w: running BGP networks differ", errPostCheck)
+	}
+	var nftErr error
+	if tx.cfg.UpdateNft {
+		nftErr = tx.verifyNft(ctx, want.nft)
+	}
+	if err := errors.Join(fileErr, runtimeErr, nftErr, ctx.Err()); err != nil {
+		return fmt.Errorf("verify transaction: %w", err)
+	}
+
+	return nil
+}
+
+func (n networks) equal(other networks) bool {
+	for i, ps := range n {
+		add, del := cover.PrefixDiff(ps, other[i])
+		if len(add)+len(del) != 0 {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (tx *transaction) verifyNft(ctx context.Context, want networks) error {
+	got, err := tx.readNft(ctx)
+	if err != nil {
+		return err
+	}
+	for i, name := range [familyCount]string{tx.cfg.NftSetV4, tx.cfg.NftSetV6} {
+		if !slices.Equal(got[i], cover.Aggregate(want[i])) {
+			return fmt.Errorf("%w: nft set %s differs", errPostCheck, name)
+		}
 	}
 
 	return nil

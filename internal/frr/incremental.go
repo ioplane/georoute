@@ -5,15 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
-	"os"
-	"os/exec"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/ioplane/georoute/internal/cover"
-	"github.com/ioplane/georoute/internal/fsio"
 )
 
 const (
@@ -23,20 +19,31 @@ const (
 	networkRouteMapIdx = 3
 	asnDecimalBase     = 10
 	asnBitSize         = 32
+	asnPartBits        = 16
 	minRouterBGPFields = 3
-	vrfRouterBGPFields = 5
-	batchTempFileMode  = 0o600
+	bgpOptionFields    = 2
 )
 
 // ErrFeedBlock reports a malformed FRR marker block, foreign statement, or invalid BGP context.
 var ErrFeedBlock = errors.New("invalid FRR feed block or BGP context")
 
-type incrementalFamilyBlock struct {
-	begin  string
-	end    string
-	family string
-	next   []netip.Prefix
-	isV4   bool
+const (
+	ipv4 = iota
+	ipv6
+	familyCount
+)
+
+type (
+	networks [familyCount][]netip.Prefix
+	routers  [familyCount]string
+)
+
+func families() [familyCount]string {
+	return [familyCount]string{"address-family ipv4 unicast", "address-family ipv6 unicast"}
+}
+
+func validPrefix(p netip.Prefix, v4 bool) bool {
+	return p.IsValid() && p.Bits() > 0 && !p.Addr().Is4In6() && p.Addr().Is4() == v4 && p == p.Masked()
 }
 
 // FeedNetworks parses and validates existing `network <cidr> route-map <rm>` lines inside body.
@@ -54,56 +61,171 @@ func FeedNetworks(body, rm string, v4 bool) ([]netip.Prefix, error) {
 			return nil, ErrFeedBlock
 		}
 		p, err := netip.ParsePrefix(fields[networkPrefixIdx])
-		if err != nil || p.Addr().Is4In6() || p.Addr().Is4() != v4 {
+		if err != nil || !validPrefix(p, v4) {
 			return nil, ErrFeedBlock
 		}
-		old = append(old, p.Masked())
+		old = append(old, p)
 	}
 
 	return old, nil
 }
 
-// BGPContext verifies that before ends inside a valid `router bgp <asn> [vrf <name>]`
-// and matching `address-family` stanza.
+type bgpIdentity struct {
+	vrf  string
+	view string
+	asn  uint32
+}
+
+type bgpScope struct {
+	header string
+	af     string
+	id     bgpIdentity
+}
+
+// FRR accepts network directly under router bgp as IPv4 unicast.
+func (s *bgpScope) networkFamily() string {
+	if s.af == "" && s.header != "" {
+		return families()[ipv4]
+	}
+
+	return s.af
+}
+
+func parseRouterASN(value string) (uint32, error) {
+	high, low, dotted := strings.Cut(value, ".")
+	if !dotted {
+		asn, err := strconv.ParseUint(value, asnDecimalBase, asnBitSize)
+		if err != nil || asn == 0 {
+			return 0, ErrFeedBlock
+		}
+
+		return uint32(asn), nil
+	}
+
+	hi, err := strconv.ParseUint(high, asnDecimalBase, asnPartBits)
+	if err != nil {
+		return 0, ErrFeedBlock
+	}
+	lo, err := strconv.ParseUint(low, asnDecimalBase, asnPartBits)
+	if err != nil || (hi == 0 && lo == 0) {
+		return 0, ErrFeedBlock
+	}
+
+	return uint32(hi)<<asnPartBits | uint32(lo), nil
+}
+
+func parseRouterBGP(header string) (bgpIdentity, error) {
+	fields := strings.Fields(header)
+	if len(fields) < minRouterBGPFields || fields[0] != "router" || fields[1] != "bgp" {
+		return bgpIdentity{}, ErrFeedBlock
+	}
+	asn, err := parseRouterASN(fields[2])
+	if err != nil {
+		return bgpIdentity{}, err
+	}
+
+	id := bgpIdentity{asn: asn}
+	if !id.parseOptions(fields[minRouterBGPFields:]) {
+		return bgpIdentity{asn: asn}, fmt.Errorf("%w: unsupported BGP header %q", ErrFeedBlock, header)
+	}
+
+	return id, nil
+}
+
+func (id *bgpIdentity) parseOptions(options []string) bool {
+	var notation bool
+	for len(options) >= bgpOptionFields {
+		key, value := options[0], options[1]
+		switch key {
+		case "vrf", "view":
+			if id.vrf != "" || id.view != "" || !frrName.MatchString(value) {
+				return false
+			}
+			if key == "vrf" {
+				id.vrf = value
+			} else {
+				id.view = value
+			}
+		case "as-notation":
+			if notation || (value != "plain" && value != "dot" && value != "dot+") {
+				return false
+			}
+			notation = true
+		default:
+			return false
+		}
+		options = options[bgpOptionFields:]
+	}
+
+	return len(options) == 0
+}
+
+// BGPContext returns the router header enclosing the requested address family.
 func BGPContext(before, family string) (string, error) {
-	var router, af string
+	var scope bgpScope
 	for raw := range strings.SplitSeq(before, "\n") {
-		line := strings.TrimSpace(raw)
-		switch {
-		case strings.HasPrefix(line, "router bgp "):
-			router, af = line, ""
-		case strings.HasPrefix(line, "address-family "):
-			af = line
-		case line == "exit-address-family":
-			af = ""
-		case (line == "exit" && af == "") || line == "end" || strings.HasPrefix(line, "router "):
-			router, af = "", ""
+		if err := scope.advance(strings.TrimSpace(raw)); err != nil {
+			return "", err
 		}
 	}
-	if !validRouterBGPHeader(router) || af != family {
+	if scope.header == "" || scope.af != family {
 		return "", ErrFeedBlock
 	}
 
-	return router, nil
+	return scope.header, nil
 }
 
-func validRouterBGPHeader(router string) bool {
-	fields := strings.Fields(router)
-	if len(fields) != minRouterBGPFields && len(fields) != vrfRouterBGPFields {
-		return false
+func normalizeBGPHeader(line string) string {
+	const keyword = "address-family"
+	if strings.HasPrefix(line, "router") {
+		return strings.Join(strings.Fields(line), " ")
 	}
-	if fields[0] != "router" || fields[1] != "bgp" {
-		return false
+	if len(line) < len(keyword) || !strings.EqualFold(line[:len(keyword)], keyword) {
+		return line
 	}
-	asn, err := strconv.ParseUint(fields[2], asnDecimalBase, asnBitSize)
-	if err != nil || asn == 0 {
-		return false
+	family := strings.ToLower(strings.Join(strings.Fields(line), " "))
+	switch family {
+	case "address-family ipv4":
+		return families()[ipv4]
+	case "address-family ipv6":
+		return families()[ipv6]
+	default:
+		return family
 	}
-	if len(fields) == vrfRouterBGPFields {
-		return fields[3] == "vrf" && frrName.MatchString(fields[4])
+}
+
+func (s *bgpScope) advance(line string, targets ...uint32) error {
+	line = normalizeBGPHeader(line)
+	switch {
+	case line == "router bgp", strings.HasPrefix(line, "router bgp "):
+		return s.enterRouter(line, targets)
+	case strings.HasPrefix(line, "address-family "):
+		s.af = line
+	case line == "exit-address-family", line == "exit" && s.af != "":
+		s.af = ""
+	case line == "exit", line == "end", strings.HasPrefix(line, "router "),
+		strings.HasPrefix(line, "route-map "), strings.HasPrefix(line, "interface "):
+		*s = bgpScope{}
 	}
 
-	return true
+	return nil
+}
+
+func (s *bgpScope) enterRouter(line string, targets []uint32) error {
+	id, err := parseRouterBGP(line)
+	if err != nil {
+		if id.asn == 0 || slices.Contains(targets, id.asn) {
+			return err
+		}
+		// During marker discovery an unsupported stanza cannot own a marker.
+		// The full scan checks every stanza once both target ASNs are known.
+		*s = bgpScope{}
+
+		return nil
+	}
+	*s = bgpScope{header: line, id: id}
+
+	return nil
 }
 
 // IncrementalBatch builds a make-before-break `vtysh -f` command batch transforming
@@ -112,60 +234,133 @@ func IncrementalBatch(cfgText string, cfg Config, v4, v6 []netip.Prefix) (string
 	if !frrName.MatchString(cfg.RouteMap) || !frrName.MatchString(cfg.MarkerPrefix) {
 		return "", ErrFeedBlock
 	}
-	b4, e4, b6, e6 := Markers(cfg.MarkerPrefix)
-	blocks := []incrementalFamilyBlock{
-		{begin: b4, end: e4, family: "address-family ipv4 unicast", next: v4, isV4: true},
-		{begin: b6, end: e6, family: "address-family ipv6 unicast", next: v6, isV4: false},
-	}
-	var batch strings.Builder
-	for _, block := range blocks {
-		if err := appendFamilyIncrementalBatch(&batch, cfgText, cfg, block); err != nil {
-			return "", err
-		}
+	r, old, err := markerNetworks(cfgText, cfg)
+	if err != nil {
+		return "", err
 	}
 
-	return batch.String(), nil
+	next := networks{v4, v6}
+	if err := next.validate(); err != nil {
+		return "", err
+	}
+
+	return r.batch(cfg.RouteMap, old, next, cfg.Force), nil
 }
 
-func appendFamilyIncrementalBatch(
-	batch *strings.Builder,
-	cfgText string,
-	cfg Config,
-	block incrementalFamilyBlock,
-) error {
-	before, body, err := CutStrictMarkerBlock(cfgText, block.begin, block.end)
-	if err != nil {
-		return err
-	}
-	router, err := BGPContext(before, block.family)
-	if err != nil {
-		return err
-	}
-	old, err := FeedNetworks(body, cfg.RouteMap, block.isV4)
-	if err != nil {
-		return err
-	}
-	add, del := cover.PrefixDiff(old, block.next)
-	if cfg.Force && len(add)+len(del) == 0 && len(block.next) > 0 {
-		add = append([]netip.Prefix(nil), block.next...)
-		slices.SortFunc(add, netip.Prefix.Compare)
-	}
-	if len(add)+len(del) == 0 {
-		return nil
-	}
-	batch.WriteString(router + "\n " + block.family + "\n")
-	for _, p := range add {
-		if !p.IsValid() || p.Addr().Is4In6() || p.Addr().Is4() != block.isV4 {
-			return ErrFeedBlock
+func (n networks) validate() error {
+	for i, ps := range n {
+		for _, p := range ps {
+			if !validPrefix(p, i == ipv4) {
+				return ErrFeedBlock
+			}
 		}
-		batch.WriteString("  network " + p.String() + " route-map " + cfg.RouteMap + "\n")
 	}
-	for _, p := range del {
-		batch.WriteString("  no network " + p.String() + " route-map " + cfg.RouteMap + "\n")
-	}
-	batch.WriteString(" exit-address-family\nexit\n")
 
 	return nil
+}
+
+func markerNetworks(text string, cfg Config) (routers, networks, error) {
+	b4, e4, b6, e6 := Markers(cfg.MarkerPrefix)
+	begin, end := [familyCount]string{b4, b6}, [familyCount]string{e4, e6}
+	var r routers
+	var old networks
+	for i, family := range families() {
+		before, body, err := CutStrictMarkerBlock(text, begin[i], end[i])
+		if err != nil {
+			return routers{}, networks{}, err
+		}
+		r[i], err = BGPContext(before, family)
+		if err != nil {
+			return routers{}, networks{}, err
+		}
+		old[i], err = FeedNetworks(body, cfg.RouteMap, i == ipv4)
+		if err != nil {
+			return routers{}, networks{}, err
+		}
+	}
+	if err := r.checkOutsideMarkers(text, cfg.RouteMap, begin, end); err != nil {
+		return routers{}, networks{}, err
+	}
+
+	return r, old, nil
+}
+
+// A full reload applies the entire file, but rollback checks coverage only for the marker blocks.
+func (r routers) checkOutsideMarkers(text, routeMap string, begin, end [familyCount]string) error {
+	afs := families()
+	var ids [familyCount]bgpIdentity
+	for i, header := range r {
+		id, err := parseRouterBGP(header)
+		if err != nil {
+			return err
+		}
+		ids[i] = id
+	}
+	var scope bgpScope
+	var inside bool
+	for raw := range strings.SplitSeq(text, "\n") {
+		switch raw {
+		case begin[ipv4], begin[ipv6]:
+			inside = true
+		case end[ipv4], end[ipv6]:
+			inside = false
+		}
+		if inside {
+			continue
+		}
+		line := strings.TrimSpace(raw)
+		if err := scope.advance(line, ids[ipv4].asn, ids[ipv6].asn); err != nil {
+			return err
+		}
+		i := slices.Index(afs[:], scope.networkFamily())
+		if i < 0 || ids[i] != scope.id {
+			continue
+		}
+		fields := strings.Fields(line)
+		if networkUsesRouteMap(fields, routeMap) {
+			return fmt.Errorf("%w: network %q route-map %s outside managed markers in %s %s",
+				ErrFeedBlock, fields[networkPrefixIdx], routeMap, scope.header, afs[i])
+		}
+	}
+
+	return nil
+}
+
+func networkUsesRouteMap(fields []string, routeMap string) bool {
+	if len(fields) < networkFieldsCount || fields[0] != "network" {
+		return false
+	}
+	for i := networkKeywordIdx; i+1 < len(fields); i++ {
+		if fields[i] == "route-map" && fields[i+1] == routeMap {
+			return true
+		}
+	}
+
+	return false
+}
+
+func (r routers) batch(routeMap string, current, target networks, force bool) string {
+	var batch strings.Builder
+	for i, family := range families() {
+		add, del := cover.PrefixDiff(current[i], target[i])
+		if force {
+			add = slices.Clone(target[i])
+			slices.SortFunc(add, netip.Prefix.Compare)
+		}
+		if len(add)+len(del) == 0 {
+			continue
+		}
+		batch.WriteString(r[i] + "\n " + family + "\n")
+		for _, p := range add {
+			batch.WriteString("  network " + p.String() + " route-map " + routeMap + "\n")
+		}
+		for _, p := range del {
+			batch.WriteString("  no network " + p.String() + " route-map " + routeMap + "\n")
+		}
+		batch.WriteString(" exit-address-family\nexit\n")
+	}
+
+	return batch.String()
 }
 
 // CutStrictMarkerBlock extracts the prefix before begin and the body between
@@ -179,104 +374,100 @@ func CutStrictMarkerBlock(cfg, begin, end string) (string, string, error) {
 	if (body != "" && !strings.HasSuffix(body, "\n")) || (after != "" && !strings.HasPrefix(after, "\n")) {
 		return "", "", ErrFeedBlock
 	}
-	if strings.Count(cfg, begin) != 1 || strings.Count(cfg, end) != 1 {
+	if strings.Count(cfg, strings.TrimSpace(begin)) != 1 || strings.Count(cfg, strings.TrimSpace(end)) != 1 {
 		return "", "", ErrFeedBlock
 	}
 
 	return before, body, nil
 }
 
-// ReverseIncrementalBatch inverts `network` and `no network` statements for compensating rollback.
-func ReverseIncrementalBatch(batch string) string {
-	var rev strings.Builder
-	for line := range strings.SplitSeq(batch, "\n") {
-		switch {
-		case strings.HasPrefix(line, "  no network "):
-			rev.WriteString("  network " + strings.TrimPrefix(line, "  no network ") + "\n")
-		case strings.HasPrefix(line, "  network "):
-			rev.WriteString("  no network " + strings.TrimPrefix(line, "  network ") + "\n")
-		case line != "":
-			rev.WriteString(line + "\n")
+func (tx *transaction) readRuntime(ctx context.Context, target networks) (networks, error) {
+	raw, err := tx.frrCommand(ctx, tx.vtysh(), "-c", "show running-config")
+	if err != nil {
+		return networks{}, fmt.Errorf("show running-config: %w", err)
+	}
+
+	return tx.routers.parseRuntime(string(raw), tx.cfg.RouteMap, target)
+}
+
+func (r routers) parseRuntime(text, routeMap string, target networks) (networks, error) {
+	if !strings.HasSuffix(strings.TrimSpace(text), "\nend") {
+		return networks{}, fmt.Errorf("%w: incomplete running configuration", ErrFeedBlock)
+	}
+	var result networks
+	for i, family := range families() {
+		id, err := parseRouterBGP(r[i])
+		if err != nil {
+			return networks{}, err
+		}
+		ps, err := runtimeFamily(text, id, family, routeMap, target[i], i == ipv4)
+		if err != nil {
+			return networks{}, fmt.Errorf("read %s %s: %w", r[i], family, err)
+		}
+		result[i] = ps
+	}
+
+	return result, nil
+}
+
+func runtimeFamily(
+	text string, wantRouter bgpIdentity, family, routeMap string, target []netip.Prefix, v4 bool,
+) ([]netip.Prefix, error) {
+	var scope bgpScope
+	var found bool
+	var result []netip.Prefix
+	wanted := make(map[netip.Prefix]bool, len(target))
+	for _, p := range target {
+		wanted[p] = true
+	}
+	for raw := range strings.SplitSeq(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if err := scope.advance(line, wantRouter.asn); err != nil {
+			return nil, err
+		}
+		if scope.id != wantRouter {
+			continue
+		}
+		found = true
+		if scope.networkFamily() != family {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "network" {
+			continue
+		}
+		p, managed, err := runtimeNetwork(fields, routeMap, v4)
+		if err != nil {
+			return nil, err
+		}
+		if managed {
+			result = append(result, p)
+		} else if wanted[p] {
+			return nil, fmt.Errorf("%w: conflicting network %s", ErrFeedBlock, p)
 		}
 	}
+	if !found {
+		return nil, ErrFeedBlock
+	}
 
-	return rev.String()
+	return result, nil
 }
 
-// ApplyIncremental acquires the shared frr.conf flock and runs ApplyIncrementalLocked.
-func ApplyIncremental(ctx context.Context, cfg Config, old []byte, next, batch string) error {
-	lockPath := filepath.Join(filepath.Dir(cfg.ConfPath), SharedLockName)
-	frrLock, err := fsio.AcquireLockWait(ctx, lockPath)
-	if err != nil {
-		return fmt.Errorf("acquire shared frr lock: %w", err)
+func runtimeNetwork(fields []string, routeMap string, v4 bool) (netip.Prefix, bool, error) {
+	if len(fields) <= networkPrefixIdx {
+		return netip.Prefix{}, false, ErrFeedBlock
 	}
-	defer fsio.CloseQuietly(frrLock)
-
-	return ApplyIncrementalLocked(ctx, cfg, old, next, batch)
-}
-
-// ApplyIncrementalLocked executes a vtysh incremental batch and commits next to
-// cfg.ConfPath, attempting compensating runtime and on-disk rollback on error.
-func ApplyIncrementalLocked(ctx context.Context, cfg Config, old []byte, next, batch string) error {
-	if batch == "" {
-		if err := fsio.AtomicWrite(cfg.ConfPath, []byte(next)); err != nil {
-			return fmt.Errorf("write unchanged frr.conf: %w", err)
-		}
-
-		return nil
+	p, err := netip.ParsePrefix(fields[networkPrefixIdx])
+	if err != nil || p.Addr().Is4() != v4 || p.Addr().Is4In6() || p != p.Masked() {
+		return netip.Prefix{}, false, ErrFeedBlock
 	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("before incremental update: %w", err)
+	if len(fields) == networkFieldsCount && fields[networkKeywordIdx] == "route-map" &&
+		fields[networkRouteMapIdx] == routeMap && p.Bits() > 0 {
+		return p, true, nil
+	}
+	if slices.Contains(fields, routeMap) {
+		return netip.Prefix{}, false, ErrFeedBlock
 	}
 
-	timeout := cfg.ReloadTimeout
-	if timeout <= 0 {
-		timeout = DefaultReloadTimeout
-	}
-	vtysh := cfg.VtyshBinary
-	if vtysh == "" {
-		vtysh = DefaultVtyshBinary
-	}
-
-	commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
-	defer cancel()
-
-	dir := filepath.Dir(cfg.ConfPath)
-	if err := runVtyshBatch(commitCtx, dir, vtysh, batch); err != nil {
-		revertErr := runVtyshBatch(commitCtx, dir, vtysh, ReverseIncrementalBatch(batch))
-		restoreErr := fsio.AtomicWrite(cfg.ConfPath, old)
-
-		return errors.Join(fmt.Errorf("vtysh batch failed; runtime rollback attempted: %w", err), revertErr, restoreErr)
-	}
-
-	if writeErr := fsio.AtomicWrite(cfg.ConfPath, []byte(next)); writeErr != nil {
-		revertErr := runVtyshBatch(commitCtx, dir, vtysh, ReverseIncrementalBatch(batch))
-
-		return errors.Join(fmt.Errorf("write frr.conf after vtysh: %w", writeErr), revertErr)
-	}
-
-	return nil
-}
-
-func runVtyshBatch(ctx context.Context, dir, vtyshBinary, batch string) error {
-	tmp, err := os.CreateTemp(dir, ".georoute-*")
-	if err != nil {
-		return fmt.Errorf("create batch: %w", err)
-	}
-	tmpName := tmp.Name()
-	defer fsio.RemoveQuietly(tmpName)
-
-	chmodErr := tmp.Chmod(batchTempFileMode)
-	_, writeErr := tmp.WriteString(batch)
-	if err := errors.Join(chmodErr, writeErr, tmp.Close()); err != nil {
-		return fmt.Errorf("write batch: %w", err)
-	}
-
-	cmd := exec.CommandContext(ctx, vtyshBinary, "-f", tmpName)
-	cmd.Env = []string{envPATH}
-	if runErr := cmd.Run(); runErr != nil {
-		return fmt.Errorf("vtysh -f: %w", runErr)
-	}
-
-	return nil
+	return p, false, nil
 }

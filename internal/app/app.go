@@ -104,31 +104,33 @@ func ExecuteRuntime(sigCtx context.Context, flags Flags, version string, logger 
 		defer shutdownHealthServer(sigCtx, hs)
 	}
 
-	var lastRunOK atomic.Bool
-	work := buildCycleWork(flags, version, logger, m, &lastRunOK)
+	runCtx, stop := context.WithCancel(sigCtx)
+	defer stop()
+	var lastRunOK, rollbackFailed atomic.Bool
+	work := buildCycleWork(flags, version, logger, m, &lastRunOK, func() {
+		rollbackFailed.Store(true)
+		stop()
+	})
 
 	if flags.RefreshInterval > 0 {
-		loopErr := telemetry.RefreshLoop(
-			sigCtx,
-			flags.RefreshInterval,
-			work,
-			telemetry.DefaultTickerFactory,
-			logger,
-			m,
-		)
+		loopErr := telemetry.RefreshLoop(runCtx, flags.RefreshInterval, work, telemetry.DefaultTickerFactory, logger, m)
 		if loopErr != nil {
 			logger.Error("refresh loop exited", slog.String("err", loopErr.Error()))
 
 			return 1
 		}
 
+		if rollbackFailed.Load() {
+			return 1
+		}
+
 		return 0
 	}
 
-	work(sigCtx)
-	if hs != nil {
+	work(runCtx)
+	if hs != nil && !rollbackFailed.Load() {
 		logger.Info("oneshot complete; parking until SIGTERM")
-		<-sigCtx.Done()
+		<-runCtx.Done()
 	}
 	if !lastRunOK.Load() {
 		return 1
@@ -191,6 +193,7 @@ func buildCycleWork(
 	processLogger *slog.Logger,
 	m *telemetry.Metrics,
 	lastRunOK *atomic.Bool,
+	onRollbackFailure func(),
 ) func(context.Context) {
 	return func(parentCtx context.Context) {
 		cycleCtx, cancel := context.WithTimeout(parentCtx, flags.RunTimeout)
@@ -206,6 +209,9 @@ func buildCycleWork(
 				m.ObserveRun(telemetry.ResultError, time.Since(runStart))
 			}
 			lastRunOK.Store(false)
+			if errors.Is(runErr, frr.ErrRollbackFailed) {
+				onRollbackFailure()
+			}
 
 			return
 		}
