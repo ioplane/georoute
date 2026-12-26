@@ -238,9 +238,6 @@ func consumeIPLocateASNRow(rec []string, snap *Snapshot) error {
 	if asn == 0 {
 		return nil
 	}
-	if _, exists := snap.ASNs[asn]; exists {
-		return nil
-	}
 	cc := strings.ToUpper(strings.TrimSpace(rec[2]))
 	if !IsExternalCountryCode(cc) {
 		cc = ""
@@ -252,7 +249,7 @@ func consumeIPLocateASNRow(rec []string, snap *Snapshot) error {
 		domain = strings.TrimSpace(rec[5])
 	}
 	pt := provenance.ClassifyProvider(org, name, domain)
-	snap.ASNs[asn] = ASNMeta{Country: cc, Org: org, Domain: domain, Provider: pt}
+	snap.RecordASNInfo(asn, ASNMeta{Country: cc, Org: org, Domain: domain, Provider: pt})
 
 	return nil
 }

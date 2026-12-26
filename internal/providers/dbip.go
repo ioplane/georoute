@@ -166,9 +166,7 @@ func ParseDBIPASNCSV(r io.Reader, snap *Snapshot) error {
 		}
 		org := strings.TrimSpace(rec[3])
 		pt := provenance.ClassifyProvider(org, org, "")
-		if _, exists := snap.ASNs[asn]; !exists {
-			snap.ASNs[asn] = ASNMeta{Org: org, Provider: pt}
-		}
+		snap.RecordASNInfo(asn, ASNMeta{Org: org, Provider: pt})
 	}
 	if rows == 0 {
 		return fmt.Errorf("%w: empty dbip ASN CSV", ErrFormat)

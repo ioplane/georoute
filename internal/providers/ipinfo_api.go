@@ -191,7 +191,23 @@ func fetchSingleIPInfoASN(
 		return IPInfoASNDetails{}, fmt.Errorf("%w: decode ipinfo AS%d JSON: %w", ErrFormat, asn, err)
 	}
 
+	if err := validateIPInfoASN(details.ASN, asn); err != nil {
+		return IPInfoASNDetails{}, err
+	}
+
 	return details, nil
+}
+
+func validateIPInfoASN(raw string, expected uint32) error {
+	if raw == "" {
+		return nil
+	}
+	asn, err := ParseASNOptional(raw)
+	if err != nil || asn != expected {
+		return fmt.Errorf("%w: ipinfo ASN does not match AS%d", ErrFormat, expected)
+	}
+
+	return nil
 }
 
 func fetchIPInfoBatchChunk(
@@ -288,25 +304,32 @@ func consumeIPInfoBatchMap(
 	}
 	slices.Sort(keys)
 
-	consumed := 0
+	entries := make([]IPInfoASNDetails, 0, len(keys))
 	for _, key := range keys {
 		if !strings.HasPrefix(strings.ToUpper(key), "AS") {
 			continue
 		}
-		consumed++
+		asn, parseErr := ParseASNOptional(key)
+		if parseErr != nil || asn == 0 {
+			return fmt.Errorf("%w: invalid ipinfo batch key %q", ErrFormat, key)
+		}
 		var details IPInfoASNDetails
 		if err := jsonv2.Unmarshal(batchMap[key], &details); err != nil {
 			return fmt.Errorf("%w: decode ipinfo batch entry %q: %w", ErrFormat, key, err)
 		}
-		if details.ASN == "" {
-			details.ASN = key
+		if err := validateIPInfoASN(details.ASN, asn); err != nil {
+			return err
 		}
+		details.ASN = key
+		entries = append(entries, details)
+	}
+	if len(entries) == 0 {
+		return fmt.Errorf("%w: ipinfo batch response contains zero AS entries", ErrFormat)
+	}
+	for _, details := range entries {
 		if err := consumeIPInfoASNDetails(details, targetCountry, rejectRPKIInvalid, snap); err != nil {
 			return err
 		}
-	}
-	if consumed == 0 {
-		return fmt.Errorf("%w: ipinfo batch response contains zero AS entries", ErrFormat)
 	}
 
 	return nil
@@ -324,14 +347,12 @@ func consumeIPInfoASNDetails(
 	}
 	asnCC := strings.ToUpper(strings.TrimSpace(d.Country))
 	pt := classifyIPInfoTypeAndOrg(d.Type, d.Name, d.Domain)
-	if IsExternalCountryCode(asnCC) {
-		snap.ASNs[asn] = ASNMeta{
-			Country:  asnCC,
-			Org:      strings.TrimSpace(d.Name),
-			Domain:   strings.TrimSpace(d.Domain),
-			Provider: pt,
-		}
-	}
+	recordIPInfoASN(snap, asn, ASNMeta{
+		Country:  asnCC,
+		Org:      strings.TrimSpace(d.Name),
+		Domain:   strings.TrimSpace(d.Domain),
+		Provider: pt,
+	})
 
 	for _, item := range slices.Concat(d.Prefixes, d.Prefixes6) {
 		if err := appendIPInfoASNPrefix(item, asn, asnCC, pt, targetCountry, rejectRPKIInvalid, snap); err != nil {
@@ -363,6 +384,16 @@ func appendIPInfoASNPrefix(
 		return nil
 	}
 
+	pt := asnProvider
+	specific := provenance.ClassifyProvider(item.Name, item.Name, item.Domain)
+	// Unmatched names default to enterprise and must not prevent ASN catalog enrichment.
+	if specific != provenance.ProviderUnknown && specific != provenance.ProviderEnterprise {
+		snap.RecordASNInfo(asn, ASNMeta{Provider: specific})
+		if pt == provenance.ProviderUnknown {
+			pt = specific
+		}
+	}
+
 	rawCC := strings.ToUpper(strings.TrimSpace(item.Country))
 	if rawCC == "" {
 		rawCC = fallbackCC
@@ -370,13 +401,6 @@ func appendIPInfoASNPrefix(
 	effCC, ok := EffectiveCountry(rawCC, targetCountry)
 	if !ok {
 		return nil
-	}
-	pt := asnProvider
-	if item.Name != "" || item.Domain != "" {
-		specific := provenance.ClassifyProvider(item.Name, item.Name, item.Domain)
-		if specific != provenance.ProviderUnknown {
-			pt = specific
-		}
 	}
 	snap.Observations = append(snap.Observations, provenance.Observation{
 		Prefix:    p,
@@ -489,11 +513,7 @@ func consumeIPInfoJSONLRow(row *ipinfoJSONLRow, targetCountry string, snap *Snap
 	anon := isIPInfoRowAnonymous(row)
 	pt := classifyIPInfoJSONLProvider(row, asType, asName, asDomain, anon)
 
-	if asn != 0 && IsExternalCountryCode(rawCC) {
-		if _, exists := snap.ASNs[asn]; !exists {
-			snap.ASNs[asn] = ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt}
-		}
-	}
+	recordIPInfoASN(snap, asn, ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt})
 	appendIPInfoObservations(prefixes, rawCC, targetCountry, pt, asn, anon, snap)
 
 	return nil

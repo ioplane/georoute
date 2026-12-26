@@ -106,7 +106,7 @@ GeoRoute записывает файл кандидатов только пос�
 | `--ipinfo-url` | `GEOROUTE_IPINFO_URL` | `ipinfo_lite.csv.gz` | URL или локальный путь базы IPinfo (CSV/CSV.GZ или JSONL/JSON.GZ). |
 | `--ipinfo-api-url` | `GEOROUTE_IPINFO_API_URL` | `https://ipinfo.io` | Базовый URL REST API IPinfo для `/AS{asn}` и `/batch`. |
 | `--ipinfo-asns` | `GEOROUTE_IPINFO_ASNS` | `""` | Список ASN через запятую для опроса через IPinfo `/AS{asn}` или `/batch`. |
-| `--ipinfo-batch-asns` | `GEOROUTE_IPINFO_BATCH_ASNS` | `false` | Обогащать найденные национальные ASN через `POST /batch?filter=1` IPinfo. |
+| `--ipinfo-batch-asns` | `GEOROUTE_IPINFO_BATCH_ASNS` | `false` | Добавить все ASN, найденные до отбора маршрутов BGP, к `--ipinfo-asns`. IPinfo использует `GET /AS{asn}/json` для одного ASN или `POST /batch?filter=1` для нескольких ASN. |
 | `--iplocate-token-file` | `GEOROUTE_IPLOCATE_TOKEN_FILE` | `""` | Опциональный файл `0600` с ключом IPLocate для коммерческих выгрузок. |
 | `--iplocate-country-url` / `--iplocate-asn-url` | `GEOROUTE_IPLOCATE_*_URL` | ежедневные URL | URL или локальные пути ZIP/CSV баз IPLocate IP-to-Country и IP-to-ASN. |
 | `--iplocate-allow-open-fallback` | `GEOROUTE_IPLOCATE_ALLOW_OPEN_FALLBACK` | `true` | Переходить на открытые базы IPLocate CC BY 4.0 при ключе без прав download. |

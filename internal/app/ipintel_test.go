@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,8 @@ import (
 	"github.com/ioplane/georoute/internal/frr"
 	"github.com/ioplane/georoute/internal/gobgp"
 	"github.com/ioplane/georoute/internal/ipintel"
+	"github.com/ioplane/georoute/internal/provenance"
+	"github.com/ioplane/georoute/internal/providers"
 )
 
 const (
@@ -37,6 +40,7 @@ type fakeIPIntelServer struct {
 	prefixes   atomic.Value
 	blocklists atomic.Value
 	onASNs     atomic.Value
+	asns       atomic.Value
 	server     *httptest.Server
 	caFile     string
 	statusCode atomic.Int32
@@ -48,6 +52,7 @@ type ipintelPrefixItem struct {
 	Country string `json:"country"`
 	Source  string `json:"source"`
 	Policy  string `json:"policy"`
+	ASN     uint32 `json:"asn,omitempty"`
 }
 
 //nolint:tagliatelle // External IP intelligence API wire schema uses nextCursor.
@@ -141,6 +146,13 @@ func (fs *fakeIPIntelServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 
 			return
 		}
+		if body, ok := fs.asns.Load().(string); ok {
+			if _, err := io.WriteString(w, body); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+			}
+
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 	default:
 		w.WriteHeader(http.StatusNotFound)
@@ -155,6 +167,527 @@ func writeTokenFile(t *testing.T, dir, value string) string {
 	}
 
 	return path
+}
+
+func ipintelTestFlags(t *testing.T, items []ipintelPrefixItem, catalog string) Flags {
+	t.Helper()
+	dir := t.TempDir()
+	srv := newFakeIPIntelServer(t, "tok", items, nil)
+	srv.asns.Store(`{"items":[` + catalog + `],"nextCursor":null}`)
+	f := Flags{
+		Country:          "UZ",
+		Source:           SourceIPIntel,
+		IPIntelURL:       srv.server.URL,
+		IPIntelCAFile:    srv.caFile,
+		IPIntelTokenFile: writeTokenFile(t, dir, "tok"),
+		Target:           TargetFile,
+		TargetMode:       TargetModeRender,
+		TargetOutput:     filepath.Join(dir, "out.txt"),
+	}
+	f.ApplyDefaults()
+
+	return f
+}
+
+func TestIPIntelRejectsUnconfirmedRecords(t *testing.T) {
+	t.Parallel()
+	const isp = `{"asn":64496,"org":"Example ISP"}`
+	for _, tc := range []struct {
+		name    string
+		source  string
+		policy  string
+		catalog string
+		asn     uint32
+	}{
+		{"override", "operator_override", "201", isp, 64496},
+		{"proxy", "ip2location_proxy", "203", isp, 64496},
+		{"missing", testSourceBGP, "201", isp, 0},
+		{"unmatched", testSourceBGP, "202", isp, 64497},
+		{"unclassified", testSourceBGP, "203", isp + `,{"asn":64497,"org":"Example Ltd"}`, 64497},
+		{"conflict", testSourceBGP, "201", isp + `,{"asn":64496,"org":"Example VPN"}`, 64496},
+		{"unattributed block", "ip2location_proxy", "block", isp, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := ipintelTestFlags(t, []ipintelPrefixItem{
+				{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "201", ASN: 64496},
+				{Prefix: "192.0.2.0/24", Country: "UZ", Source: tc.source, Policy: tc.policy, ASN: tc.asn},
+			}, tc.catalog)
+			for _, sources := range []string{"", "ipintel"} {
+				f.Multi.Sources = sources
+				for _, byProvider := range []bool{true, false} {
+					f.Multi.PolicyByProvider = byProvider
+					f.Multi.ExcludeProviderTypes = ""
+					if !byProvider {
+						f.Multi.ExcludeProviderTypes = "vpn"
+					}
+					if err := Run(t.Context(), f, "test", discardLogger(), nil); err == nil {
+						t.Fatalf("accepted invalid record with sources=%q, policy-by-provider=%t", sources, byProvider)
+					}
+					if _, err := os.Stat(f.TargetOutput); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("unexpected output after failure: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestIPIntelRejectsCatalogConflict(t *testing.T) {
+	t.Parallel()
+	f := ipintelTestFlags(t, []ipintelPrefixItem{
+		{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "201", ASN: 64496},
+	}, `{"asn":64496,"org":"Example ISP"}`)
+	f.Multi.Sources = "ipintel"
+	f.Multi.PolicyByProvider = true
+	f.Multi.ASNCatalogSource = filepath.Join(t.TempDir(), "catalog.json")
+	if err := os.WriteFile(f.Multi.ASNCatalogSource, []byte(`[{"asn":64496,"provider_type":"vpn"}]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertProviderConflict(t, f, "64496")
+}
+
+func assertProviderConflict(t *testing.T, f Flags, asn string) {
+	t.Helper()
+	assertFormatErrorWithoutOutput(t, f, "conflicting provider for ASN "+asn)
+}
+
+func assertFormatErrorWithoutOutput(t *testing.T, f Flags, want string) {
+	t.Helper()
+	err := Run(t.Context(), f, "test", discardLogger(), nil)
+	if !errors.Is(err, providers.ErrFormat) || !strings.Contains(err.Error(), want) {
+		t.Errorf("expected ErrFormat containing %q, got %v", want, err)
+	}
+	if _, statErr := os.Stat(f.TargetOutput); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unexpected output after format error: %v", statErr)
+	}
+}
+
+func TestIPIntelRejectsCatalogOnlyConflictWithMRT(t *testing.T) {
+	t.Parallel()
+	var rib bytes.Buffer
+	if err := writeRIB(&rib, 1); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "rib.mrt")
+	if err := os.WriteFile(path, rib.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const catalog = `{"asn":64497,"org":"Example ISP"},{"asn":64511,"org":"Example ISP"}`
+	for _, flag := range []string{"exclude-provider-types", "policy-by-provider"} {
+		t.Run(flag, func(t *testing.T) {
+			t.Parallel()
+			f := ipintelTestFlags(t, []ipintelPrefixItem{
+				{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "201", ASN: 64497},
+			}, catalog)
+			f.Multi.Sources = "ipintel,mrt"
+			f.Multi.MRTSources = path
+			f.Multi.ASNCatalogSource = writeConflictCSV(t, "64511,UZ,vpn,Example VPN\n")
+			if flag == "policy-by-provider" {
+				f.Multi.PolicyByProvider = true
+			} else {
+				f.Multi.ExcludeProviderTypes = "vpn"
+			}
+			assertProviderConflict(t, f, "64511")
+		})
+	}
+}
+
+func TestLocalASNConflictBeforeRouting(t *testing.T) {
+	t.Parallel()
+	for _, sources := range []string{"geofeed,mrt", "geofeed"} {
+		t.Run(strings.ReplaceAll(sources, ",", "_"), func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			f := Flags{
+				Country:      "UZ",
+				Source:       SourceMulti,
+				Target:       TargetFile,
+				TargetMode:   TargetModeRender,
+				TargetOutput: filepath.Join(dir, "out.txt"),
+			}
+			f.ApplyDefaults()
+			f.Multi.Sources = sources
+			f.Multi.ExcludeProviderTypes = "vpn"
+			f.Multi.GeofeedSources = writeConflictCSV(t, "192.0.2.0/24,UZ,,,\n")
+			f.Multi.ASNCatalogSource = writeConflictCSV(t, "64496,UZ,vpn,Example VPN\n64496,UZ,isp,Example ISP\n")
+			// Opening the missing RIB would mask the catalog conflict.
+			f.Multi.MRTSources = filepath.Join(dir, "missing.mrt")
+			assertProviderConflict(t, f, "64496")
+		})
+	}
+}
+
+func TestIPIntelConflictOrder(t *testing.T) {
+	t.Parallel()
+	const (
+		isp = "198.51.100.0,198.51.100.127,64496,Example ISP\n"
+		vpn = "198.51.100.128,198.51.100.255,64496,Example VPN\n"
+	)
+	for _, tc := range []struct {
+		name    string
+		sources string
+		rows    string
+	}{
+		{"isp-first", "dbip,ipintel", isp + vpn},
+		{"vpn-first", "dbip,ipintel", vpn + isp},
+		{"ipinfo-iplocate-ipintel", "ipinfo,iplocate,ipintel", ""},
+		{"ipinfo-ipintel-iplocate", "ipinfo,ipintel,iplocate", ""},
+		{"iplocate-ipinfo-ipintel", "iplocate,ipinfo,ipintel", ""},
+		{"iplocate-ipintel-ipinfo", "iplocate,ipintel,ipinfo", ""},
+		{"ipintel-ipinfo-iplocate", "ipintel,ipinfo,iplocate", ""},
+		{"ipintel-iplocate-ipinfo", "ipintel,iplocate,ipinfo", ""},
+	} {
+		for _, flag := range []string{"exclude-provider-types", "policy-by-provider"} {
+			t.Run(tc.name+"/"+flag, func(t *testing.T) {
+				t.Parallel()
+				f := ipintelTestFlags(t, []ipintelPrefixItem{
+					{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "201", ASN: 64496},
+				}, `{"asn":64496,"org":"Example ISP"}`)
+				f.Multi.Sources = tc.sources
+				if flag == "policy-by-provider" {
+					f.Multi.PolicyByProvider = true
+				} else {
+					f.Multi.ExcludeProviderTypes = "vpn"
+				}
+				if tc.rows != "" {
+					f.Multi.DBIPASNURL = writeConflictCSV(t, tc.rows)
+					f.Multi.DBIPCountryURL = writeConflictCSV(t, "198.51.100.0,198.51.100.255,UZ\n")
+				} else {
+					configureIPInfoConflict(t, &f.Multi)
+				}
+				assertProviderConflict(t, f, "64496")
+			})
+		}
+	}
+}
+
+func writeConflictCSV(t *testing.T, body string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "feed.csv")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	return path
+}
+
+func configureIPInfoConflict(t *testing.T, mf *MultiSourceFlags) {
+	t.Helper()
+	mf.IPLocateCountryURL = writeConflictCSV(t, "198.51.100.0/24,AS,UZ\n")
+	mf.IPLocateASNURL = writeConflictCSV(t, "198.51.100.0/24,64496,UZ,Example ISP,Example ISP\n"+
+		"203.0.113.0/24,64498,UZ,Example ISP,Example ISP\n")
+	mf.IPInfoURL = writeConflictCSV(t, "network,country_code,asn,as_name\n"+
+		"192.0.2.0/24,UZ,AS64497,Example ISP\n203.0.113.0/24,DE,AS64498,Example ISP\n"+
+		"2001:db8::/48,DE,AS64500,Example ISP\n2001:db8:1::/48,,AS64501,Example ISP\n")
+	mf.IPInfoASNs = "AS64498,AS64499"
+	want := []string{"AS64496", "AS64497", "AS64498", "AS64499", "AS64500", "AS64501"}
+	const response = `{"AS64496":{"name":"Example VPN"},"AS64497":{"country":"UZ","type":"isp"},
+		"AS64498":{"country":"UZ","type":"isp"},"AS64499":{"country":"UZ","type":"isp"},
+		"AS64500":{"country":"DE","type":"isp"},"AS64501":{"type":"isp"}}`
+	configureIPInfoBatch(t, mf, want, response)
+}
+
+func configureIPInfoBatch(t *testing.T, mf *MultiSourceFlags, want []string, response string) {
+	t.Helper()
+	mf.IPInfoTokenFile = writeTokenFile(t, t.TempDir(), "tok")
+	mf.IPInfoBatchASNs = true
+	mf.AllowInsecureLoopback = true
+
+	var calls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		var got []string
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("decode batch: %v", err)
+
+			return
+		}
+		if r.Method != http.MethodPost || r.URL.Path != "/batch" || !slices.Equal(got, want) {
+			t.Errorf("got %s %s %v, want POST /batch %v", r.Method, r.URL.Path, got, want)
+		}
+		if _, err := io.WriteString(w, response); err != nil {
+			t.Errorf("write batch: %v", err)
+		}
+	}))
+	t.Cleanup(func() {
+		api.Close()
+		if n := calls.Load(); n != 1 {
+			t.Errorf("got %d IPinfo requests, want 1", n)
+		}
+	})
+	mf.IPInfoAPIURL = api.URL
+}
+
+func TestIPInfoBatchWithoutASNMetadata(t *testing.T) {
+	t.Parallel()
+	const (
+		response = `{"AS64496":{"name":"Example VPN"},"AS64497":{"type":"isp"}}`
+		csv      = "network,country_code,asn,as_name\n192.0.2.0/24,,AS64496,\n198.51.100.0/24,UZ,AS64497,Example ISP\n"
+		jsonl    = `{"network":"192.0.2.0/24","country_code":"","asn":"AS64496","as_name":""}` + "\n" +
+			`{"network":"198.51.100.0/24","country_code":"UZ","asn":"AS64497","as_name":"Example ISP"}`
+	)
+	for name, body := range map[string]string{"feed.csv": csv, "feed.jsonl": jsonl} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			f := ipintelTestFlags(t, []ipintelPrefixItem{
+				{Prefix: "192.0.2.0/24", Country: "UZ", Source: testSourceBGP, Policy: "201", ASN: 64496},
+			}, `{"asn":64496,"org":"Example ISP"}`)
+			f.Multi.Sources = "ipinfo,ipintel"
+			f.Multi.ExcludeProviderTypes = "vpn"
+			f.Multi.IPInfoURL = filepath.Join(t.TempDir(), name)
+			if err := os.WriteFile(f.Multi.IPInfoURL, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			configureIPInfoBatch(t, &f.Multi, []string{"AS64496", "AS64497"}, response)
+			assertProviderConflict(t, f, "64496")
+		})
+	}
+}
+
+func TestObservationProviderConflict(t *testing.T) {
+	t.Parallel()
+	snap := providers.NewSnapshot()
+	snap.RecordASNInfo(64496, providers.ASNMeta{Provider: provenance.ProviderVPN})
+	snap.Observations = []provenance.Observation{{OriginASN: 64496, Provider: provenance.ProviderISP}}
+	var f Flags
+	if err := validateProviderCatalog(f, snap); err != nil {
+		t.Fatal(err)
+	}
+	f.Multi.PolicyByProvider = true
+	if err := validateProviderCatalog(f, snap); !errors.Is(err, providers.ErrFormat) {
+		t.Fatalf("expected observation conflict, got %v", err)
+	}
+}
+
+func TestIPInfoASNPrefixPolicy(t *testing.T) {
+	t.Parallel()
+	const (
+		vpn     = `{"asn":"AS64496","name":"Example VPN","prefixes":[{"netblock":"192.0.2.0/24","country":"UZ","name":"Example Ltd"}]}`
+		isp     = `{"asn":"AS64496","name":"Example ISP","prefixes":[{"netblock":"192.0.2.0/24","country":"UZ","name":"Example VPN"}]}`
+		unnamed = `{"prefixes":[{"netblock":"192.0.2.0/24","country":"UZ","name":"Example Ltd"}]}`
+		ispOnly = `{"prefixes":[{"netblock":"192.0.2.0/24","country":"UZ","name":"Example ISP"}]}`
+		wrongAS = `{"asn":"AS64497","prefixes":[{"netblock":"192.0.2.0/24","country":"UZ","name":"Example ISP"}]}`
+		csvVPN  = "192.0.2.0/24,,AS64496,Example VPN\n"
+	)
+	for _, tc := range []struct {
+		name       string
+		details    string
+		csvRow     string
+		exclude    string
+		want       string
+		byProvider bool
+	}{
+		{"unfiltered", vpn, "", "", "192.0.2.0/24\n198.51.100.0/24", false},
+		{"exclude-provider-types", vpn, "", "vpn", testIPIntelV4, false},
+		{"policy-by-provider", vpn, "", "", testIPIntelV4, true},
+		{"explicit-conflict", isp, "", "vpn", "", false},
+		{"catalog-exclude-provider-types", unnamed, csvVPN, "vpn", testIPIntelV4, false},
+		{"catalog-policy-by-provider", unnamed, csvVPN, "", testIPIntelV4, true},
+		{"prefix-conflict-exclude-provider-types", ispOnly, csvVPN, "vpn", "", false},
+		{"prefix-conflict-policy-by-provider", ispOnly, csvVPN, "", "", true},
+		{"asn-mismatch-exclude-provider-types", wrongAS, csvVPN, "vpn", "", false},
+		{"asn-mismatch-policy-by-provider", wrongAS, csvVPN, "", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := Flags{
+				Country:      "UZ",
+				Source:       SourceMulti,
+				Target:       TargetFile,
+				TargetMode:   TargetModeRender,
+				TargetOutput: filepath.Join(t.TempDir(), "out.txt"),
+			}
+			f.ApplyDefaults()
+			f.Multi.Sources = "ipinfo"
+			f.Multi.IPInfoURL = writeConflictCSV(t, "network,country_code,asn,as_name\n"+tc.csvRow+"198.51.100.0/24,UZ,AS64497,Example ISP\n")
+			if tc.csvRow == "" {
+				f.Multi.IPInfoASNs = "AS64496"
+			}
+			f.Multi.ExcludeProviderTypes = tc.exclude
+			f.Multi.PolicyByProvider = tc.byProvider
+			response := `{"AS64496":` + tc.details + `,"AS64497":{"type":"isp"}}`
+			configureIPInfoBatch(t, &f.Multi, []string{"AS64496", "AS64497"}, response)
+			if tc.details == wrongAS {
+				assertFormatErrorWithoutOutput(t, f, "ipinfo ASN does not match AS64496")
+
+				return
+			}
+			if tc.want == "" {
+				assertProviderConflict(t, f, "64496")
+
+				return
+			}
+			if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(f.TargetOutput)
+			if err != nil || strings.TrimSpace(string(got)) != tc.want {
+				t.Fatalf("got routes %q, %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestIPInfoExplicitASNBeforeBGPTools(t *testing.T) {
+	t.Parallel()
+	f := ipintelTestFlags(t, []ipintelPrefixItem{
+		{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "201", ASN: 64497},
+	}, `{"asn":64497,"org":"Example ISP"}`)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/AS64496/json" {
+			t.Errorf("unexpected IPinfo request: %s %s", r.Method, r.URL.Path)
+		}
+		if _, err := io.WriteString(w, `{"asn":"AS64496","country":"UZ","type":"hosting"}`); err != nil {
+			t.Errorf("write ASN: %v", err)
+		}
+	}))
+	t.Cleanup(api.Close)
+	f.Multi.Sources = "ipinfo,bgptools,ipintel"
+	f.Multi.IPInfoASNs = "AS64496"
+	f.Multi.IPInfoBatchASNs = true
+	f.Multi.IPInfoTokenFile = writeTokenFile(t, t.TempDir(), "tok")
+	f.Multi.IPInfoAPIURL = api.URL
+	f.Multi.AllowInsecureLoopback = true
+	f.Multi.BGPToolsAutoCountryASNs = true
+	f.Multi.PolicyByProvider = true
+	f.Multi.GoBGPPolicyFilter = "202"
+	f.BGPToolsAgent = "test test@example.org"
+	f.BGPToolsCache = t.TempDir()
+	for name, body := range map[string]string{
+		"asns.csv":    "asn,name,class\nAS64496,Example Hosting,Hosting\n",
+		"table.jsonl": `{"CIDR":"192.0.2.0/24","ASN":64496}`,
+	} {
+		if err := os.WriteFile(filepath.Join(f.BGPToolsCache, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(f.TargetOutput)
+	if err != nil || strings.TrimSpace(string(got)) != "192.0.2.0/24" {
+		t.Fatalf("expected only the enriched BGP route, got %q, %v", got, err)
+	}
+}
+
+func TestIPIntelProviderPolicy(t *testing.T) {
+	t.Parallel()
+	const catalog = `{"asn":64496,"org":"Example Hosting"},{"asn":64497,"org":"Example VPN"}`
+	for _, sources := range []string{"", "ipintel"} {
+		t.Run("sources="+sources, func(t *testing.T) {
+			t.Parallel()
+			f := ipintelTestFlags(t, []ipintelPrefixItem{
+				{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "203", ASN: 64496},
+				{Prefix: "198.51.100.0/25", Country: "UZ", Source: "ipinfo", Policy: "202", ASN: 64497},
+				{Prefix: "198.51.100.128/26", Country: "UZ", Source: "rfc8805_geofeed", Policy: "ignore"},
+			}, catalog)
+			f.Multi.Sources = sources
+			f.Multi.PolicyByProvider = true
+			f.Multi.GoBGPPolicyFilter = "202"
+			if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(f.TargetOutput)
+			if err != nil || strings.TrimSpace(string(got)) != "198.51.100.128/25" {
+				t.Fatalf("provider policy returned %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestIPIntelFormatErrorsDiscardPartialResults(t *testing.T) {
+	t.Parallel()
+	valid := ipintel.PrefixRecord{Prefix: netip.MustParsePrefix(testIPIntelV4), Source: testSourceBGP, Policy: "201"}
+	for _, bad := range []ipintel.PrefixRecord{
+		{Source: "invalid", Policy: "201"},
+		{Source: testSourceBGP, Policy: "invalid"},
+		{Source: "operator_override", Policy: "ignore"},
+		{Source: "ip2location_proxy", Policy: "202"},
+	} {
+		got, err := ipintelObservations(Flags{}, []ipintel.PrefixRecord{valid, bad}, nil, nil)
+		if !errors.Is(err, providers.ErrFormat) || got != nil {
+			t.Fatalf("invalid metadata %+v returned %v, %v", bad, got, err)
+		}
+	}
+	f := Flags{Multi: MultiSourceFlags{ExcludeProviderTypes: "invalid"}}
+	got, err := ipintelObservations(f, []ipintel.PrefixRecord{valid}, nil, nil)
+	if !errors.Is(err, ErrMultiSource) || got != nil {
+		t.Fatalf("invalid filter returned %v, %v", got, err)
+	}
+	for _, tc := range []struct {
+		want error
+		bad  provenance.Observation
+	}{
+		{providers.ErrFormat, provenance.Observation{Prefix: valid.Prefix, Policy: "invalid"}},
+		{cover.ErrInvalidPrefix, provenance.Observation{Policy: provenance.Policy201}},
+		{cover.ErrInvalidPrefix, provenance.Observation{Policy: provenance.PolicyBlock}},
+	} {
+		snap, splitErr := splitIPIntelRecords([]provenance.Observation{
+			{Prefix: valid.Prefix, Policy: provenance.Policy201},
+			tc.bad,
+		}, nil, nil)
+		if !errors.Is(splitErr, tc.want) || snap.v4 != nil || snap.v6 != nil ||
+			snap.blocksV4 != nil || snap.blocksV6 != nil {
+			t.Fatalf("invalid observation returned %+v, %v", snap, splitErr)
+		}
+	}
+}
+
+func TestIPIntelOriginAndExclusions(t *testing.T) {
+	t.Parallel()
+	records := []ipintel.PrefixRecord{
+		{Prefix: netip.MustParsePrefix(testIPIntelV4), Source: testSourceBGP, Policy: "203", OriginASN: 64496},
+		{Prefix: netip.MustParsePrefix(testIPIntelV6), Source: "ipinfo", Policy: "202", OriginASN: 64497},
+		{Prefix: netip.MustParsePrefix("192.0.2.0/25"), Source: "ip2location_proxy", Policy: "block", OriginASN: 64496},
+		{Prefix: netip.MustParsePrefix("192.0.2.128/25"), Source: "ip2location_proxy", Policy: "ignore"},
+	}
+	catalog := []ipintel.ASNRecord{{ASN: 64496, Org: "Example ISP"}, {ASN: 64497, Org: "Example Hosting"}}
+	f := Flags{Multi: MultiSourceFlags{ExcludeProviderTypes: "hosting"}}
+	got, err := ipintelObservations(f, records, catalog, nil)
+	if err != nil || len(got.Observations) != 3 {
+		t.Fatalf("observations = %v, %v", got, err)
+	}
+	obs := got.Observations
+	if obs[0].OriginASN != 64496 || obs[0].Provider != provenance.ProviderISP || obs[0].Policy != provenance.Policy203 ||
+		obs[1].OriginASN != 64497 || obs[1].Provider != provenance.ProviderHosting ||
+		obs[1].Policy != provenance.PolicyBlock || obs[2].Policy != provenance.PolicyBlock {
+		t.Fatalf("unexpected attribution: %+v", obs)
+	}
+	blocks, err := ipintelObservations(f, records[2:], catalog, nil)
+	if err != nil || len(blocks.Observations) != 1 || blocks.Observations[0].Policy != provenance.PolicyBlock {
+		t.Fatalf("block-only snapshot = %v, %v", blocks, err)
+	}
+}
+
+func TestIPIntelLocalAuthorityAndGeofeed(t *testing.T) {
+	t.Parallel()
+	f := ipintelTestFlags(t, []ipintelPrefixItem{
+		{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "201"},
+		{Prefix: "198.51.100.0/25", Country: "UZ", Source: "ip2location_proxy", Policy: "block"},
+		{Prefix: "198.51.100.128/25", Country: "UZ", Source: "rfc8805_geofeed", Policy: "ignore"},
+	}, "")
+	dir := t.TempDir()
+	f.Multi.Sources = "ipintel,geofeed"
+	f.Multi.GeofeedSources = filepath.Join(dir, "geofeed.csv")
+	f.Multi.BlocklistSources = filepath.Join(dir, "blocks.txt")
+	f.ExtrasV4File = filepath.Join(dir, "extras.txt")
+	for path, body := range map[string]string{
+		f.Multi.GeofeedSources:   "198.51.100.192/26,,,,\n",
+		f.Multi.BlocklistSources: "198.51.100.0/27\n",
+		f.ExtrasV4File:           "198.51.100.0/26\n",
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(f.TargetOutput)
+	if err != nil || strings.TrimSpace(string(got)) != "198.51.100.32/27\n198.51.100.128/26" {
+		t.Fatalf("unexpected authority resolution: %q, %v", got, err)
+	}
 }
 
 func TestValidateStartupSourceAndCountry(t *testing.T) {
@@ -367,6 +900,68 @@ func TestIPIntelFailClosedCases(t *testing.T) {
 	f.ExtrasV4File = extrasFile
 	if err := Run(t.Context(), f, "test", discardLogger(), nil); !errors.Is(err, cover.ErrEmptyCover) {
 		t.Fatalf("empty prefixes got %v, want cover.ErrEmptyCover", err)
+	}
+	f.Multi.Sources = "ipintel"
+	f.Target = TargetFile
+	f.TargetMode = TargetModeRender
+	f.TargetOutput = filepath.Join(dir, "empty.txt")
+	assertRejected := func(t *testing.T, flags Flags, want error) {
+		t.Helper()
+		if err := Run(t.Context(), flags, "test", discardLogger(), nil); !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+		if _, err := os.Stat(flags.TargetOutput); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected output after failure: %v", err)
+		}
+	}
+	assertRejected(t, f, cover.ErrEmptyCover)
+
+	t.Run("ignore only with extras", func(t *testing.T) {
+		t.Parallel()
+		flags := ipintelTestFlags(t, []ipintelPrefixItem{
+			{Prefix: testIPIntelV4, Country: "UZ", Source: "rfc8805_geofeed", Policy: "ignore"},
+		}, "")
+		flags.Multi.Sources = "ipintel"
+		flags.ExtrasV4File = extrasFile
+		assertRejected(t, flags, cover.ErrEmptyCover)
+	})
+
+	dbipASN := filepath.Join(dir, "dbip-asn.csv")
+	dbipCountry := filepath.Join(dir, "dbip-country.csv")
+	catalog := filepath.Join(dir, "catalog.json")
+	for path, body := range map[string]string{
+		dbipASN:     "198.51.100.0,198.51.100.255,64496,Example VPN\n",
+		dbipCountry: "198.51.100.0,198.51.100.255,UZ\n",
+		catalog:     `[{"asn":64496,"provider_type":"isp"}]`,
+	} {
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sources := range []string{"ipintel,dbip", "dbip,ipintel"} {
+		for _, tc := range []struct {
+			name       string
+			exclude    string
+			byProvider bool
+		}{
+			{"exclude-provider-types", "vpn", false},
+			{"policy-by-provider", "", true},
+		} {
+			t.Run(strings.ReplaceAll(sources, ",", "_")+"/"+tc.name, func(t *testing.T) {
+				t.Parallel()
+				flags := ipintelTestFlags(t, []ipintelPrefixItem{
+					{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "201", ASN: 64496},
+				}, `{"asn":64496,"org":"Example ISP"}`)
+				flags.Multi.Sources = sources
+				flags.Multi.ExcludeProviderTypes = tc.exclude
+				flags.Multi.PolicyByProvider = tc.byProvider
+				flags.Multi.DBIPASNURL = dbipASN
+				flags.Multi.DBIPCountryURL = dbipCountry
+				assertRejected(t, flags, providers.ErrFormat)
+				flags.Multi.ASNCatalogSource = catalog
+				assertRejected(t, flags, providers.ErrFormat)
+			})
+		}
 	}
 
 	srv.prefixes.Store([]ipintelPrefixItem{{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "201"}})

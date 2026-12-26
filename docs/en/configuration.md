@@ -105,7 +105,7 @@ Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk 
 | `--ipinfo-url` | `GEOROUTE_IPINFO_URL` | `ipinfo_lite.csv.gz` | IPinfo CSV/CSV.GZ or JSONL/JSON.GZ URL or local path. |
 | `--ipinfo-api-url` | `GEOROUTE_IPINFO_API_URL` | `https://ipinfo.io` | IPinfo REST API base URL for `/AS{asn}` and `/batch`. |
 | `--ipinfo-asns` | `GEOROUTE_IPINFO_ASNS` | `""` | Comma-separated ASNs queried via IPinfo `/AS{asn}` or `/batch`. |
-| `--ipinfo-batch-asns` | `GEOROUTE_IPINFO_BATCH_ASNS` | `false` | Enrich discovered national ASNs via IPinfo `POST /batch?filter=1`. |
+| `--ipinfo-batch-asns` | `GEOROUTE_IPINFO_BATCH_ASNS` | `false` | Add all ASNs discovered before BGP selection to `--ipinfo-asns`. IPinfo uses `GET /AS{asn}/json` for one ASN or `POST /batch?filter=1` for multiple ASNs. |
 | `--iplocate-token-file` | `GEOROUTE_IPLOCATE_TOKEN_FILE` | `""` | Optional `0600` IPLocate API key file for daily commercial downloads. |
 | `--iplocate-country-url` / `--iplocate-asn-url` | `GEOROUTE_IPLOCATE_*_URL` | daily URLs | IPLocate IP-to-Country and IP-to-ASN ZIP/CSV URLs or local paths. |
 | `--iplocate-allow-open-fallback` | `GEOROUTE_IPLOCATE_ALLOW_OPEN_FALLBACK` | `true` | Fall back to IPLocate open CC BY 4.0 daily archive on lookup-only keys. |

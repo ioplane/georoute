@@ -6,7 +6,7 @@ status: "active"
 
 # IP intelligence TLS 1.3 client
 
-This document specifies the `--source=ipintel` protocol contract, file permissions, cursor bounds, and set-subtraction verification implemented by `internal/ipintel` and `ipintel_source.go`.
+This guide covers the IP intelligence client in `internal/ipintel` and its use in `internal/app`.
 
 ## CLI and environment flags
 
@@ -33,7 +33,46 @@ Each cycle executes six deterministic steps:
 
 ## Wire contract and resource bounds
 
-Prefix page items carry `prefix`, `country`, `source` (`operator_override`, `ip2location_proxy`, `rfc8805_geofeed`, `bgp_rpki_irr`, `rir_delegated`, `ripestat`, `ipinfo`, `iplocate`, `dbip_lite`, or `ip2location_lite`), and `policy` (`201`, `202`, `203`, `block`, or `ignore`). Optional `GET /v1/asns` metadata enriches provider classification when `ipintel` runs inside `--source=multi`. Blocklist items are canonical CIDR strings. Every response page must contain a non-null `items` array and either a non-empty string `nextCursor` or explicit `nextCursor: null`.
+Each `/v1/prefixes` item must contain a canonical `prefix`, the requested `country`, and a valid pair of `source` and `policy`.
+One invalid item rejects the entire snapshot in both single-source and multi-source mode.
+
+| Remote `source` | Allowed `policy` |
+|---|---|
+| `ip2location_proxy` | `block`, `ignore` |
+| `rfc8805_geofeed`, `bgp_rpki_irr`, `rir_delegated`, `ripestat`, `ipinfo`, `iplocate`, `dbip_lite`, `ip2location_lite` | `201`, `202`, `203`, `block`, `ignore` |
+
+Only local `--extras-v4-file` and `--extras-v6-file` entries can claim `operator_override`.
+In multi-source mode, static exclusions (rank `0`) take precedence over local overrides (rank `10`), then VPN and proxy blocks (rank `15`).
+GeoRoute skips remote `ignore` rows before merging, even for `rfc8805_geofeed`.
+If no rows remain, GeoRoute rejects the snapshot even when local extras exist.
+In multi-source mode, a snapshot containing only `block` rows can still exclude routes from other sources.
+In a [direct RFC 8805 geofeed](data-sources.md), a blank country still suppresses lower-ranked claims.
+
+### Origin ASN and provider policy
+
+A prefix may include a numeric `asn` from `1` through `4294967294`.
+GeoRoute rejects explicit `null`, strings and out-of-range values.
+For example, `"asn":64496` links a prefix to `{"asn":64496,"org":"Example Hosting"}` in `GET /v1/asns`.
+
+If either `--exclude-provider-types` or `--policy-by-provider` is active, both modes require a nonempty ASN catalog.
+Every row except `ignore` must have an ASN and a matching organization that the classifier recognizes.
+The default `enterprise` classification does not confirm a match.
+GeoRoute rejects duplicate ASNs in the IPIntel catalog.
+With either provider flag, GeoRoute aborts the cycle if two known provider types disagree for any ASN.
+This includes conflicting rows in one catalog and entries in `/v1/asns` without a corresponding prefix.
+IPinfo retains known provider types even when the country is missing.
+
+In [multi-source mode](data-sources.md), GeoRoute reads independent catalogs and geolocation data first.
+With `ipinfo` and `--ipinfo-batch-asns`, it queries IPinfo for all ASNs from that phase and any explicit `--ipinfo-asns`.
+It then runs `bgptools` and `mrt` before checking `ipintel` against the full local catalog.
+
+Provider exclusions and explicit `block` rows retain their blocking policy during classification.
+Before `--gobgp-policy-filter` runs, `--policy-by-provider` replaces every remote routing policy, including `202` and `203`, with the [provider policy](data-sources.md).
+Without either provider flag, single-source mode skips the catalog request. Multi-source mode can continue with a warning if the request fails.
+
+### Page limits
+
+Blocklist items are canonical CIDR strings. Every response page must contain a non-null `items` array and either a non-empty string `nextCursor` or explicit `nextCursor: null`.
 
 | Limit | Default | Sentinel error |
 |---|---:|---|

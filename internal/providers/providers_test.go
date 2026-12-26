@@ -27,6 +27,150 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
 
+func TestASNClassificationJoin(t *testing.T) {
+	t.Parallel()
+	unknown := ASNMeta{Provider: provenance.ProviderUnknown}
+	isp := ASNMeta{Provider: provenance.ProviderISP}
+	vpn := ASNMeta{Provider: provenance.ProviderVPN}
+	conflict := ASNMeta{Provider: provenance.ProviderUnknown, ProviderConflict: true}
+	join := func(a, b ASNMeta) ASNMeta {
+		left, right := NewSnapshot(), NewSnapshot()
+		left.RecordASNInfo(64496, a)
+		right.RecordASNInfo(64496, b)
+		left.Merge(right)
+
+		return left.ASNs[64496]
+	}
+	if join(isp, vpn) != conflict || join(ASNMeta{}, isp) != isp {
+		t.Fatal("different known providers must conflict and empty providers must be neutral")
+	}
+	states := []ASNMeta{unknown, isp, vpn, conflict}
+	for _, a := range states {
+		if join(a, a) != a || join(a, unknown) != a || join(a, conflict) != conflict {
+			t.Fatalf("invalid join for %+v", a)
+		}
+		for _, b := range states {
+			if join(a, b) != join(b, a) {
+				t.Fatalf("noncommutative join for %+v and %+v", a, b)
+			}
+			for _, c := range states {
+				if join(join(a, b), c) != join(a, join(b, c)) {
+					t.Fatalf("nonassociative join for %+v, %+v and %+v", a, b, c)
+				}
+			}
+		}
+	}
+}
+
+func TestASNConflictInProviderStreams(t *testing.T) {
+	t.Parallel()
+	check := func(name string, snap *Snapshot, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		meta := snap.ASNs[64496]
+		if !meta.ProviderConflict || meta.Provider != provenance.ProviderUnknown {
+			t.Errorf("%s lost conflict: %+v", name, meta)
+		}
+	}
+	for _, order := range [][2]string{{"Example ISP", "Example VPN"}, {"Example VPN", "Example ISP"}} {
+		a, b := order[0], order[1]
+		snap, err := ParseASNCatalogJSON(strings.NewReader(
+			`[{"asn":64496,"org":"` + a + `"},{"asn":64496,"org":"` + b + `"}]`))
+		check("catalog JSON", snap, err)
+		snap, err = ParseASNCatalogCSV(strings.NewReader("64496,UZ,," + a + "\n64496,UZ,," + b + "\n"))
+		check("catalog CSV", snap, err)
+
+		snap = NewSnapshot()
+		err = ParseIPLocateASNCSV(strings.NewReader(
+			"192.0.2.0/25,64496,UZ,,"+a+"\n192.0.2.128/25,64496,UZ,,"+b+"\n"), snap)
+		check("IPLocate", snap, err)
+		snap, err = ParseIPInfoCSV(strings.NewReader("network,asn,country_code,as_name\n"+
+			"192.0.2.0/25,AS64496,UZ,"+a+"\n192.0.2.128/25,AS64496,UZ,"+b+"\n"), "UZ")
+		check("IPinfo CSV", snap, err)
+		for _, prefix := range []string{`"network":"192.0.2.0/24"`, `"prefixes":[{"netblock":"192.0.2.0/24"}]`} {
+			row := `{"asn":"AS64496","country":"UZ",` + prefix + `,"name":"`
+			snap, err = ParseIPInfoJSONL(strings.NewReader(row+a+"\"}\n"+row+b+"\"}\n"), "UZ")
+			check("IPinfo JSONL "+prefix, snap, err)
+		}
+	}
+}
+
+func TestIPInfoProviderWithoutCountry(t *testing.T) {
+	t.Parallel()
+	check := func(name string, snap *Snapshot, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		meta := snap.ASNs[64496]
+		if meta.Provider != provenance.ProviderVPN || meta.Country != "" || len(snap.Observations) != 0 {
+			t.Fatalf("%s: unexpected countryless snapshot: %+v", name, snap)
+		}
+		snap.RecordASNInfo(64496, ASNMeta{Country: "UZ", Provider: provenance.ProviderISP})
+		if !snap.ASNs[64496].ProviderConflict {
+			t.Errorf("%s lost the VPN classification", name)
+		}
+	}
+	snap := NewSnapshot()
+	err := consumeIPInfoASNDetails(IPInfoASNDetails{ASN: "AS64496", Name: "Example VPN"}, "UZ", false, snap)
+	check("API", snap, err)
+	snap, err = ParseIPInfoCSV(strings.NewReader("network,asn,country_code,as_name\n192.0.2.0/24,AS64496,,Example VPN\n"), "UZ")
+	check("CSV", snap, err)
+	snap, err = ParseIPInfoJSONL(strings.NewReader(`{"network":"192.0.2.0/24","asn":"AS64496","as_name":"Example VPN"}`), "UZ")
+	check("JSONL", snap, err)
+}
+
+func TestIPInfoASNPrefixProvider(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		parent string
+		prefix string
+	}{
+		{"Example VPN", "Example Ltd"},
+		{"", "Example VPN"},
+	} {
+		snap := NewSnapshot()
+		err := consumeIPInfoASNDetails(IPInfoASNDetails{
+			ASN:      "AS64496",
+			Name:     tc.parent,
+			Prefixes: []IPInfoASNPrefix{{Netblock: "192.0.2.0/24", Country: "UZ", Name: tc.prefix}},
+		}, "UZ", false, snap)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta := snap.ASNs[64496]; meta.Provider != provenance.ProviderVPN || meta.ProviderConflict {
+			t.Errorf("parent %q, prefix %q: expected VPN in catalog, got %+v", tc.parent, tc.prefix, meta)
+		}
+		if len(snap.Observations) != 1 || snap.Observations[0].Provider != provenance.ProviderVPN {
+			t.Errorf("parent %q, prefix %q: expected VPN, got %+v", tc.parent, tc.prefix, snap.Observations)
+		}
+	}
+}
+
+func TestCountryASNsAcrossCatalogs(t *testing.T) {
+	t.Parallel()
+	info, err := ParseIPInfoCSV(strings.NewReader("network,asn,country_code,as_name\n192.0.2.0/24,AS64496,DE,Example ISP\n"), "UZ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	locate := NewSnapshot()
+	if err = ParseIPLocateASNCSV(strings.NewReader("198.51.100.0/24,64496,UZ,,Example ISP\n"), locate); err != nil {
+		t.Fatal(err)
+	}
+	for _, order := range [][2]*Snapshot{{info, locate}, {locate, info}} {
+		combined := NewSnapshot()
+		combined.Merge(order[0])
+		combined.Merge(order[1])
+		for _, cc := range []string{"DE", "UZ"} {
+			if got := combined.CountryASNs(cc); len(got) != 1 || got[64496] != provenance.ProviderISP {
+				t.Errorf("first country %s: CountryASNs(%s) = %v", order[0].ASNs[64496].Country, cc, got)
+			}
+		}
+	}
+}
+
 func mustToken(t *testing.T, raw string) *ipintel.Token {
 	t.Helper()
 	tok, err := ipintel.TokenFromBytes([]byte(raw))
@@ -315,6 +459,28 @@ func testFetchWrappersAndBGPKIT(t *testing.T, mrtStream []byte) {
 	})
 	if err != nil || len(mrtSnap.Observations) != 1 {
 		t.Fatalf("FetchMRT gz: %+v, %v", mrtSnap, err)
+	}
+}
+
+func TestFetchSingleIPInfoASNMismatch(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/AS64496/json" {
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if _, err := w.Write([]byte(`{"asn":"AS64497"}`)); err != nil {
+			t.Errorf("write response: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	baseURL, err := resolveIPInfoAPIBase(srv.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetcher := NewFetcher("", "", 5*time.Second, true, true)
+	_, err = fetchSingleIPInfoASN(t.Context(), fetcher, baseURL, mustToken(t, "example-token"), 64496)
+	if !errors.Is(err, ErrFormat) {
+		t.Fatalf("expected ErrFormat, got %v", err)
 	}
 }
 

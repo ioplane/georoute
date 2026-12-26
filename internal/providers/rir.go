@@ -201,9 +201,7 @@ func consumeRIRASN(cc, startStr, countStr string, snap *Snapshot) error {
 	for n := range count {
 		//nolint:gosec // Bounded to <= ^uint32(0) above.
 		asn := uint32(start + n)
-		if _, exists := snap.ASNs[asn]; !exists {
-			snap.ASNs[asn] = ASNMeta{Country: cc, Provider: provenance.ProviderUnknown}
-		}
+		snap.RecordASNInfo(asn, ASNMeta{Country: cc, Provider: provenance.ProviderUnknown})
 	}
 
 	return nil

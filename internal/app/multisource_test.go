@@ -100,6 +100,26 @@ func TestMultiSourceEndToEndPipeline(t *testing.T) {
 	}
 }
 
+func TestProviderResolutionPhases(t *testing.T) {
+	t.Parallel()
+	selected := []string{"ipintel", "mrt", "iplocate", "bgptools", "ipinfo"}
+	enriched := []string{"ipinfo", "iplocate", "ipinfo-asn-api", "bgptools", "mrt", "ipintel"}
+	for _, tc := range []struct {
+		explicit string
+		want     []string
+		batch    bool
+	}{
+		{"", []string{"ipinfo", "iplocate", "bgptools", "mrt", "ipintel"}, false},
+		{"AS64496", enriched, false},
+		{"", enriched, true},
+	} {
+		f := Flags{Multi: MultiSourceFlags{IPInfoASNs: tc.explicit, IPInfoBatchASNs: tc.batch}}
+		if got := orderProvidersForASNResolution(selected, f); !slices.Equal(got, tc.want) {
+			t.Errorf("explicit=%q batch=%t: got %v, want %v", tc.explicit, tc.batch, got, tc.want)
+		}
+	}
+}
+
 func TestMultiSourceValidationErrors(t *testing.T) {
 	t.Parallel()
 

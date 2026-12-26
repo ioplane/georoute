@@ -336,42 +336,19 @@ func consumeIPInfoRow(
 	anon := isCSVAnonymousRow(rec, cols)
 	pt := classifyIPInfoProvider(asName, asDomain, rec, cols, anon)
 
-	if asn != 0 && IsExternalCountryCode(rawCC) {
-		if _, exists := snap.ASNs[asn]; !exists {
-			snap.ASNs[asn] = ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt}
-		}
-	}
-
-	if anon {
-		for _, p := range prefixes {
-			snap.Observations = append(snap.Observations, provenance.Observation{
-				Prefix:    p,
-				Source:    provenance.SourceIPInfo,
-				Policy:    provenance.PolicyBlock,
-				Provider:  provenance.ProviderVPN,
-				OriginASN: asn,
-			})
-		}
-
-		return nil
-	}
-
-	effCC, ok := EffectiveCountry(rawCC, targetCountry)
-	if !ok {
-		return nil
-	}
-	for _, p := range prefixes {
-		snap.Observations = append(snap.Observations, provenance.Observation{
-			Prefix:    p,
-			Source:    provenance.SourceIPInfo,
-			Country:   effCC,
-			Policy:    provenance.Policy201,
-			Provider:  pt,
-			OriginASN: asn,
-		})
-	}
+	recordIPInfoASN(snap, asn, ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt})
+	appendIPInfoObservations(prefixes, rawCC, targetCountry, pt, asn, anon, snap)
 
 	return nil
+}
+
+func recordIPInfoASN(snap *Snapshot, asn uint32, meta ASNMeta) {
+	if !IsExternalCountryCode(meta.Country) {
+		meta.Country = ""
+	}
+	if asn != 0 {
+		snap.RecordASNInfo(asn, meta)
+	}
 }
 
 func isCSVAnonymousRow(rec []string, cols ipinfoColumnMap) bool {

@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/ioplane/georoute/internal/cover"
-	"github.com/ioplane/georoute/internal/ipintel"
 	"github.com/ioplane/georoute/internal/provenance"
+	"github.com/ioplane/georoute/internal/providers"
 	"github.com/ioplane/georoute/internal/telemetry"
 )
 
@@ -44,104 +44,49 @@ func runIPIntel(ctx context.Context, f Flags, logger *slog.Logger, m *telemetry.
 }
 
 func fetchIPIntel(ctx context.Context, f Flags) (sourceSnapshot, error) {
-	var snap sourceSnapshot
-	blocklists, err := ipintel.ParseBlocklistNames(f.IPIntelBlocklists)
+	filter, err := parsePolicyFilter(f.Multi.GoBGPPolicyFilter)
 	if err != nil {
-		return snap, fmt.Errorf("parse blocklists: %w", err)
+		return sourceSnapshot{}, err
 	}
-	policyFilter, err := parsePolicyFilter(f.Multi.GoBGPPolicyFilter)
+	snap, blocks, err := ingestIPIntelProvider(ctx, f, strings.ToUpper(f.Country), nil, nil, nil)
 	if err != nil {
-		return snap, err
-	}
-	rootCAs, err := ipintel.LoadCertPool(f.IPIntelCAFile)
-	if err != nil {
-		return snap, fmt.Errorf("load CA bundle: %w", err)
-	}
-	tok, err := ipintel.LoadTokenFile(f.IPIntelTokenFile)
-	if err != nil {
-		return snap, fmt.Errorf("load IP intelligence token: %w", err)
-	}
-	defer tok.Zero()
-
-	client, err := ipintel.NewClient(ipintel.Config{
-		BaseURL: f.IPIntelURL,
-		Token:   tok,
-		RootCAs: rootCAs,
-	})
-	if err != nil {
-		return snap, fmt.Errorf("init IP intelligence client: %w", err)
-	}
-	defer client.Close()
-
-	return fetchIPIntelDataWithPolicy(ctx, client, strings.ToUpper(f.Country), blocklists, policyFilter)
-}
-
-func fetchIPIntelDataWithPolicy(
-	ctx context.Context,
-	client *ipintel.Client,
-	country string,
-	blocklists []string,
-	policyFilter map[provenance.Policy]bool,
-) (sourceSnapshot, error) {
-	var snap sourceSnapshot
-	records, err := client.FetchPrefixRecords(ctx, country)
-	if err != nil {
-		return snap, fmt.Errorf("fetch prefixes: %w", err)
-	}
-	routable, inlineBlocks := splitIPIntelRecords(records, policyFilter)
-	if len(routable) == 0 {
-		return snap, cover.ErrEmptyCover
-	}
-	snap.v4, snap.v6, err = partitionPrefixes(routable, true)
-	if err != nil {
-		return snap, err
-	}
-	inlineV4, inlineV6, err := partitionPrefixes(inlineBlocks, false)
-	if err != nil {
-		return snap, err
-	}
-	snap.blocksV4 = append(snap.blocksV4, inlineV4...)
-	snap.blocksV6 = append(snap.blocksV6, inlineV6...)
-
-	for _, name := range blocklists {
-		bl, blErr := client.FetchBlocklists(ctx, name)
-		if blErr != nil {
-			return snap, fmt.Errorf("fetch blocklist %q: %w", name, blErr)
-		}
-		if len(bl) == 0 {
-			return snap, fmt.Errorf("%w: %q", ipintel.ErrEmptyBlocklist, name)
-		}
-		blV4, blV6, partErr := partitionPrefixes(bl, false)
-		if partErr != nil {
-			return snap, fmt.Errorf("blocklist %q: %w", name, partErr)
-		}
-		snap.blocksV4 = append(snap.blocksV4, blV4...)
-		snap.blocksV6 = append(snap.blocksV6, blV6...)
+		return sourceSnapshot{}, err
 	}
 
-	return snap, nil
+	return splitIPIntelRecords(snap.Observations, blocks, filter)
 }
 
 func splitIPIntelRecords(
-	records []ipintel.PrefixRecord,
+	records []provenance.Observation,
+	blocks []netip.Prefix,
 	policyFilter map[provenance.Policy]bool,
-) ([]netip.Prefix, []netip.Prefix) {
-	var routable, blocked []netip.Prefix
+) (sourceSnapshot, error) {
+	var routable []netip.Prefix
 	for _, rec := range records {
-		pol := provenance.Policy(rec.Policy)
-		switch pol {
+		switch rec.Policy {
 		case provenance.PolicyBlock:
-			blocked = append(blocked, rec.Prefix)
-		case provenance.PolicyIgnore:
-			continue
+			blocks = append(blocks, rec.Prefix)
 		case provenance.Policy201, provenance.Policy202, provenance.Policy203:
-			if len(policyFilter) == 0 || policyFilter[pol] {
+			if len(policyFilter) == 0 || policyFilter[rec.Policy] {
 				routable = append(routable, rec.Prefix)
 			}
+		default:
+			return sourceSnapshot{}, fmt.Errorf("%w: unexpected ipintel policy", providers.ErrFormat)
 		}
 	}
+	if len(routable) == 0 {
+		return sourceSnapshot{}, cover.ErrEmptyCover
+	}
+	v4, v6, err := partitionPrefixes(routable, true)
+	if err != nil {
+		return sourceSnapshot{}, err
+	}
+	blV4, blV6, err := partitionPrefixes(blocks, false)
+	if err != nil {
+		return sourceSnapshot{}, err
+	}
 
-	return routable, blocked
+	return sourceSnapshot{v4: v4, v6: v6, blocksV4: blV4, blocksV6: blV6}, nil
 }
 
 func partitionPrefixes(ps []netip.Prefix, rejectDefaultRoute bool) ([]netip.Prefix, []netip.Prefix, error) {

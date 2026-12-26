@@ -25,6 +25,7 @@ const (
 	providerRIPE        = "ripe"
 	providerRIR         = "rir"
 	providerIPInfo      = "ipinfo"
+	providerIPInfoBatch = "ipinfo-asn-api"
 	providerIPLocate    = "iplocate"
 	providerDBIP        = "dbip"
 	providerIP2Location = "ip2location"
@@ -58,7 +59,7 @@ func RegisterMultiSourceFlags(fs *flag.FlagSet, mf *MultiSourceFlags) {
 	fs.StringVar(&mf.IPInfoASNs, "ipinfo-asns", "",
 		"optional comma-separated ASNs queried via IPinfo /AS{asn} or /batch REST API")
 	fs.BoolVar(&mf.IPInfoBatchASNs, "ipinfo-batch-asns", false,
-		"enrich discovered national ASNs via IPinfo POST /batch?filter=1 REST API")
+		"enrich all ASNs discovered before BGP selection via the IPinfo ASN API")
 	fs.StringVar(&mf.IPLocateTokenFile, "iplocate-token-file", "",
 		"optional path to mode-0600 IPLocate API key file")
 	fs.StringVar(&mf.IPLocateCountryURL, "iplocate-country-url", "",
@@ -348,9 +349,21 @@ func collectAllSources(
 		combined.Merge(catSnap)
 	}
 
-	ordered := orderProvidersForASNResolution(selected)
 	var extraBlocks []netip.Prefix
-	for _, name := range ordered {
+	if err := appendOperatorExtrasAndBlocklists(ctx, f, fetcher, logger, combined, &extraBlocks); err != nil {
+		return nil, nil, nil, err
+	}
+	var vrpTable *provenance.VRPTable
+	if f.Multi.RPKIVRPSource != "" {
+		var err error
+		vrpTable, err = providers.FetchVRPTable(ctx, fetcher, f.Multi.RPKIVRPSource, 0)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("load RPKI VRPs: %w", err)
+		}
+		logger.Info("RPKI VRP table loaded", slog.Int("vrp_count", vrpTable.Len()))
+	}
+
+	for _, name := range orderProvidersForASNResolution(selected, f) {
 		pStart := time.Now()
 		sub, blocks, err := runSingleProvider(ctx, f, version, fetcher, name, combined, logger, m)
 		if m != nil {
@@ -371,20 +384,6 @@ func collectAllSources(
 			slog.Duration("duration", time.Since(pStart)))
 	}
 
-	if err := appendOperatorExtrasAndBlocklists(ctx, f, fetcher, logger, combined, &extraBlocks); err != nil {
-		return nil, nil, nil, err
-	}
-
-	var vrpTable *provenance.VRPTable
-	if f.Multi.RPKIVRPSource != "" {
-		var err error
-		vrpTable, err = providers.FetchVRPTable(ctx, fetcher, f.Multi.RPKIVRPSource, 0)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("load RPKI VRPs: %w", err)
-		}
-		logger.Info("RPKI VRP table loaded", slog.Int("vrp_count", vrpTable.Len()))
-	}
-
 	return combined, vrpTable, extraBlocks, nil
 }
 
@@ -396,20 +395,25 @@ func countObservations(s *providers.Snapshot) int {
 	return len(s.Observations)
 }
 
-func orderProvidersForASNResolution(selected []string) []string {
-	var first, middle, late []string
+func orderProvidersForASNResolution(selected []string, f Flags) []string {
+	var independent, enrichment, bgp, intel []string
 	for _, name := range selected {
 		switch name {
-		case providerRIR:
-			first = append(first, name)
 		case providerMRT, providerBGPTools:
-			late = append(late, name)
+			bgp = append(bgp, name)
+		case providerIPIntel:
+			intel = append(intel, name)
 		default:
-			middle = append(middle, name)
+			independent = append(independent, name)
 		}
 	}
+	if slices.Contains(independent, providerIPInfo) && (f.Multi.IPInfoBatchASNs || f.Multi.IPInfoASNs != "") {
+		enrichment = append(enrichment, providerIPInfoBatch)
+	}
+	slices.Sort(independent)
+	slices.Sort(bgp)
 
-	return slices.Concat(first, middle, late)
+	return slices.Concat(independent, enrichment, bgp, intel)
 }
 
 func runSingleProvider(
@@ -422,14 +426,19 @@ func runSingleProvider(
 	logger *slog.Logger,
 	m *telemetry.Metrics,
 ) (*providers.Snapshot, []netip.Prefix, error) {
+	if slices.Contains([]string{providerMRT, providerBGPTools, providerIPIntel}, name) {
+		if err := validateProviderCatalog(f, accumulated); err != nil {
+			return nil, nil, err
+		}
+	}
 	cc := strings.ToUpper(f.Country)
 	switch name {
 	case providerRIPE:
 		return ingestRIPEProvider(ctx, f, version, cc)
 	case providerRIR:
 		return ingestRIRProvider(ctx, f, fetcher, cc)
-	case providerIPInfo:
-		return ingestIPInfoProvider(ctx, f, fetcher, cc, accumulated)
+	case providerIPInfo, providerIPInfoBatch:
+		return ingestIPInfoProvider(ctx, f, fetcher, cc, name, accumulated)
 	case providerIPLocate:
 		return ingestIPLocateProvider(ctx, f, fetcher, cc)
 	case providerDBIP:
@@ -445,7 +454,7 @@ func runSingleProvider(
 
 		return wrapProviderResult("bgptools", snap, err)
 	case providerIPIntel:
-		return ingestIPIntelProvider(ctx, f, cc, logger, m)
+		return ingestIPIntelProvider(ctx, f, cc, accumulated.ASNs, logger, m)
 	default:
 		return nil, nil, fmt.Errorf("%w: unsupported provider %q", ErrMultiSource, name)
 	}
@@ -556,7 +565,7 @@ func ingestIPInfoProvider(
 	ctx context.Context,
 	f Flags,
 	fetcher *providers.Fetcher,
-	cc string,
+	cc, phase string,
 	accumulated *providers.Snapshot,
 ) (*providers.Snapshot, []netip.Prefix, error) {
 	var tok *ipintel.Token
@@ -569,50 +578,39 @@ func ingestIPInfoProvider(
 		defer tok.Zero()
 	}
 
-	explicitASNs, err := parseExplicitASNList(f.Multi.IPInfoASNs)
+	asns, err := parseExplicitASNList(f.Multi.IPInfoASNs)
 	if err != nil {
 		return nil, nil, err
 	}
-	batchASNs := slices.Clone(explicitASNs)
-	if f.Multi.IPInfoBatchASNs {
-		for asn := range accumulated.CountryASNs(cc) {
-			batchASNs = append(batchASNs, asn)
+	if phase == providerIPInfo {
+		if len(asns) != 0 && strings.TrimSpace(f.Multi.IPInfoURL) == "" {
+			return providers.NewSnapshot(), nil, nil
 		}
-	}
-
-	snap := providers.NewSnapshot()
-	if len(explicitASNs) == 0 || strings.TrimSpace(f.Multi.IPInfoURL) != "" {
-		dbSnap, dbErr := providers.FetchIPInfo(ctx, fetcher, providers.IPInfoConfig{
+		snap, fetchErr := providers.FetchIPInfo(ctx, fetcher, providers.IPInfoConfig{
 			Token:         tok,
 			URLOrPath:     f.Multi.IPInfoURL,
 			TargetCountry: cc,
 			CacheTTL:      f.CacheMaxAge,
 		})
-		if dbErr != nil {
-			return wrapProviderResult("ipinfo", nil, dbErr)
-		}
-		snap.Merge(dbSnap)
-		if f.Multi.IPInfoBatchASNs && len(explicitASNs) == 0 {
-			for asn := range snap.CountryASNs(cc) {
-				batchASNs = append(batchASNs, asn)
-			}
-		}
+
+		return wrapProviderResult(providerIPInfo, snap, fetchErr)
 	}
-	if len(batchASNs) > 0 {
-		apiSnap, apiErr := providers.FetchIPInfoASNBatch(ctx, fetcher, providers.IPInfoASNBatchConfig{
-			Token:             tok,
-			APIBaseURL:        f.Multi.IPInfoAPIURL,
-			TargetCountry:     cc,
-			ASNs:              batchASNs,
-			RejectRPKIInvalid: f.Multi.RPKIVRPSource != "",
-		})
-		if apiErr != nil {
-			return wrapProviderResult("ipinfo-asn-api", nil, apiErr)
-		}
-		snap.Merge(apiSnap)
+	if f.Multi.IPInfoBatchASNs {
+		asns = append(asns, accumulated.EnrichmentASNs()...)
+	}
+	if len(asns) == 0 {
+		return providers.NewSnapshot(), nil, nil
 	}
 
-	return snap, nil, nil
+	apiSnap, apiErr := providers.FetchIPInfoASNBatch(ctx, fetcher, providers.IPInfoASNBatchConfig{
+		Token:             tok,
+		APIBaseURL:        f.Multi.IPInfoAPIURL,
+		TargetCountry:     cc,
+		ASNs:              asns,
+		RejectRPKIInvalid: f.Multi.RPKIVRPSource != "",
+	})
+
+	return wrapProviderResult(providerIPInfoBatch, apiSnap, apiErr)
 }
 
 func parseExplicitASNList(raw string) ([]uint32, error) {
@@ -701,6 +699,7 @@ func ingestIPIntelProvider(
 	ctx context.Context,
 	f Flags,
 	cc string,
+	known map[uint32]providers.ASNMeta,
 	logger *slog.Logger,
 	m *telemetry.Metrics,
 ) (*providers.Snapshot, []netip.Prefix, error) {
@@ -708,29 +707,87 @@ func ingestIPIntelProvider(
 	if err != nil {
 		return nil, nil, err
 	}
-	snap := providers.NewSnapshot()
-	for _, a := range asns {
-		pt := provenance.ClassifyProvider(a.Org, a.Org, "")
-		snap.ASNs[a.ASN] = providers.ASNMeta{Org: a.Org, Provider: pt}
-	}
-	for _, rec := range records {
-		src := provenance.Source(rec.Source)
-		if !src.Valid() {
-			src = provenance.SourceRIPEStat
-		}
-		pol := provenance.Policy(rec.Policy)
-		if !pol.Valid() {
-			pol = provenance.Policy201
-		}
-		snap.Observations = append(snap.Observations, provenance.Observation{
-			Prefix:  rec.Prefix,
-			Source:  src,
-			Country: rec.Country,
-			Policy:  pol,
-		})
+	snap, err := ipintelObservations(f, records, asns, known)
+	if err != nil {
+		return nil, nil, err
 	}
 
 	return snap, blocks, nil
+}
+
+func ipintelCatalog(
+	asns []ipintel.ASNRecord,
+	known map[uint32]providers.ASNMeta,
+	strict bool,
+) (*providers.Snapshot, error) {
+	snap := providers.NewSnapshot()
+	for _, a := range asns {
+		if _, duplicate := snap.ASNs[a.ASN]; duplicate {
+			return nil, fmt.Errorf("%w: duplicate ipintel ASN %d", providers.ErrFormat, a.ASN)
+		}
+		pt := provenance.ClassifyProvider(a.Org, "", "")
+		// ClassifyProvider defaults unmatched organizations to enterprise.
+		if strict && pt == provenance.ProviderEnterprise {
+			pt = provenance.ProviderUnknown
+		}
+		// Check catalog-only ASNs too, before deriving any prefix policy.
+		meta := providers.ASNMeta{Org: a.Org, Provider: pt}
+		if strict && known[a.ASN].ConflictsWith(meta) {
+			return nil, providerConflictError(a.ASN)
+		}
+		snap.RecordASNInfo(a.ASN, meta)
+	}
+
+	return snap, nil
+}
+
+func ipintelObservations(
+	f Flags,
+	records []ipintel.PrefixRecord,
+	asns []ipintel.ASNRecord,
+	known map[uint32]providers.ASNMeta,
+) (*providers.Snapshot, error) {
+	excluded, err := parseExcludedProviders(f.Multi.ExcludeProviderTypes)
+	if err != nil {
+		return nil, err
+	}
+	strict := requiresASNClassification(f)
+	snap, err := ipintelCatalog(asns, known, strict)
+	if err != nil {
+		return nil, err
+	}
+	snap.Observations = make([]provenance.Observation, 0, len(records))
+	for _, rec := range records {
+		if !rec.ValidMetadata() {
+			return nil, fmt.Errorf("%w: invalid ipintel source or policy", providers.ErrFormat)
+		}
+		pol := provenance.Policy(rec.Policy)
+		if pol == provenance.PolicyIgnore {
+			continue
+		}
+		pt := snap.ASNs[rec.OriginASN].Provider
+		if strict && (rec.OriginASN == 0 || pt == "" || pt == provenance.ProviderUnknown) {
+			return nil, fmt.Errorf("%w: unconfirmed ipintel provider for %s", providers.ErrFormat, rec.Prefix)
+		}
+		if excluded[pt] {
+			pol = provenance.PolicyBlock
+		} else if f.Multi.PolicyByProvider && pol.Routable() {
+			pol = provenance.PolicyForProvider(pt)
+		}
+		snap.Observations = append(snap.Observations, provenance.Observation{
+			Prefix:    rec.Prefix,
+			Source:    provenance.Source(rec.Source),
+			Country:   rec.Country,
+			Policy:    pol,
+			OriginASN: rec.OriginASN,
+			Provider:  pt,
+		})
+	}
+	if len(snap.Observations) == 0 {
+		return nil, cover.ErrEmptyCover
+	}
+
+	return snap, nil
 }
 
 func fetchIPIntelRecords(
@@ -758,7 +815,7 @@ func fetchIPIntelRecords(
 		BaseURL:               f.IPIntelURL,
 		Token:                 tok,
 		RootCAs:               rootCAs,
-		AllowInsecureLoopback: f.Multi.AllowInsecureLoopback,
+		AllowInsecureLoopback: IsMultiSourceMode(f) && f.Multi.AllowInsecureLoopback,
 	})
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("init ipintel client: %w", err)
@@ -768,6 +825,9 @@ func fetchIPIntelRecords(
 	records, err := client.FetchPrefixRecords(ctx, cc)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("fetch ipintel prefixes: %w", err)
+	}
+	if len(records) == 0 {
+		return nil, nil, nil, cover.ErrEmptyCover
 	}
 	var blocks []netip.Prefix
 	for _, name := range blockNames {
@@ -795,6 +855,9 @@ func fetchIPIntelASNs(
 	logger *slog.Logger,
 	m *telemetry.Metrics,
 ) ([]ipintel.ASNRecord, error) {
+	if !IsMultiSourceMode(f) && !requiresASNClassification(f) {
+		return nil, nil
+	}
 	asns, asnErr := client.FetchASNs(ctx)
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		if asnErr != nil && !errors.Is(asnErr, ctxErr) {
@@ -827,6 +890,32 @@ func fetchIPIntelASNs(
 
 func requiresASNClassification(f Flags) bool {
 	return f.Multi.PolicyByProvider || strings.TrimSpace(f.Multi.ExcludeProviderTypes) != ""
+}
+
+func providerConflictError(asn uint32) error {
+	return fmt.Errorf("%w: conflicting provider for ASN %d", providers.ErrFormat, asn)
+}
+
+func validateProviderCatalog(f Flags, snap *providers.Snapshot) error {
+	if !requiresASNClassification(f) {
+		return nil
+	}
+	for asn, meta := range snap.ASNs {
+		if meta.ProviderConflict {
+			return providerConflictError(asn)
+		}
+	}
+	for i := range snap.Observations {
+		obs := &snap.Observations[i]
+		if obs.OriginASN == 0 || obs.Provider == "" || obs.Provider == provenance.ProviderUnknown {
+			continue
+		}
+		if snap.ASNs[obs.OriginASN].ConflictsWith(providers.ASNMeta{Provider: obs.Provider}) {
+			return providerConflictError(obs.OriginASN)
+		}
+	}
+
+	return nil
 }
 
 func appendOperatorExtrasAndBlocklists(
@@ -883,6 +972,9 @@ func mergeMultiSourceSnapshot(
 	vrpTable *provenance.VRPTable,
 	extraBlocks []netip.Prefix,
 ) (provenance.MergeResult, error) {
+	if err := validateProviderCatalog(f, combined); err != nil {
+		return provenance.MergeResult{}, err
+	}
 	exclProviders, err := parseExcludedProviders(f.Multi.ExcludeProviderTypes)
 	if err != nil {
 		return provenance.MergeResult{}, err

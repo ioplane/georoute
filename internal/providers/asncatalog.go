@@ -133,12 +133,12 @@ func ParseASNCatalogJSON(r io.Reader) (*Snapshot, error) {
 		if !IsExternalCountryCode(cc) {
 			cc = ""
 		}
-		snap.ASNs[asn] = ASNMeta{
+		snap.RecordASNInfo(asn, ASNMeta{
 			Country:  cc,
 			Org:      strings.TrimSpace(item.Org),
 			Domain:   strings.TrimSpace(item.Domain),
 			Provider: pt,
-		}
+		})
 	}
 	if len(snap.ASNs) == 0 {
 		return nil, fmt.Errorf("%w: zero valid ASNs in catalog JSON", ErrFormat)
@@ -240,7 +240,7 @@ func ParseASNCatalogCSV(r io.Reader) (*Snapshot, error) {
 			continue
 		}
 		validRows++
-		snap.ASNs[asn] = parseCatalogCSVColumns(rec, headerMode)
+		snap.RecordASNInfo(asn, parseCatalogCSVColumns(rec, headerMode))
 	}
 	if validRows == 0 {
 		return nil, fmt.Errorf("%w: zero valid ASNs in catalog CSV", ErrFormat)

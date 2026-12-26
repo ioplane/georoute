@@ -3,14 +3,17 @@ package providers
 import (
 	"archive/zip"
 	"bufio"
+	"cmp"
 	"compress/gzip"
 	"encoding/csv"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -28,25 +31,60 @@ const (
 
 // ASNMeta records autonomous system attributes learned from ASN feeds or catalogs.
 type ASNMeta struct {
-	Country  string
-	Org      string
-	Domain   string
-	Provider provenance.ProviderType
+	Country          string
+	Org              string
+	Domain           string
+	Provider         provenance.ProviderType
+	ProviderConflict bool
+}
+
+// ConflictsWith reports whether merging the classifications would leave a conflict.
+func (m ASNMeta) ConflictsWith(other ASNMeta) bool {
+	a := cmp.Or(m.Provider, provenance.ProviderUnknown)
+	b := cmp.Or(other.Provider, provenance.ProviderUnknown)
+
+	return m.ProviderConflict || other.ProviderConflict ||
+		(a != b && a != provenance.ProviderUnknown && b != provenance.ProviderUnknown)
+}
+
+type asnCountry struct {
+	country string
+	asn     uint32
 }
 
 // Snapshot collects normalized observations, discovered national ASNs, and DFZ
 // active prefixes emitted by one or more provider adapters.
 type Snapshot struct {
-	ASNs         map[uint32]ASNMeta
-	Observations []provenance.Observation
-	DFZPrefixes  []netip.Prefix
+	ASNs                map[uint32]ASNMeta
+	additionalCountries map[asnCountry]struct{}
+	Observations        []provenance.Observation
+	DFZPrefixes         []netip.Prefix
 }
 
 // NewSnapshot initializes an empty provider Snapshot.
 func NewSnapshot() *Snapshot {
 	return &Snapshot{
-		ASNs: make(map[uint32]ASNMeta),
+		ASNs:                make(map[uint32]ASNMeta),
+		additionalCountries: make(map[asnCountry]struct{}),
 	}
+}
+
+// RecordASNInfo retains conflicting classifications even across repeated rows.
+func (s *Snapshot) RecordASNInfo(asn uint32, meta ASNMeta) {
+	cur := s.ASNs[asn]
+	cur.ProviderConflict = cur.ConflictsWith(meta)
+	if cur.ProviderConflict {
+		cur.Provider = provenance.ProviderUnknown
+	} else if cur.Provider == "" || cur.Provider == provenance.ProviderUnknown {
+		cur.Provider = cmp.Or(meta.Provider, provenance.ProviderUnknown)
+	}
+	cur.Org = cmp.Or(cur.Org, meta.Org)
+	cur.Domain = cmp.Or(cur.Domain, meta.Domain)
+	cur.Country = cmp.Or(cur.Country, meta.Country)
+	if meta.Country != "" && meta.Country != cur.Country {
+		s.additionalCountries[asnCountry{meta.Country, asn}] = struct{}{}
+	}
+	s.ASNs[asn] = cur
 }
 
 // Merge appends src into s, enriching ASN metadata when previously unknown.
@@ -57,27 +95,24 @@ func (s *Snapshot) Merge(src *Snapshot) {
 	s.Observations = append(s.Observations, src.Observations...)
 	s.DFZPrefixes = append(s.DFZPrefixes, src.DFZPrefixes...)
 	for asn, meta := range src.ASNs {
-		cur, exists := s.ASNs[asn]
-		if !exists {
-			s.ASNs[asn] = meta
-
-			continue
-		}
-		if cur.Country == "" && meta.Country != "" {
-			cur.Country = meta.Country
-		}
-		if (cur.Provider == "" || cur.Provider == provenance.ProviderUnknown) &&
-			meta.Provider != "" && meta.Provider != provenance.ProviderUnknown {
-			cur.Provider = meta.Provider
-		}
-		if cur.Org == "" && meta.Org != "" {
-			cur.Org = meta.Org
-		}
-		if cur.Domain == "" && meta.Domain != "" {
-			cur.Domain = meta.Domain
-		}
-		s.ASNs[asn] = cur
+		s.RecordASNInfo(asn, meta)
 	}
+	maps.Copy(s.additionalCountries, src.additionalCountries)
+}
+
+// EnrichmentASNs includes all catalog ASNs and observation origins before BGP selection.
+func (s *Snapshot) EnrichmentASNs() []uint32 {
+	ids := make(map[uint32]struct{}, len(s.ASNs))
+	for asn := range s.ASNs {
+		ids[asn] = struct{}{}
+	}
+	for _, obs := range s.Observations {
+		if obs.OriginASN != 0 {
+			ids[obs.OriginASN] = struct{}{}
+		}
+	}
+
+	return slices.Collect(maps.Keys(ids))
 }
 
 // CountryASNs returns all ASNs whose registered or inferred country matches cc.
@@ -85,12 +120,9 @@ func (s *Snapshot) CountryASNs(cc string) map[uint32]provenance.ProviderType {
 	want := strings.ToUpper(strings.TrimSpace(cc))
 	out := make(map[uint32]provenance.ProviderType)
 	for asn, meta := range s.ASNs {
-		if meta.Country == want {
-			pt := meta.Provider
-			if pt == "" {
-				pt = provenance.ProviderUnknown
-			}
-			out[asn] = pt
+		_, additional := s.additionalCountries[asnCountry{want, asn}]
+		if meta.Country == want || additional {
+			out[asn] = cmp.Or(meta.Provider, provenance.ProviderUnknown)
 		}
 	}
 

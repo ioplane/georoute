@@ -277,12 +277,68 @@ func TestToken(t *testing.T) {
 	}
 }
 
+func TestRejectInvalidPrefixMetadata(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		source string
+		policy string
+	}{
+		{"operator_override", "201"},
+		{"operator_override", "202"},
+		{"operator_override", "203"},
+		{"operator_override", "block"},
+		{"operator_override", "ignore"},
+		{"ip2location_proxy", "201"},
+		{"ip2location_proxy", "202"},
+		{"ip2location_proxy", "203"},
+		{"ip2location_proxy", "unknown"},
+		{"unknown", "201"},
+		{"", "ignore"},
+		{"ripestat", "unknown"},
+		{"ripestat", ""},
+	} {
+		t.Run(tc.source+"/"+tc.policy, func(t *testing.T) {
+			t.Parallel()
+			c := testClient(t, Config{}, func(w http.ResponseWriter, _ *http.Request) {
+				_, err := fmt.Fprintf(w, `{"items":[`+
+					`{"prefix":"192.0.2.0/24","country":"UZ","source":"ipinfo","policy":"201"},`+
+					`{"prefix":"198.51.100.0/24","country":"UZ","source":%q,"policy":%q}],"nextCursor":null}`,
+					tc.source, tc.policy)
+				if err != nil {
+					t.Error(err)
+				}
+			})
+			defer c.Close()
+			got, err := c.FetchPrefixRecords(t.Context(), "UZ")
+			if !errors.Is(err, errPage) || got != nil {
+				t.Fatalf("invalid metadata returned %v, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestRejectInvalidPrefixASN(t *testing.T) {
+	t.Parallel()
+	for _, raw := range []string{
+		"null", "0", "-1", "64496.5", `"64496"`, "4294967295", "4294967296", `64496,"asn":64497`,
+	} {
+		t.Run(raw, func(t *testing.T) {
+			t.Parallel()
+			item := fmt.Sprintf(`{"prefix":"192.0.2.0/24","country":"UZ","source":"ipinfo","policy":"201","asn":%s}`, raw)
+			got, err := parsePrefixRecord([]byte(item), "UZ")
+			if !errors.Is(err, errPage) || got != (PrefixRecord{}) {
+				t.Fatalf("invalid ASN returned %v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestPrefixRecordsAndASNs(t *testing.T) {
 	c := testClient(t, Config{}, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/prefixes":
 			_, writeErr := io.WriteString(w, `{"items":[`+
-				`{"prefix":"192.0.2.0/25","country":"UZ","source":"ipinfo","policy":"201"},`+
+				`{"prefix":"192.0.2.0/25","country":"UZ","source":"ipinfo","policy":"201","asn":64496},`+
 				`{"prefix":"192.0.2.128/25","country":"UZ","source":"ip2location_proxy","policy":"block"},`+
 				`{"prefix":"198.51.100.0/24","country":"UZ","source":"rfc8805_geofeed","policy":"202"}`+
 				`],"nextCursor":null}`)
@@ -300,7 +356,8 @@ func TestPrefixRecordsAndASNs(t *testing.T) {
 	})
 
 	recs, err := c.FetchPrefixRecords(t.Context(), "UZ")
-	if err != nil || len(recs) != 3 || recs[2].Policy != "202" || recs[0].Source != "ipinfo" {
+	if err != nil || len(recs) != 3 || recs[2].Policy != "202" ||
+		recs[0].Source != "ipinfo" || recs[0].OriginASN != 64496 {
 		t.Fatalf("FetchPrefixRecords = %v, %v", recs, err)
 	}
 	routable, err := c.FetchPrefixes(t.Context(), "UZ")

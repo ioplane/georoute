@@ -52,10 +52,11 @@ var (
 // PrefixRecord preserves the upstream provenance source and routing policy for
 // a canonical prefix returned by /v1/prefixes.
 type PrefixRecord struct {
-	Prefix  netip.Prefix
-	Country string
-	Source  string
-	Policy  string
+	Prefix    netip.Prefix
+	Country   string
+	Source    string
+	Policy    string
+	OriginASN uint32
 }
 
 // ASNRecord holds an autonomous system organization mapping returned by /v1/asns.
@@ -406,26 +407,32 @@ func (c *Client) paginate(
 
 func parsePrefixRecord(item jsontext.Value, country string) (PrefixRecord, error) {
 	var row struct {
-		Prefix  string `json:"prefix"`
-		Country string `json:"country"`
-		Source  string `json:"source"`
-		Policy  string `json:"policy"`
+		Prefix  string         `json:"prefix"`
+		Country string         `json:"country"`
+		Source  string         `json:"source"`
+		Policy  string         `json:"policy"`
+		ASN     jsontext.Value `json:"asn"`
 	}
 	err := json.Unmarshal(item, &row)
-	if err != nil || row.Country != country || !validMetadata(row.Source, row.Policy) {
+	rec := PrefixRecord{Country: row.Country, Source: row.Source, Policy: row.Policy}
+	if err != nil || row.Country != country || !rec.ValidMetadata() {
 		return PrefixRecord{}, errPage
 	}
-	p, err := parseStrictPrefix(row.Prefix)
+	rec.Prefix, err = parseStrictPrefix(row.Prefix)
 	if err != nil {
 		return PrefixRecord{}, err
 	}
+	if rec.Prefix.Bits() == 0 {
+		return PrefixRecord{}, fmt.Errorf("%w: default route in ipintel prefixes", cover.ErrInvalidPrefix)
+	}
+	if len(row.ASN) != 0 {
+		err = json.Unmarshal(row.ASN, &rec.OriginASN)
+		if err != nil || rec.OriginASN == 0 || rec.OriginASN > maxPublicASN {
+			return PrefixRecord{}, errPage
+		}
+	}
 
-	return PrefixRecord{
-		Prefix:  p,
-		Country: row.Country,
-		Source:  row.Source,
-		Policy:  row.Policy,
-	}, nil
+	return rec, nil
 }
 
 func parseBarePrefix(item jsontext.Value) (netip.Prefix, error) {
@@ -463,22 +470,23 @@ func parseASNRecord(item jsontext.Value) (ASNRecord, error) {
 	}, nil
 }
 
-func validMetadata(source, policy string) bool {
-	switch source {
-	case "operator_override",
-		"rfc8805_geofeed",
+// ValidMetadata reports whether a remote source may assert the given policy.
+func (r PrefixRecord) ValidMetadata() bool {
+	switch r.Source {
+	case "ip2location_proxy":
+		return r.Policy == "block" || r.Policy == "ignore"
+	case "rfc8805_geofeed",
 		"bgp_rpki_irr",
 		"rir_delegated",
 		"ripestat",
 		"ipinfo",
 		"iplocate",
 		"dbip_lite",
-		"ip2location_lite",
-		"ip2location_proxy":
+		"ip2location_lite":
 	default:
 		return false
 	}
-	switch policy {
+	switch r.Policy {
 	case "201", "202", "203", "block", "ignore":
 		return true
 	default:

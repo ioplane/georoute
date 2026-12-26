@@ -43,7 +43,8 @@ flowchart LR
 | `70` | `dbip_lite` | `dbip` | No | DB-IP Lite monthly Country/City + ASN `.csv.gz` with automatic previous-month `HEAD` fallback. |
 | `80` | `ip2location_lite` | `ip2location` (`--ip2location-token-file`) | Token | IP2Location `DB1LITEIPV6` 128-bit decimal integer range database. |
 
-When `ipintel` is included in `--sources`, `georoute` fetches `/v1/prefixes` and `/v1/asns` and preserves each record's upstream `source` rank and `policy`.
+For `ipintel`, GeoRoute validates [remote sources, policies and origin ASNs](ipintel-client.md) before merging.
+Remote `ignore` rows never enter the sweep.
 
 ## Provider classification and routing policies
 
@@ -113,7 +114,14 @@ georoute \
   --dry-run
 ```
 
-`rir` and `ipinfo` execute before `mrt` and `bgptools` so national origin ASNs are discovered automatically before scanning full DFZ RIB dumps.
+GeoRoute runs the selected sources in four phases, regardless of their order in `--sources`.
+
+1. Load `--asn-catalog`, operator extras, blocklists and RPKI VRPs. Read independent sources in order — `dbip`, `geofeed`, the `ip2location` and `ipinfo` databases, `iplocate`, `ripe` and `rir`.
+2. If `ipinfo` is selected, query the IPinfo ASN API for `--ipinfo-asns`. With `--ipinfo-batch-asns`, include all ASNs from phase 1, even those with a foreign or missing country. Query each ASN once.
+3. Run `bgptools` and `mrt` using the enriched catalog. Automatic selection includes an ASN if any recorded country matches `--country`.
+4. Fetch `ipintel` last. With `--exclude-provider-types` or `--policy-by-provider`, check the entire `/v1/asns` catalog against local classifications, including ASNs without a remote prefix.
+
+With either provider flag, a conflict between known provider types stops the cycle before BGP selection for local conflicts or before publication for remote conflicts.
 
 ## Upstream data attributions
 
