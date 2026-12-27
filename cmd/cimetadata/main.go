@@ -160,11 +160,18 @@ func main() {
 }
 
 func run(args []string, binary, epochEnv string) error {
+	if len(args) > 0 && (args[0] == "build-manpage" || args[0] == "build-freebsd-pkg") {
+		return buildPackage(args, epochEnv)
+	}
 	if len(args) != 1 {
 		return errUsage
 	}
+	return runMetadata(args[0], binary, epochEnv)
+}
+
+func runMetadata(command, binary, epochEnv string) error {
 	ctx := context.Background()
-	switch args[0] {
+	switch command {
 	case "checksum":
 		return writeCmdOutput(checksumPath, exec.CommandContext(ctx, "sha256sum", binary))
 	case "modules":
@@ -196,7 +203,7 @@ func run(args []string, binary, epochEnv string) error {
 	case "verify-recovery-tag":
 		return verifyRecoveryTagFromEnv(ctx, ".")
 	default:
-		return fmt.Errorf("%w: %q", errUnknownType, args[0])
+		return fmt.Errorf("%w: %q", errUnknownType, command)
 	}
 }
 
@@ -222,54 +229,16 @@ func writeCmdOutput(path string, cmd *exec.Cmd) error {
 }
 
 func writeAtomicOutput(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
-		return fmt.Errorf("create temp %s: %w", path, err)
+		return fmt.Errorf("open output directory: %w", err)
 	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		closeQuietly(tmp)
-		removeQuietly(tmpName)
-	}
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	if err := tmp.Chmod(outputFileMode); err != nil {
-		cleanup()
-
-		return fmt.Errorf("chmod %s: %w", path, err)
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-
-		return fmt.Errorf("sync %s: %w", path, err)
-	}
-	if err := tmp.Close(); err != nil {
-		removeQuietly(tmpName)
-
-		return fmt.Errorf("close %s: %w", path, err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		removeQuietly(tmpName)
-
-		return fmt.Errorf("rename %s: %w", path, err)
-	}
-
-	return nil
+	return errors.Join(writeAtomicOutputAt(root, filepath.Base(path), data, outputFileMode), root.Close())
 }
 
 func closeQuietly(c io.Closer) {
 	if err := c.Close(); err != nil {
 		return // fail-silent-ok: best-effort cleanup of read-only or failed temp descriptor
-	}
-}
-
-func removeQuietly(path string) {
-	if err := os.Remove(path); err != nil {
-		return // fail-silent-ok: best-effort cleanup of failed temp path
 	}
 }
 

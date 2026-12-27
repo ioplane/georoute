@@ -18,7 +18,7 @@ flowchart LR
     VerifyMain --> RP["Release Please (удержание Draft PR до GA-аудита)"]
     RP -->|"gh workflow run ci.yml --ref release-please--branches--main"| PRChecks["Обязательные проверки (2/2 SUCCESS)"]
     PRChecks -->|"Очистка CHANGELOG + Ready + Merge"| Tag["Тег vX.Y.Z + GitHub Release (связанный по SHA)"]
-    Tag --> GoReleaser["Единственный издатель: GoReleaser архивы, deb/rpm, SHA256SUMS, SBOM, GHCR OCI"]
+    Tag --> GoReleaser["Единственный издатель: GoReleaser архивы, deb/rpm/apk/archlinux/pkg, SHA256SUMS, SBOM, GHCR OCI"]
     GoReleaser -.->|"При частичном сбое: release.yml workflow_dispatch"| Recovery["Проверенное восстановление и аудит комплекта артефактов"]
 ```
 
@@ -86,7 +86,48 @@ podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
 - [../../.github/workflows/release-please.yml](../../.github/workflows/release-please.yml) является **единственным автоматическим издателем релизов** и разделяет сериализованную группу параллелизма `release-publication` с [../../.github/workflows/release.yml](../../.github/workflows/release.yml).
 - Каждый пуш в `main` сначала выполняет задание `verify`, запускающее все **9** предтеговых проверок (`go mod verify`, `cmd/repoquality`, `cmd/cimetadata verify-pending-release-head`, `actionlint`, `go vet`, `golangci-lint` `v2.16.0`, `govulncheck`, `go test -race` и `goreleaser check`) и экспортирующее `verified_sha: ${{ github.sha }}`.
 - Проверка `verify-pending-release-head` завершается fail-closed, если в истории перед `HEAD` остался неотмеченный тегом релизный коммит или слитый PR с меткой `autorelease: pending` (с полным обходом пагинации GitHub API). Задание `release-please` запрашивает живую вершину удалённой ветки (`git ls-remote --exit-code origin refs/heads/main`) через `cmd/cimetadata verify-main-tip`, запускает `googleapis/release-please-action` с `skip-github-release: true` только при совпадении живой вершины с `verified_sha` (обновляя черновой PR без самостоятельного создания тегов), а затем вызывает `cmd/cimetadata publish-verified-release`, который привязывает `refs/tags/vX.Y.Z` и GitHub Release непосредственно к `verified_sha` (`target_commitish == verified_sha`) с автоматическим откатом тега при ошибке создания релиза.
-- Задание `release-please` зависит от `needs: verify`. При слиянии релизного PR (`release_created == 'true'`) задание `goreleaser` переключается на `${{ needs.release-please.outputs.tag_name }}`, проверяет через `cmd/cimetadata verify-release-tag` равенство `HEAD == refs/tags/<tag> == verified_sha` и в изолированном окружении без внешнего кэша компиляции (`GOCACHEPROG=""`, `GOENV="off"`, изолированные каталоги `${{ runner.temp }}`, `cmd/cimetadata clean-buildkitd`) публикует архивы Linux, пакеты `.deb`/`.rpm`, `SHA256SUMS`, CycloneDX/SPDX SBOM (Syft) и мультиархитектурные (`linux/amd64`, `linux/arm64`) OCI-образы в `ghcr.io/ioplane/georoute`.
+- Задание `release-please` зависит от `needs: verify`. При слиянии релизного PR (`release_created == 'true'`) задание `goreleaser` переключается на `${{ needs.release-please.outputs.tag_name }}`, проверяет через `cmd/cimetadata verify-release-tag` равенство `HEAD == refs/tags/<tag> == verified_sha` и в изолированном окружении без внешнего кэша компиляции (`GOCACHEPROG=""`, `GOENV="off"`, изолированные каталоги `${{ runner.temp }}`, `cmd/cimetadata clean-buildkitd`) публикует перечисленные ниже архивы и пакеты, `SHA256SUMS`, CycloneDX/SPDX SBOM (Syft) и мультиархитектурные (`linux/amd64`, `linux/arm64`) OCI-образы в `ghcr.io/ioplane/georoute`.
+
+### Файлы выпуска
+
+| ОС | Архитектуры | Файлы |
+|---|---|---|
+| Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` для `pkg(8)` |
+| OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+
+Каждый архив и пакет содержит `georoute.1.gz`. В GitHub Releases также доступны
+`SHA256SUMS` и две спецификации состава ПО (SBOM) для каждого архива в форматах CycloneDX и SPDX.
+
+В [конфигурации GoReleaser](../../.goreleaser.yml) только пакеты `.deb` и `.rpm` зависят от systemd. В архивах Linux руководство находится в `usr/share/man/man1/`, в остальных архивах — в `share/man/man1/`. Пакеты FreeBSD устанавливают файлы в `/usr/local`. Проверьте наличие обоих файлов `georoute_<ver>_freebsd_amd64.pkg` и `georoute_<ver>_freebsd_arm64.pkg` в GitHub Release и `SHA256SUMS`.
+
+### FreeBSD и OpenBSD
+
+На FreeBSD и OpenBSD используйте `--target=file` или `--target=gobgp-feed` с `--mode=render`,
+`--target=iosxe` в режиме render или apply либо `--target=frr --nft=false` с локальным FRR.
+При необходимости задайте пути к файлам через `--frr-conf`, `--vtysh-binary` и `--frr-reload-script`.
+Для автономных проверок доступны пары `--verify-manifest` и `--verify-feed`, `--diff-prev` и `--diff-next`.
+Только Linux поддерживает nftables (`--nft=true`) и поставляемые юниты systemd.
+
+На FreeBSD проверьте контрольную сумму, замените `<ver>` на версию без `v` и выберите
+`amd64` или `arm64`. Установите пакет от имени root.
+
+```text
+pkg add georoute_<ver>_freebsd_amd64.pkg
+man georoute
+```
+
+Пакет FreeBSD содержит пример `/usr/local/etc/georoute/georoute.env.example`. Передайте переменные окружения процессу явно. Создайте `/var/db/georoute` с правами `0700` для учётной записи службы. Выберите один способ запуска. Для периодического обновления через [daemon(8)](https://man.freebsd.org/cgi/man.cgi?query=daemon&sektion=8) выполните команду от имени этой учётной записи.
+
+```bash
+daemon -o /var/db/georoute/log /usr/local/bin/georoute --country=UZ --target=file --mode=render --refresh-interval=12h --lock-file=/var/db/georoute/uz.lock --cache-file=/var/db/georoute/uz.json.gz --last-success-file=/var/db/georoute/uz.ok --target-output=/var/db/georoute/uz.txt
+```
+
+Для двух однократных запусков в сутки через [cron(8)](https://docs.freebsd.org/en/books/handbook/config/#configtuning-cron) добавьте строку в crontab учётной записи службы.
+
+```text
+0 0,12 * * * /usr/local/bin/georoute --country=UZ --target=file --mode=render --lock-file=/var/db/georoute/uz.lock --cache-file=/var/db/georoute/uz.json.gz --last-success-file=/var/db/georoute/uz.ok --target-output=/var/db/georoute/uz.txt
+```
 
 ### Детерминированное восстановление после частичного сбоя публикации
 
@@ -104,7 +145,7 @@ podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
 
    В `release.yml` задание `verify` сначала извлекает доверенную ветку `main` и запускает `cmd/cimetadata verify-recovery-tag`, проверяя, что `inputs.tag` является корректным тегом SemVer 2.0.0 из истории `origin/main`, имеет опубликованный нечерновой GitHub Release, не является устаревшим стабильным релизом (исключая откат `ghcr.io/ioplane/georoute:latest`) и указывает на один и тот же 40-символьный SHA как в задании `verify` (все 8 проверок кода и конфигурации на разрешённом SHA), так и в задании `publish` (`REQUIRE_EXPECTED_SHA=true` + `goreleaser release --clean`).
 2. Проверьте полноту опубликованного комплекта артефактов перед закрытием релизного гейта:
-   - Скачайте `SHA256SUMS`, оба архива `.tar.gz` (`linux_amd64`, `linux_arm64`) и пакеты `.deb`/`.rpm` из GitHub Release и выполните `sha256sum -c SHA256SUMS`.
+   - Скачайте `SHA256SUMS`, восемь архивов `.tar.gz`, восемь пакетов Linux, оба пакета FreeBSD и остальные файлы из `SHA256SUMS` из GitHub Release и выполните `sha256sum -c SHA256SUMS`.
    - Убедитесь, что для каждого архива приложены непустые CycloneDX (`.cdx.json`) и SPDX (`.spdx.json`) SBOM.
    - Проверьте мультиархитектурный OCI-манифест в GHCR (`docker buildx imagetools inspect ghcr.io/ioplane/georoute:v2.2.0`) для платформ `linux/amd64` и `linux/arm64`.
 3. Синхронизируйте ветку `main` и тег `vX.Y.Z` обратно в `origin` и проверьте совпадение SHA ветки и тега в закреплённом контейнере:

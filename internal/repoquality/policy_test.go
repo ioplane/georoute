@@ -477,7 +477,7 @@ func TestGoReleaserTemplates(t *testing.T) {
 		}
 		render := func(prerelease string) string {
 			var out strings.Builder
-			if err := tmpl.Execute(&out, goReleaserFields(prerelease)); err != nil {
+			if err := tmpl.Execute(&out, goReleaserFields(prerelease, false)); err != nil {
 				t.Fatal(err)
 			}
 
@@ -506,15 +506,8 @@ func dockerTags(t *testing.T, content string) []string {
 		if msg != "" {
 			t.Fatalf("line %d: %s", s.line, msg)
 		}
-		for len(parents) > 0 && parents[len(parents)-1].indent >= s.indent {
-			if s.list && s.key == "" && parents[len(parents)-1].indent == s.indent {
-				break
-			}
-			parents = parents[:len(parents)-1]
-		}
-		if s.key != "" {
-			parents = append(parents, s)
-		} else if s.list && len(parents) == 2 && parents[0].key == "dockers_v2" && parents[1].key == "tags" {
+		parents = releasePath(parents, s)
+		if s.key == "" && s.list && len(parents) == 2 && parents[0].key == "dockers_v2" && parents[1].key == "tags" {
 			tags = append(tags, s.value)
 		}
 	}
@@ -595,9 +588,31 @@ func TestGoReleaserRejectsInvalidTemplates(t *testing.T) {
 	}
 }
 
+func TestGoReleaserBuildPathScope(t *testing.T) {
+	t.Parallel()
+	hooks := "builds:\n  - hooks:\n      pre:\n        - echo {{ .Path }}\n      post:\n        - cmd: echo {{ $.Path }}\n"
+	if diags := checkGoReleaserTemplates(hooks); len(diags) != 0 {
+		t.Fatalf("valid build hooks rejected: %v", diags)
+	}
+	for _, config := range []string{
+		"dockers_v2:\n  - tags:\n      - '{{ .Path }}'",
+		"archives:\n  - name_template: '{{ .Path }}'",
+		"before:\n  hooks:\n    - echo {{ .Path }}",
+		"    binary: '{{ .Path }}'",
+		"      other:\n        - echo {{ .Path }}",
+		"  - flags:\n      - '{{ .Path }}'",
+	} {
+		diags := checkGoReleaserTemplates(hooks + config)
+		if len(diags) != 1 || !strings.Contains(diags[0].Message, ".Path") {
+			t.Errorf("expected .Path rejection in %q, got %v", config, diags)
+		}
+	}
+}
+
 func TestGoReleaserScalarValues(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct{ raw, want string }{
+		{`- build-freebsd-pkg -arch {{ .Arch }}`, "build-freebsd-pkg -arch {{ .Arch }}"},
 		{`name: 'it''s # {{ .Arch }}' # {{ .Ignored }}`, "it's # {{ .Arch }}"},
 		{`name: "{{ if eq .Arch \"amd64\" }}\\\n\r\t{{ end }}"`, "{{ if eq .Arch \"amd64\" }}\\\n\r\t{{ end }}"},
 		{`name: "\x7b\u007b .Version \U0000007d\x7d"`, "{{ .Version }}"},

@@ -1,0 +1,254 @@
+.TH GEOROUTE 1 "2026-12-27" "GeoRoute" "User Commands"
+.SH NAME
+georoute \- aggregate country prefixes and render or apply routing policy
+.SH SYNOPSIS
+.B georoute
+.RI [ options ]
+.br
+.B georoute
+.BI \-\-verify\-manifest= manifest
+.BI \-\-verify\-feed= feed
+.RB [ \-\-manifest\-key\-file= \fIkey\fP ]
+.br
+.B georoute
+.BI \-\-diff\-prev= old
+.BI \-\-diff\-next= new
+.RB [ \-\-max\-drop\-ratio= \fIfraction\fP ]
+.br
+.B georoute
+.B \-\-version
+.SH DESCRIPTION
+.B georoute
+fetches country resources, validates prefixes and computes a minimal CIDR cover.
+By default it runs once for RU, updates local FRRouting (FRR) and
+replaces Linux nftables sets.
+Use
+.B \-\-dry\-run
+to inspect the result before applying changes.
+.PP
+Manifest verification and CIDR comparison run offline.
+Use one operation per invocation.
+Positional arguments are invalid.
+.SH OPTIONS
+.SS Input
+.TP
+.BI \-\-country= CC
+Select a two-letter ISO 3166 country code.
+.TP
+.BI \-\-source= source
+Use ripe (default), ipintel, multi or a comma-separated provider list.
+Override the RIPE Stat URL with
+.BR \-\-feed\-url .
+For ipintel, supply
+.B \-\-ipintel\-url
+and a mode 0600 bearer token file with
+.BR \-\-ipintel\-token\-file .
+.TP
+.BI \-\-sources= list
+Combine providers in multi-source mode.
+This list is required with
+.BR \-\-source=multi .
+Choose from rir, ripe, ipinfo, iplocate, dbip, ip2location, geofeed,
+mrt, bgptools and ipintel.
+Set the download directory with
+.BR \-\-sources\-cache\-dir .
+.TP
+.BI \-\-extras\-v4\-file= path ", \-\-extras\-v6\-file=" path
+Add operator prefixes for the corresponding address family.
+.TP
+.BI \-\-rpki\-vrp\-source= source
+Filter multi-source observations using a local VRP JSON file or HTTPS URL.
+.TP
+.BI \-\-blocklist\-sources= list
+Subtract CIDRs from comma-separated blocklist sources in multi-source mode.
+.TP
+.BI \-\-cache\-file= path
+Store the last valid RIPE response as gzip JSON.
+.B \-\-cache\-max\-stale\-age
+limits fallback age (default 168h, 0 disables fallback).
+.SS Output and scheduling
+.TP
+.BI \-\-target= target
+Select the destination described in TARGETS.
+.TP
+.BI \-\-mode= mode
+Select apply (default) or render.
+.B \-\-target\-mode
+is an alias.
+.TP
+.BI \-\-target\-output= path
+Write rendered output to a file or to standard output (\-, the default).
+.TP
+.B \-\-dry\-run
+Report a summary without publishing files or updating routing state.
+.TP
+.BI \-\-refresh\-interval= duration
+Repeat at this interval, for example 12h.
+Zero runs one cycle.
+.B \-\-run\-timeout
+sets the per-cycle budget (default 5m).
+.TP
+.BI \-\-http\-addr= host:port
+Serve /live, /ready and /metrics in periodic mode.
+HTTP is off by default.
+.B \-\-enable\-pprof
+requires a loopback listener.
+.TP
+.B \-\-circuit\-breaker
+Check the candidate against the committed baseline.
+The default maximum drop ratio is 1/10.
+A missing baseline fails unless
+.B \-\-circuit\-breaker\-cold\-start=seed
+is set.
+.TP
+.BI \-\-lock\-file= path
+Set the per-country exclusive lock path.
+.TP
+.BI \-\-last\-success\-file= path
+Record the time of the last successful cycle.
+.TP
+.B \-\-version
+Print the version and exit.
+.TP
+.B \-\-help
+List all options, including provider and target settings, on standard error.
+.SS Signed feeds and offline checks
+.TP
+.BI \-\-manifest\-out= path
+Sign a rendered GoBGP feed.
+Specify a separate file for
+.BR \-\-target\-output .
+.TP
+.BI \-\-manifest\-key\-file= path
+Read a 32-byte key as 64 hexadecimal digits from a mode 0600 file.
+.TP
+.BI \-\-verify\-manifest= path " \-\-verify\-feed=" path
+Authenticate the JSON feed against its signed manifest.
+.TP
+.BI \-\-diff\-prev= path " \-\-diff\-next=" path
+Compare two canonical CIDR lists and print a JSON diff.
+.TP
+.BI \-\-max\-drop\-ratio= num/den
+Fail after printing the diff if the fraction of removed addresses exceeds
+this limit between 0 and 1 inclusive.
+.SH TARGETS
+.TP
+.B frr
+Apply only (default).
+Validate the candidate with vtysh, update nftables if enabled, then update FRR.
+Set
+.B \-\-frr\-conf
+and
+.B \-\-route\-map
+to override the configuration path and route map.
+.B \-\-frr\-reload\-mode
+accepts reload (default), incremental or none.
+.B \-\-nft=true
+requires
+.B \-\-reload=true
+and either
+.B \-\-frr\-reload\-mode=reload
+or
+.BR \-\-frr\-reload\-mode=incremental .
+Use
+.B \-\-nft=false
+outside Linux.
+.TP
+.B file
+Render only.
+Write one IPv4 CIDR per line.
+.TP
+.B gobgp\-feed
+Render only.
+Supply
+.BR \-\-gobgp\-community ,
+.BR \-\-gobgp\-local\-pref ,
+.B \-\-gobgp\-next\-hop
+and a protected CIDR list with
+.BR \-\-gobgp\-exclude\-file .
+.B \-\-gobgp\-family
+selects all (default), ipv4 or ipv6.
+.TP
+.B iosxe
+Render a Cisco IOS XE candidate or apply it over SSH.
+For apply, configure
+.BR \-\-iosxe\-ssh\-host ,
+.BR \-\-iosxe\-ssh\-user ,
+.B \-\-iosxe\-ssh\-key\-file
+and
+.BR \-\-iosxe\-known\-hosts\-file .
+.B \-\-iosxe\-save\-config
+saves the configuration after the apply check.
+.SH ENVIRONMENT
+Explicit flags take precedence over matching environment variables.
+Prefix the uppercase option name with GEOROUTE_ and replace hyphens with
+underscores, for example GEOROUTE_TARGET_OUTPUT.
+This mapping excludes
+.BR \-\-version .
+Empty values are ignored except for circuit breaker settings.
+.TP
+.B GEOROUTE_MANIFEST_KEY_HEX
+Hexadecimal signing or verification key used when no key file is specified.
+.SH FILES
+In the following defaults, cc is the lowercase country code.
+.TP
+.I /etc/frr/frr.conf
+FRR configuration.
+.TP
+.I /run/georoute\-cc.lock
+Per-country lock.
+.TP
+.I /var/lib/georoute/feed\-cc.json.gz
+RIPE cache.
+.TP
+.I /var/lib/georoute/last\-success\-cc
+Last successful cycle.
+.TP
+.I /var/lib/georoute/sources
+Multi-source download cache.
+.SH EXIT STATUS
+.TP
+.B 0
+Successful operation, version output or orderly shutdown.
+.TP
+.B 1
+Runtime or artifact failure, including an invalid signature, an exceeded
+drop limit or unexpected positional arguments.
+.TP
+.B 2
+Option parsing, environment or startup validation error.
+Requesting help also returns 2.
+.SH EXAMPLES
+Inspect a country feed:
+.PP
+.nf
+georoute \-\-country=UZ \-\-dry\-run
+.fi
+.PP
+Render an IPv4 list:
+.PP
+.nf
+georoute \-\-country=UZ \-\-target=file \-\-mode=render \e
+  \-\-target\-output=uz.txt
+.fi
+.PP
+Render a GoBGP feed with a protected prefix list:
+.PP
+.nf
+georoute \-\-country=UZ \-\-target=gobgp\-feed \-\-mode=render \e
+  \-\-gobgp\-family=ipv4 \-\-gobgp\-next\-hop=192.0.2.1 \e
+  \-\-gobgp\-community=64496:201 \-\-gobgp\-local\-pref=200 \e
+  \-\-gobgp\-exclude\-file=protected.txt
+.fi
+.PP
+Reject removal of more than one tenth of the previous address space:
+.PP
+.nf
+georoute \-\-diff\-prev=old.txt \-\-diff\-next=new.txt \e
+  \-\-max\-drop\-ratio=1/10
+.fi
+.SH SEE ALSO
+.BR cron (8),
+.BR daemon (8),
+.BR nft (8),
+.BR vtysh (1)

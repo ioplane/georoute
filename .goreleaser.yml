@@ -2,6 +2,11 @@ version: 2
 
 project_name: georoute
 
+before:
+  # GoReleaser checks that dist is empty after the before hooks.
+  hooks:
+    - go run ./cmd/cimetadata build-manpage -src docs/man/georoute.1 -out build/man/georoute.1.gz
+
 builds:
   - id: georoute
     main: ./cmd/georoute
@@ -18,9 +23,43 @@ builds:
       - arm64
     ldflags:
       - -s -w -X main.version={{ .Version }}
+  - id: georoute-freebsd
+    main: ./cmd/georoute
+    binary: georoute
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - freebsd
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
+    hooks:
+      post:
+        - go run ./cmd/cimetadata build-freebsd-pkg -version {{ .Version }} -arch {{ .Arch }} -binary {{ .Path }} -man build/man/georoute.1.gz -out dist/{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}.pkg
+  - id: georoute-portable
+    main: ./cmd/georoute
+    binary: georoute
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - openbsd
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{ .Version }}
 
 archives:
-  - id: default
+  - id: linux
     ids:
       - georoute
     formats:
@@ -30,20 +69,50 @@ archives:
       - LICENSE
       - README.md
       - CHANGELOG.md
+      - src: build/man/georoute.1.gz
+        dst: usr/share/man/man1
+        strip_parent: true
       - src: deploy/systemd/georoute@.service
-        dst: usr/lib/systemd/system/georoute@.service
+        dst: usr/lib/systemd/system
+        strip_parent: true
       - src: deploy/systemd/georoute@.timer
-        dst: usr/lib/systemd/system/georoute@.timer
+        dst: usr/lib/systemd/system
+        strip_parent: true
       - src: deploy/systemd/georoute.env.example
-        dst: etc/georoute/georoute.env.example
+        dst: etc/georoute
+        strip_parent: true
       - src: deploy/nftables/pbr.nft
-        dst: etc/nft.d/pbr.nft.example
+        dst: etc/nft.d
+        strip_parent: true
       - src: deploy/examples/frr-snippet.conf
-        dst: usr/share/doc/georoute/frr-snippet.conf
+        dst: usr/share/doc/georoute
+        strip_parent: true
+  - id: portable
+    ids:
+      - georoute-freebsd
+      - georoute-portable
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - CHANGELOG.md
+      - src: build/man/georoute.1.gz
+        dst: share/man/man1
+        strip_parent: true
+      - src: deploy/systemd/georoute.env.example
+        dst: etc/georoute
+        strip_parent: true
+      - src: deploy/examples/frr-snippet.conf
+        dst: share/doc/georoute
+        strip_parent: true
 
 checksum:
   name_template: SHA256SUMS
   algorithm: sha256
+  extra_files:
+    - glob: ./dist/georoute_*_freebsd_*.pkg
 
 sboms:
   - id: cyclonedx
@@ -78,8 +147,12 @@ nfpms:
     formats:
       - deb
       - rpm
+      - apk
+      - archlinux
     bindir: /usr/local/bin
     contents:
+      - src: build/man/georoute.1.gz
+        dst: /usr/share/man/man1/georoute.1.gz
       - src: deploy/systemd/georoute@.service
         dst: /usr/lib/systemd/system/georoute@.service
       - src: deploy/systemd/georoute@.timer
@@ -159,6 +232,8 @@ changelog:
       order: 999
 
 release:
+  extra_files:
+    - glob: ./dist/georoute_*_freebsd_*.pkg
   github:
     owner: ioplane
     name: georoute

@@ -378,29 +378,46 @@ func blockEnding(header string, trailing int, hasText bool) string {
 	}
 }
 
+func releasePath(parents []releaseScalar, s releaseScalar) []releaseScalar {
+	for len(parents) > 0 && parents[len(parents)-1].indent >= s.indent {
+		if s.list && s.key == "" && parents[len(parents)-1].indent == s.indent {
+			break
+		}
+		parents = parents[:len(parents)-1]
+	}
+	if s.key != "" {
+		parents = append(parents, s)
+	}
+	return parents
+}
+
 func checkGoReleaserTemplates(content string) []Diagnostic {
 	var diags []Diagnostic
+	var parents []releaseScalar
 	for s, msg := range releaseScalars(content) {
 		if msg != "" {
 			diags = append(diags, Diagnostic{Path: goReleaserPath, Line: s.line, Rule: ruleGoReleaserTemplate, Message: msg})
 
 			continue
 		}
+		parents = releasePath(parents, s)
 		if s.key != "" {
 			key := releaseScalar{value: s.key, line: s.line}
-			diags = key.checkTemplate(diags)
+			diags = key.checkTemplate(diags, false)
 		}
-		diags = s.checkTemplate(diags)
+		buildHook := len(parents) >= 3 && parents[0].key == "builds" && parents[1].key == "hooks" &&
+			(parents[2].key == "pre" || parents[2].key == "post")
+		diags = s.checkTemplate(diags, buildHook)
 	}
 
 	return diags
 }
 
-func (s *releaseScalar) checkTemplate(diags []Diagnostic) []Diagnostic {
+func (s *releaseScalar) checkTemplate(diags []Diagnostic, buildHook bool) []Diagnostic {
 	if !strings.Contains(s.value, "{{") && !strings.Contains(s.value, "}}") {
 		return diags
 	}
-	pos, msg := validateReleaseTemplate(s.value)
+	pos, msg := validateReleaseTemplate(s.value, buildHook)
 	if msg == "" {
 		return diags
 	}
@@ -416,7 +433,7 @@ func (s *releaseScalar) checkTemplate(diags []Diagnostic) []Diagnostic {
 	return append(diags, Diagnostic{Path: goReleaserPath, Line: line, Rule: ruleGoReleaserTemplate, Message: msg})
 }
 
-func validateReleaseTemplate(value string) (int, string) {
+func validateReleaseTemplate(value string, buildHook bool) (int, string) {
 	start := strings.Index(value, "{{")
 	tmpl, err := template.New(goReleaserRootTemplateName).Option("missingkey=error").Parse(value)
 	// An escaped definition can match the sentinel, but cannot match two distinct root names.
@@ -429,7 +446,7 @@ func validateReleaseTemplate(value string) (int, string) {
 	if len(tmpl.Templates()) != 1 {
 		return start, "named release templates and blocks are forbidden"
 	}
-	fields := goReleaserFields("")
+	fields := goReleaserFields("", buildHook)
 	if bad := fields.invalidNode(tmpl.Root); bad != nil {
 		switch bad.(type) {
 		case *parse.WithNode, *parse.RangeNode:
@@ -438,7 +455,7 @@ func validateReleaseTemplate(value string) (int, string) {
 
 		return int(bad.Position()), fmt.Sprintf("unsupported release template expression: %s", bad)
 	}
-	for _, data := range []releaseFields{fields, goReleaserFields("rc.1")} {
+	for _, data := range []releaseFields{fields, goReleaserFields("rc.1", buildHook)} {
 		if err := tmpl.Execute(io.Discard, data); err != nil {
 			return start, fmt.Sprintf("render with Prerelease=%q: %v", data["Prerelease"], err)
 		}
@@ -449,18 +466,22 @@ func validateReleaseTemplate(value string) (int, string) {
 
 type releaseFields map[string]any
 
-func goReleaserFields(prerelease string) releaseFields {
+func goReleaserFields(prerelease string, buildHook bool) releaseFields {
 	version := "2.2.1"
 	if prerelease != "" {
 		version += "-" + prerelease
 	}
 
-	// Only include fields used here and documented at https://goreleaser.com/customization/general/templates/.
-	return releaseFields{
+	fields := releaseFields{
 		"Version": version, "Prerelease": prerelease, "IsSnapshot": false,
 		"ProjectName": "georoute", "Os": "linux", "Arch": "amd64", "ArtifactName": "georoute.tar.gz",
 		"FullCommit": strings.Repeat("a", 40), "Date": "2026-01-01T00:00:00Z", "CommitTimestamp": int64(1767225600),
 	}
+	if buildHook {
+		// https://goreleaser.com/customization/builds/hooks/
+		fields["Path"] = "/tmp/dist/georoute"
+	}
+	return fields
 }
 
 func (f releaseFields) invalidNode(node parse.Node) parse.Node {

@@ -47,13 +47,42 @@ flowchart TD
 
 ## Установка
 
-### Готовые сборки, пакеты и OCI-образы
+### Архивы, пакеты и OCI-образы
 
-Архивы `.tar.gz`, пакеты `.deb` и `.rpm`, контрольные суммы `SHA256SUMS` и SBOM (CycloneDX и SPDX) публикуются в [GitHub Releases](https://github.com/ioplane/georoute/releases/latest). Мультиархитектурный OCI-образ (`linux/amd64`, `linux/arm64`) доступен в GHCR:
+[Скачать файлы выпуска](https://github.com/ioplane/georoute/releases/latest)
+
+| ОС | Архитектуры | Файлы |
+|---|---|---|
+| Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` для `pkg(8)` |
+| OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+
+Каждый архив и пакет содержит `georoute.1.gz`. В GitHub Releases также доступны
+`SHA256SUMS` и две спецификации состава ПО (SBOM) для каждого архива в форматах CycloneDX и SPDX.
+
+Мультиархитектурный OCI-образ для `linux/amd64` и `linux/arm64`.
 
 ```bash
 docker pull ghcr.io/ioplane/georoute:latest
 ```
+
+### FreeBSD и OpenBSD
+
+На FreeBSD и OpenBSD используйте `--target=file` или `--target=gobgp-feed` с `--mode=render`,
+`--target=iosxe` в режиме render или apply либо `--target=frr --nft=false` с локальным FRR.
+При необходимости задайте пути к файлам через `--frr-conf`, `--vtysh-binary` и `--frr-reload-script`.
+Для автономных проверок доступны пары `--verify-manifest` и `--verify-feed`, `--diff-prev` и `--diff-next`.
+Только Linux поддерживает nftables (`--nft=true`) и поставляемые юниты systemd.
+
+На FreeBSD проверьте контрольную сумму, замените `<ver>` на версию без `v` и выберите
+`amd64` или `arm64`. Установите пакет от имени root.
+
+```text
+pkg add georoute_<ver>_freebsd_amd64.pkg
+man georoute
+```
+
+Примеры запуска через `daemon(8)` или `cron(8)` см. в [руководстве по выпуску](docs/ru/releasing.md).
 
 ### Сборка из исходного кода
 
@@ -86,7 +115,7 @@ sudo make install-systemd INSTANCE=ru
      --country=UZ \
      --target=gobgp-feed \
      --mode=render \
-     --gobgp-community=64512:201,64512:202 \
+     --gobgp-community=64496:201,64496:202 \
      --gobgp-local-pref=200 \
      --gobgp-next-hop=192.0.2.1 \
      --gobgp-exclude-file=/etc/georoute/protected.txt \

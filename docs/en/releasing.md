@@ -18,7 +18,7 @@ flowchart LR
     VerifyMain --> RP["Release Please (Draft PR hold until GA audit)"]
     RP -->|"gh workflow run ci.yml --ref release-please--branches--main"| PRChecks["Required Status Checks (2/2 SUCCESS)"]
     PRChecks -->|"Changelog dedup + Ready + Merge"| Tag["Tag vX.Y.Z + GitHub Release (SHA-bound)"]
-    Tag --> GoReleaser["Single Publisher: GoReleaser Archives, deb/rpm, SHA256SUMS, SBOMs, GHCR OCI"]
+    Tag --> GoReleaser["Single Publisher: GoReleaser Archives, deb/rpm/apk/archlinux/pkg, SHA256SUMS, SBOMs, GHCR OCI"]
     GoReleaser -.->|"On partial failure: release.yml workflow_dispatch"| Recovery["Verified Recovery & Post-Publish Asset Audit"]
 ```
 
@@ -86,7 +86,48 @@ To keep the release pull request held safely during active wave development and 
 - [../../.github/workflows/release-please.yml](../../.github/workflows/release-please.yml) is the **sole automatic release publisher** and shares the serialized `release-publication` concurrency group with [../../.github/workflows/release.yml](../../.github/workflows/release.yml).
 - Every push to `main` first runs job `verify`, executing all **9** pre-tag checks (`go mod verify`, `cmd/repoquality`, `cmd/cimetadata verify-pending-release-head`, `actionlint`, `go vet`, `golangci-lint` `v2.16.0`, `govulncheck`, `go test -race`, and `goreleaser check`) and exporting `verified_sha: ${{ github.sha }}`.
 - `verify-pending-release-head` fails closed if an older untagged release commit or merged `autorelease: pending` PR (across all paginated GitHub API results) precedes `HEAD`. Job `release-please` queries the live remote tip (`git ls-remote --exit-code origin refs/heads/main`) via `cmd/cimetadata verify-main-tip`, runs `googleapis/release-please-action` with `skip-github-release: true` only when the live remote tip still matches `verified_sha` (so `Release Please` maintains the draft PR without ever creating tags itself), and then runs `cmd/cimetadata publish-verified-release` to bind tag `refs/tags/vX.Y.Z` and the GitHub Release directly to `verified_sha` (`target_commitish == verified_sha`), with automatic tag rollback if release creation fails.
-- Job `release-please` depends on `needs: verify`. When a Release Please PR is merged (`release_created == 'true'`), job `goreleaser` checks out `${{ needs.release-please.outputs.tag_name }}`, executes `cmd/cimetadata verify-release-tag` to prove `HEAD == refs/tags/<tag> == verified_sha`, and builds in an uncached environment (`GOCACHEPROG=""`, `GOENV="off"`, isolated `${{ runner.temp }}` caches, `cmd/cimetadata clean-buildkitd`) to publish Linux archives, `.deb`/`.rpm` packages, `SHA256SUMS`, Syft CycloneDX/SPDX SBOMs, and multi-arch (`linux/amd64`, `linux/arm64`) OCI images to `ghcr.io/ioplane/georoute`.
+- Job `release-please` depends on `needs: verify`. When a Release Please PR is merged (`release_created == 'true'`), job `goreleaser` checks out `${{ needs.release-please.outputs.tag_name }}`, executes `cmd/cimetadata verify-release-tag` to prove `HEAD == refs/tags/<tag> == verified_sha`, and builds in an uncached environment (`GOCACHEPROG=""`, `GOENV="off"`, isolated `${{ runner.temp }}` caches, `cmd/cimetadata clean-buildkitd`) to publish the archives and packages listed below, `SHA256SUMS`, Syft CycloneDX/SPDX SBOMs, and multi-arch (`linux/amd64`, `linux/arm64`) OCI images to `ghcr.io/ioplane/georoute`.
+
+### Release assets
+
+| OS | Architectures | Downloads |
+|---|---|---|
+| Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` for `pkg(8)` |
+| OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+
+Every archive and package includes `georoute.1.gz`. GitHub Releases also provides
+`SHA256SUMS` and two SBOMs per archive, one in CycloneDX format and one in SPDX format.
+
+In the [GoReleaser configuration](../../.goreleaser.yml), only `.deb` and `.rpm` depend on systemd. Linux archives place the manual under `usr/share/man/man1/`. Other archives use `share/man/man1/`. FreeBSD packages install under `/usr/local`. Check that both `georoute_<ver>_freebsd_amd64.pkg` and `georoute_<ver>_freebsd_arm64.pkg` appear in the GitHub Release and `SHA256SUMS`.
+
+### FreeBSD and OpenBSD
+
+On FreeBSD and OpenBSD, use `--target=file` or `--target=gobgp-feed` with `--mode=render`,
+`--target=iosxe` with render or apply, or `--target=frr --nft=false` with local FRR.
+Set `--frr-conf`, `--vtysh-binary` and `--frr-reload-script` to the installed paths as needed.
+Offline checks support `--verify-manifest` with `--verify-feed` and `--diff-prev` with `--diff-next`.
+Only Linux supports nftables (`--nft=true`) and the supplied systemd units.
+
+On FreeBSD, verify the checksum, replace `<ver>` with the version without `v` and choose
+`amd64` or `arm64`. Run the installation as root.
+
+```text
+pkg add georoute_<ver>_freebsd_amd64.pkg
+man georoute
+```
+
+The FreeBSD package includes `/usr/local/etc/georoute/georoute.env.example`. Pass environment variables to the process explicitly. Create `/var/db/georoute` with mode `0700` and the service account as owner. Choose one scheduler. For periodic updates with [daemon(8)](https://man.freebsd.org/cgi/man.cgi?query=daemon&sektion=8), run this command as the service account.
+
+```bash
+daemon -o /var/db/georoute/log /usr/local/bin/georoute --country=UZ --target=file --mode=render --refresh-interval=12h --lock-file=/var/db/georoute/uz.lock --cache-file=/var/db/georoute/uz.json.gz --last-success-file=/var/db/georoute/uz.ok --target-output=/var/db/georoute/uz.txt
+```
+
+For two one-shot runs each day with [cron(8)](https://docs.freebsd.org/en/books/handbook/config/#configtuning-cron), add this entry to the service account’s crontab.
+
+```text
+0 0,12 * * * /usr/local/bin/georoute --country=UZ --target=file --mode=render --lock-file=/var/db/georoute/uz.lock --cache-file=/var/db/georoute/uz.json.gz --last-success-file=/var/db/georoute/uz.ok --target-output=/var/db/georoute/uz.txt
+```
 
 ### Deterministic recovery after partial publication failure
 
@@ -104,7 +145,7 @@ If `release-please` created tag `vX.Y.Z` and `goreleaser` failed partway through
 
    In `release.yml`, `verify` first checks out trusted `main` to run `cmd/cimetadata verify-recovery-tag`, enforcing that `inputs.tag` is a valid SemVer 2.0.0 tag reachable from `origin/main`, corresponds to an existing non-draft GitHub Release, is not an older stable release that would roll back `ghcr.io/ioplane/georoute:latest`, and resolves to the exact same 40-character commit SHA across `verify` (all 8 code/config gates on the resolved SHA) and `publish` (`REQUIRE_EXPECTED_SHA=true` + `goreleaser release --clean`).
 2. Verify the complete published artifact bundle before closing the release gate:
-   - Download `SHA256SUMS`, both `.tar.gz` archives (`linux_amd64`, `linux_arm64`), and `.deb`/`.rpm` packages from the GitHub Release and verify `sha256sum -c SHA256SUMS`.
+   - Download `SHA256SUMS`, all eight `.tar.gz` archives, eight Linux packages, both FreeBSD packages and all other files listed in `SHA256SUMS` from the GitHub Release and verify `sha256sum -c SHA256SUMS`.
    - Confirm that CycloneDX (`.cdx.json`) and SPDX (`.spdx.json`) SBOMs are attached and non-empty for every archive.
    - Inspect the GHCR multi-arch OCI manifest (`docker buildx imagetools inspect ghcr.io/ioplane/georoute:v2.2.0`) to confirm both `linux/amd64` and `linux/arm64` digests.
 3. Mirror `main` and tag `vX.Y.Z` back to `origin` and verify branch and tag SHA parity inside the pinned container:
