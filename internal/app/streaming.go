@@ -337,7 +337,7 @@ func (c *multiCycle) ingest(ctx context.Context, name, version string) error {
 		if err != nil {
 			res = telemetry.ResultError
 		}
-		c.metrics.ObserveFetch(name, res, time.Since(start))
+		c.metrics.ObserveFetchContext(ctx, name, res, time.Since(start))
 	}
 	if err != nil {
 		return fmt.Errorf("source %s: %w", name, err)

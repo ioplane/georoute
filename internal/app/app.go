@@ -252,7 +252,11 @@ func buildCycleWork(
 		cycleCtx, cancel := context.WithTimeout(parentCtx, flags.RunTimeout)
 		defer cancel()
 
-		cycleLogger := telemetry.WithRunID(processLogger, telemetry.NewRunID())
+		runID := telemetry.NewRunID()
+		traceID := telemetry.NewTraceID()
+		spanID := telemetry.NewSpanID()
+		cycleCtx = telemetry.ContextWithTrace(telemetry.ContextWithRunID(cycleCtx, runID), traceID, spanID)
+		cycleLogger := telemetry.WithCycleCorrelation(processLogger, runID, traceID, spanID)
 		runStart := time.Now()
 		runErr := Run(cycleCtx, flags, version, cycleLogger, m)
 		if runErr == nil {
@@ -265,7 +269,7 @@ func buildCycleWork(
 			flags.countryLogger(cycleLogger).Error("run failed",
 				slog.String("err", runErr.Error()),
 				slog.Duration("elapsed", time.Since(runStart)))
-			m.ObserveRun(telemetry.ResultError, time.Since(runStart))
+			m.ObserveRunContext(cycleCtx, telemetry.ResultError, time.Since(runStart))
 			lastRunOK.Store(false)
 			if errors.Is(runErr, frr.ErrRollbackFailed) || errors.Is(runErr, errFeedRollback) {
 				onRollbackFailure()
@@ -273,7 +277,7 @@ func buildCycleWork(
 
 			return
 		}
-		m.ObserveRun(telemetry.ResultSuccess, time.Since(runStart))
+		m.ObserveRunContext(cycleCtx, telemetry.ResultSuccess, time.Since(runStart))
 		m.SetLastSuccess(time.Now())
 		lastRunOK.Store(true)
 	}
@@ -344,7 +348,7 @@ func runRIPE(ctx context.Context, f Flags, version string, logger *slog.Logger, 
 		} else {
 			m.SetCacheAge(cacheAge)
 		}
-		m.ObserveFetch(srcLabel, fetchResult, time.Since(fetchStart))
+		m.ObserveFetchContext(ctx, srcLabel, fetchResult, time.Since(fetchStart))
 	}
 	if err != nil {
 		return fmt.Errorf("fetch: %w", err)

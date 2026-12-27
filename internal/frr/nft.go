@@ -52,7 +52,7 @@ func (tx *transaction) runNftPhase(
 		if err != nil {
 			result = telemetry.ResultError
 		}
-		m.ObserveNftApply(result, time.Since(start))
+		m.ObserveNftApplyContext(ctx, result, time.Since(start))
 	}
 	if err != nil {
 		return fmt.Errorf("apply nft: %w", err)

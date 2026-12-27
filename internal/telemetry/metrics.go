@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"context"
 	"strings"
 	"time"
 
@@ -140,26 +141,81 @@ func (m *Metrics) initDurationHistograms() {
 
 // ObserveRun records a completed georoute run counter and its wall-clock duration in seconds.
 func (m *Metrics) ObserveRun(result string, dur time.Duration) {
-	m.runsTotal.WithLabelValues(m.country, result).Inc()
-	m.runDuration.WithLabelValues(m.country, result).Observe(max(0, dur.Seconds()))
+	m.ObserveRunContext(context.Background(), result, dur)
+}
+
+// ObserveRunContext records the count and duration with an optional trace exemplar.
+func (m *Metrics) ObserveRunContext(ctx context.Context, result string, dur time.Duration) {
+	if m == nil {
+		return
+	}
+	observe(ctx, m.runsTotal.WithLabelValues(m.country, result),
+		m.runDuration.WithLabelValues(m.country, result), dur)
 }
 
 // ObserveFetch records a prefix feed fetch attempt.
 func (m *Metrics) ObserveFetch(source, result string, dur time.Duration) {
-	m.fetchesTotal.WithLabelValues(m.country, source, result).Inc()
-	m.fetchDuration.WithLabelValues(m.country, source).Observe(dur.Seconds())
+	m.ObserveFetchContext(context.Background(), source, result, dur)
+}
+
+// ObserveFetchContext records the count and duration with an optional trace exemplar.
+func (m *Metrics) ObserveFetchContext(ctx context.Context, source, result string, dur time.Duration) {
+	if m == nil {
+		return
+	}
+	observe(ctx, m.fetchesTotal.WithLabelValues(m.country, source, result),
+		m.fetchDuration.WithLabelValues(m.country, source), dur)
 }
 
 // ObserveNftApply records an nft set replacement attempt.
 func (m *Metrics) ObserveNftApply(result string, dur time.Duration) {
-	m.nftAppliesTotal.WithLabelValues(m.country, result).Inc()
-	m.nftApplyDuration.WithLabelValues(m.country).Observe(dur.Seconds())
+	m.ObserveNftApplyContext(context.Background(), result, dur)
+}
+
+// ObserveNftApplyContext records the count and duration with an optional trace exemplar.
+func (m *Metrics) ObserveNftApplyContext(ctx context.Context, result string, dur time.Duration) {
+	if m == nil {
+		return
+	}
+	observe(ctx, m.nftAppliesTotal.WithLabelValues(m.country, result),
+		m.nftApplyDuration.WithLabelValues(m.country), dur)
 }
 
 // ObserveFrrReload records an FRR reload or incremental apply invocation.
 func (m *Metrics) ObserveFrrReload(result string, dur time.Duration) {
-	m.frrReloadsTotal.WithLabelValues(m.country, result).Inc()
-	m.frrReloadDuration.WithLabelValues(m.country).Observe(dur.Seconds())
+	m.ObserveFrrReloadContext(context.Background(), result, dur)
+}
+
+// ObserveFrrReloadContext records the count and duration with an optional trace exemplar.
+func (m *Metrics) ObserveFrrReloadContext(ctx context.Context, result string, dur time.Duration) {
+	if m == nil {
+		return
+	}
+	observe(ctx, m.frrReloadsTotal.WithLabelValues(m.country, result),
+		m.frrReloadDuration.WithLabelValues(m.country), dur)
+}
+
+func exemplarLabels(ctx context.Context) prometheus.Labels {
+	if id := TraceIDFromContext(ctx); ValidTraceID(id) {
+		return prometheus.Labels{logAttrTraceID: id}
+	}
+
+	return nil
+}
+
+func observe(ctx context.Context, counter prometheus.Counter, histogram prometheus.Observer, dur time.Duration) {
+	labels := exemplarLabels(ctx)
+	if adder, ok := counter.(prometheus.ExemplarAdder); ok && labels != nil {
+		adder.AddWithExemplar(1, labels)
+	} else {
+		counter.Inc()
+	}
+	sec := max(0, dur.Seconds())
+	if observer, ok := histogram.(prometheus.ExemplarObserver); ok && labels != nil {
+		observer.ObserveWithExemplar(sec, labels)
+	} else {
+		histogram.Observe(sec)
+	}
 }
 
 // IncSkippedOverlap increments the dropped-tick overlap counter.

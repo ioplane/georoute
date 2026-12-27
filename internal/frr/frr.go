@@ -304,7 +304,7 @@ func (tx *transaction) commitAndReport(
 	start := time.Now()
 	err := tx.commitPhase(ctx, before, after, changed)
 	if changed && tx.changesRuntime() && m != nil {
-		m.ObserveFrrReload(transactionResult(err), time.Since(start))
+		m.ObserveFrrReloadContext(ctx, transactionResult(err), time.Since(start))
 	}
 	if err != nil {
 		return fmt.Errorf("apply frr.conf: %w", err)

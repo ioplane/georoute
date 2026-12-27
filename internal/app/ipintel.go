@@ -26,7 +26,7 @@ func runIPIntel(ctx context.Context, f Flags, logger *slog.Logger, m *telemetry.
 		if err != nil {
 			fetchResult = telemetry.ResultError
 		}
-		m.ObserveFetch(SourceIPIntel, fetchResult, time.Since(fetchStart))
+		m.ObserveFetchContext(ctx, SourceIPIntel, fetchResult, time.Since(fetchStart))
 	}
 	if err != nil {
 		return fmt.Errorf("fetch ipintel: %w", err)

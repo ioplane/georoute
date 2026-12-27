@@ -53,7 +53,7 @@ func coverageFloors() map[string]uint64 {
 		pkgRepoQuality:    85,
 		pkgRIPE:           79,
 		pkgSourceHTTP:     73,
-		pkgTelemetry:      82,
+		pkgTelemetry:      85,
 	}
 }
 

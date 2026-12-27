@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "reference"
 template: "templates/reference.md"
@@ -21,7 +21,7 @@ sequenceDiagram
     participant H as Сервер HTTP
     participant P as Prometheus или проба
     participant L as slog в stderr
-    C->>L: Записать события с run_id и country
+    C->>L: Записать события с run_id, trace_id, span_id, country
     alt Цикл успешен
         C->>M: Атомарно заменить отметку времени
         C->>H: Установить состояние успешного цикла
@@ -38,7 +38,7 @@ sequenceDiagram
         H-->>P: 503
     end
     P->>H: GET /metrics
-    H-->>P: Метрики в формате Prometheus
+    H-->>P: Текст Prometheus или OpenMetrics с exemplars
 ```
 
 ## Адреса HTTP
@@ -76,6 +76,15 @@ sequenceDiagram
 
 По этому же адресу доступны метрики среды Go, процесса и сборки из клиента Prometheus.
 
+### OpenMetrics 1.0
+
+Заголовок `Accept` задаёт формат ответа `/metrics`. Обычные клиенты получают `text/plain; version=0.0.4` без exemplars.
+Клиенты OpenMetrics получают `application/openmetrics-text; version=1.0.0; charset=utf-8`. Ответ завершается строкой `# EOF`.
+
+GeoRoute добавляет exemplar с `trace_id` к счётчикам и бакетам гистограмм длительности циклов, загрузок, обновлений nft и перезагрузок FRR.
+Exemplar связывает измерение с журналом цикла без дополнительной метки временного ряда.
+Если идентификатор трассировки отсутствует или некорректен, GeoRoute записывает измерение без exemplar.
+
 ### Счётчик срабатываний circuit breaker
 
 Демон публикует `georoute_circuit_breaker_trips_total{country,target,family,policy,reason}` на `/metrics`.
@@ -88,7 +97,18 @@ sequenceDiagram
 
 ## Поля журнала
 
-`--log-format=json` записывает по одному объекту JSON в строке. `--log-level` задаёт минимальный уровень. Каждая запись цикла содержит `run_id` и `country`.
+`--log-format=json` записывает по одному объекту JSON в строке. `--log-level` задаёт минимальный уровень. В обоих форматах записи цикла содержат `country` и три поля корреляции.
+`run_id` обозначает цикл. Идентификаторы W3C `trace_id` и `span_id` обозначают трассировку и её участок.
+Они содержат соответственно 32 и 16 шестнадцатеричных цифр в нижнем регистре. Значения из одних нулей недопустимы.
+Логгер берёт недостающие поля из контекста и записывает каждый идентификатор один раз на верхнем уровне, даже внутри групп `slog`.
+Атрибуты записи имеют приоритет над атрибутами дочернего логгера, а те — над значениями контекста.
+
+GeoRoute заменяет секреты на `[REDACTED]` в обоих форматах, включая вложенные группы.
+Без учёта регистра он скрывает токены, пароли, секреты, учётные данные, заголовки авторизации, cookie, HMAC и закрытые ключи.
+Примеры полей — `client_secret`, `x-api-key`, `signing_key` и `manifest_key`.
+GeoRoute сохраняет `*_file`, `*_path`, `cache_key` и `public_key`, если значения не содержат секретов.
+В сообщениях, строках и ошибках он скрывает данные Bearer и Basic, закрытые ключи PEM и учётные данные URL.
+Он скрывает значения параметров запроса `token`, `api_key`, `apikey`, `key`, `access_token`, `secret`, `password` и `auth`.
 
 На уровне `info` GeoRoute записывает одно событие `circuit breaker decision` для каждого активного ключа:
 
@@ -142,10 +162,24 @@ georoute_prefixes{country="ru",family="v4",source="merged"} 8626
 georoute_runs_total{country="ru",result="success"} 1
 ```
 
+Запросите OpenMetrics 1.0. Найдите запись журнала по `trace_id` из exemplar.
+
+```bash
+curl -H 'Accept: application/openmetrics-text; version=1.0.0' http://192.0.2.1:9090/metrics
+```
+
+Ожидаемый фрагмент ответа при сбое цикла, включая последнюю строку.
+
+```text
+georoute_run_duration_seconds_bucket{country="ru",result="error",le="0.5"} 1 # {trace_id="0123456789abcdef0123456789abcdef"} 0.42 1798372800.0
+georoute_runs_total{country="ru",result="error"} 1.0 # {trace_id="0123456789abcdef0123456789abcdef"} 1.0 1798372800.0
+# EOF
+```
+
 Пример решения circuit breaker о блокировке при `--log-format=json`:
 
 ```json
-{"time":"2026-12-27T12:00:00Z","level":"INFO","msg":"circuit breaker decision","run_id":"00000000-0000-4000-8000-000000000001","country":"ru","target":"frr","instance":"default","family":"ipv4","policy":"aggregate","state_file":"/var/lib/georoute/circuit-breaker/breaker-<HEX>.json","reason":"drop_ratio_exceeded","allowed":false,"overridden":false,"cold_start":false,"drop_ratio":"1/4","churn_ratio":"1/4"}
+{"time":"2026-12-27T12:00:00Z","level":"INFO","msg":"circuit breaker decision","run_id":"00000000-0000-4000-8000-000000000001","trace_id":"0123456789abcdef0123456789abcdef","span_id":"0123456789abcdef","country":"ru","target":"frr","instance":"default","family":"ipv4","policy":"aggregate","state_file":"/var/lib/georoute/circuit-breaker/breaker-<HEX>.json","reason":"drop_ratio_exceeded","allowed":false,"overridden":false,"cold_start":false,"drop_ratio":"1/4","churn_ratio":"1/4"}
 ```
 
 Найдите срабатывания circuit breaker за последний час. Выполните запрос в Prometheus:

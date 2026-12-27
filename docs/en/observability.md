@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "reference"
 template: "templates/reference.md"
@@ -21,7 +21,7 @@ sequenceDiagram
     participant H as HTTP server
     participant P as Prometheus or probe
     participant L as slog on stderr
-    C->>L: Write records with run_id and country
+    C->>L: Write records with run_id, trace_id, span_id, country
     alt The cycle succeeds
         C->>M: Replace the timestamp atomically
         C->>H: Set the cycle state to success
@@ -38,7 +38,7 @@ sequenceDiagram
         H-->>P: 503
     end
     P->>H: GET /metrics
-    H-->>P: Prometheus exposition
+    H-->>P: Prometheus text or OpenMetrics with exemplars
 ```
 
 ## HTTP endpoints
@@ -76,6 +76,15 @@ The label `country` uses lowercase letters. Each `result` label is `success` or 
 
 The endpoint also exports the Go runtime, process and build metrics of the Prometheus client.
 
+### OpenMetrics 1.0
+
+The `Accept` header selects the format for `/metrics`. Classic clients receive `text/plain; version=0.0.4` without exemplars.
+OpenMetrics clients receive `application/openmetrics-text; version=1.0.0; charset=utf-8`. The response ends with `# EOF`.
+
+GeoRoute adds a `trace_id` exemplar to counters and duration histogram buckets for cycles, fetches, nft updates and FRR reloads.
+The exemplar links a sample to cycle logs without adding a time series label.
+GeoRoute records observations without an exemplar when the trace ID is missing or invalid.
+
 ### Circuit breaker trip counter
 
 The daemon exports `georoute_circuit_breaker_trips_total{country,target,family,policy,reason}` at `/metrics`.
@@ -88,7 +97,18 @@ The daemon exports `georoute_circuit_breaker_trips_total{country,target,family,p
 
 ## Log fields
 
-`--log-format=json` writes one JSON object per line. `--log-level` sets the minimum level. Every cycle record contains `run_id` and `country`.
+`--log-format=json` writes one JSON object per line. `--log-level` sets the minimum level. Cycle records in JSON and text include `country` and three correlation fields.
+`run_id` identifies the cycle. The W3C identifiers `trace_id` and `span_id` identify the trace and span.
+They contain 32 and 16 lowercase hexadecimal digits respectively. Neither value can consist entirely of zeros.
+The logger fills missing fields from the context and writes each identifier once at top level, even inside `slog` groups.
+Explicit record attributes override child logger attributes, which override context values.
+
+GeoRoute replaces secrets with `[REDACTED]` in both formats, including nested groups.
+It masks token, password, secret, credential, authorization, cookie, HMAC and private key fields regardless of case.
+Examples include `client_secret`, `x-api-key`, `signing_key` and `manifest_key`.
+GeoRoute preserves `*_file`, `*_path`, `cache_key` and `public_key` unless their values contain secrets.
+It scans messages, strings and errors for Bearer and Basic credentials, PEM private keys and URL credentials.
+It masks query values for `token`, `api_key`, `apikey`, `key`, `access_token`, `secret`, `password` and `auth`.
 
 At log level `info`, GeoRoute records one `circuit breaker decision` per active key:
 
@@ -142,10 +162,24 @@ georoute_prefixes{country="ru",family="v4",source="merged"} 8626
 georoute_runs_total{country="ru",result="success"} 1
 ```
 
+Request OpenMetrics 1.0. Match the exemplar to the log record by `trace_id`.
+
+```bash
+curl -H 'Accept: application/openmetrics-text; version=1.0.0' http://192.0.2.1:9090/metrics
+```
+
+Expected excerpt for a failed cycle, including the final line.
+
+```text
+georoute_run_duration_seconds_bucket{country="ru",result="error",le="0.5"} 1 # {trace_id="0123456789abcdef0123456789abcdef"} 0.42 1798372800.0
+georoute_runs_total{country="ru",result="error"} 1.0 # {trace_id="0123456789abcdef0123456789abcdef"} 1.0 1798372800.0
+# EOF
+```
+
 Example of a blocked circuit breaker decision with `--log-format=json`:
 
 ```json
-{"time":"2026-12-27T12:00:00Z","level":"INFO","msg":"circuit breaker decision","run_id":"00000000-0000-4000-8000-000000000001","country":"ru","target":"frr","instance":"default","family":"ipv4","policy":"aggregate","state_file":"/var/lib/georoute/circuit-breaker/breaker-<HEX>.json","reason":"drop_ratio_exceeded","allowed":false,"overridden":false,"cold_start":false,"drop_ratio":"1/4","churn_ratio":"1/4"}
+{"time":"2026-12-27T12:00:00Z","level":"INFO","msg":"circuit breaker decision","run_id":"00000000-0000-4000-8000-000000000001","trace_id":"0123456789abcdef0123456789abcdef","span_id":"0123456789abcdef","country":"ru","target":"frr","instance":"default","family":"ipv4","policy":"aggregate","state_file":"/var/lib/georoute/circuit-breaker/breaker-<HEX>.json","reason":"drop_ratio_exceeded","allowed":false,"overridden":false,"cold_start":false,"drop_ratio":"1/4","churn_ratio":"1/4"}
 ```
 
 Find circuit breaker trips in the last hour. Run this query in Prometheus:

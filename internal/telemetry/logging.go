@@ -4,6 +4,7 @@
 package telemetry
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -50,7 +51,7 @@ func NewLogger(format, level string, w io.Writer) (*slog.Logger, error) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidLogFormat, format)
 	}
 
-	return slog.New(handler), nil
+	return slog.New(correlatingRedactingHandler{Handler: handler}), nil
 }
 
 // ParseLogLevel maps debug, info, warn/warning, and error to slog.Level.
@@ -92,4 +93,117 @@ func PrintSample(logger *slog.Logger, label, block string, infoLevel bool) {
 		return
 	}
 	logger.Debug("sample", slog.String("label", label), slog.String("body", body))
+}
+
+const (
+	runField = iota
+	traceField
+	spanField
+	fieldCount
+)
+
+type handlerStep struct {
+	group string
+	attrs []slog.Attr
+}
+
+type correlatingRedactingHandler struct {
+	slog.Handler
+
+	ids    [fieldCount]slog.Attr
+	steps  []handlerStep
+	secret bool
+}
+
+// Inline groups share the enclosing scope and can supply correlation fields.
+func collectCorrelation(ids *[fieldCount]slog.Attr, a slog.Attr, secret bool, emit func(slog.Attr)) {
+	if a.Key == "" && a.Value.Kind() == slog.KindGroup {
+		for _, member := range a.Value.Group() {
+			collectCorrelation(ids, member, secret, emit)
+		}
+
+		return
+	}
+	switch a.Key {
+	case logAttrRunID:
+		ids[runField] = redactAttr(a, false)
+	case logAttrTraceID:
+		ids[traceField] = redactAttr(a, false)
+	case logAttrSpanID:
+		ids[spanField] = redactAttr(a, false)
+	default:
+		emit(redactAttr(a, secret))
+	}
+}
+
+func appendStep(prev []handlerStep, step handlerStep) []handlerStep {
+	next := make([]handlerStep, len(prev)+1)
+	copy(next, prev)
+	next[len(prev)] = step
+
+	return next
+}
+
+func (h correlatingRedactingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	child := h
+	clean := make([]slog.Attr, 0, len(attrs))
+	for _, a := range attrs {
+		collectCorrelation(&child.ids, a, h.secret, func(attr slog.Attr) {
+			clean = append(clean, attr)
+		})
+	}
+	if len(clean) > 0 {
+		child.steps = appendStep(h.steps, handlerStep{attrs: clean})
+	}
+
+	return child
+}
+
+func (h correlatingRedactingHandler) WithGroup(name string) slog.Handler {
+	if name == "" {
+		return h
+	}
+	child := h
+	child.steps = appendStep(h.steps, handlerStep{group: name})
+	child.secret = h.secret || secretKey(name)
+
+	return child
+}
+
+func (h correlatingRedactingHandler) Handle(ctx context.Context, record slog.Record) error {
+	out := slog.NewRecord(record.Time, record.Level, redactString(record.Message), record.PC)
+	current := h.ids
+	record.Attrs(func(a slog.Attr) bool {
+		collectCorrelation(&current, a, h.secret, func(attr slog.Attr) {
+			out.AddAttrs(attr)
+		})
+
+		return true
+	})
+
+	idAttrs := make([]slog.Attr, 0, fieldCount)
+	for i, key := range [...]string{logAttrRunID, logAttrTraceID, logAttrSpanID} {
+		if a := current[i]; a.Key != "" {
+			idAttrs = append(idAttrs, a)
+		} else if id := contextID(ctx, correlationKey(key)); id != "" {
+			idAttrs = append(idAttrs, slog.String(key, redactString(id)))
+		}
+	}
+
+	target := h.Handler
+	if len(idAttrs) > 0 {
+		target = target.WithAttrs(idAttrs)
+	}
+	for _, step := range h.steps {
+		if step.group != "" {
+			target = target.WithGroup(step.group)
+		} else if len(step.attrs) > 0 {
+			target = target.WithAttrs(step.attrs)
+		}
+	}
+	if err := target.Handle(ctx, out); err != nil {
+		return fmt.Errorf("write log record: %w", err)
+	}
+
+	return nil
 }

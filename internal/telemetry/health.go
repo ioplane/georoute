@@ -224,7 +224,8 @@ func (h *Server) buildHealthMux() *http.ServeMux {
 		mux.HandleFunc(healthcheck.HandlerDebug, hc.HandlerPProf)
 	}
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{
-		Registry: reg,
+		Registry:          reg,
+		EnableOpenMetrics: true,
 	}))
 
 	return mux
