@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,10 +13,12 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/extras"
+	"github.com/ioplane/georoute/internal/frr"
 	"github.com/ioplane/georoute/internal/fsio"
 	"github.com/ioplane/georoute/internal/gobgp"
 	"github.com/ioplane/georoute/internal/manifest"
@@ -26,6 +29,7 @@ import (
 const (
 	maxManifestKeyBytes  = 65
 	maxManifestFileBytes = 4096
+	frrLockArtifact      = "frr-conf (" + frr.SharedLockName + ")"
 )
 
 var (
@@ -45,13 +49,18 @@ func (f *ArtifactFlags) RegisterArtifacts(fs *flag.FlagSet) {
 }
 
 // HandleArtifacts processes positional argument rejection and offline --verify-* / --diff-* commands.
-func (f *Flags) HandleArtifacts(fs *flag.FlagSet) (bool, int) {
+func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, int) {
 	var err error
 	if fs.NArg() > 0 {
 		err = fmt.Errorf("%w: unexpected positional arguments: %v", gobgp.ErrFeed, fs.Args())
 	}
 	fs.Visit(func(opt *flag.Flag) {
 		if err != nil {
+			return
+		}
+		if !f.Breaker.Enabled && strings.HasPrefix(opt.Name, "circuit-breaker-") {
+			err = fmt.Errorf("%w: --%s requires --circuit-breaker", ErrInvalidStartup, opt.Name)
+
 			return
 		}
 		switch opt.Name {
@@ -63,7 +72,7 @@ func (f *Flags) HandleArtifacts(fs *flag.FlagSet) (bool, int) {
 		}
 	})
 	if err == nil {
-		handled, runErr := f.ProcessArtifacts()
+		handled, runErr := f.ProcessArtifacts(ctx)
 		if runErr == nil {
 			return handled, 0
 		}
@@ -79,12 +88,12 @@ func (f *Flags) HandleArtifacts(fs *flag.FlagSet) (bool, int) {
 }
 
 // ProcessArtifacts dispatches offline CIDR diffing, signed manifest verification, or manifest path validation.
-func (f *Flags) ProcessArtifacts() (bool, error) {
+func (f *Flags) ProcessArtifacts(ctx context.Context) (bool, error) {
 	diff := f.DiffPrev != "" || f.DiffNext != "" || f.MaxDrop != ""
 	verify := f.VerifyManifest != "" || f.VerifyFeed != ""
 	switch {
 	case diff:
-		return true, f.executeDiffArtifacts(verify)
+		return true, f.executeDiffArtifacts(ctx, verify)
 	case verify:
 		return true, f.executeVerifyArtifacts()
 	case f.ManifestOut != "" || f.KeyFile != "":
@@ -94,12 +103,12 @@ func (f *Flags) ProcessArtifacts() (bool, error) {
 	}
 }
 
-func (f *Flags) executeDiffArtifacts(verify bool) error {
+func (f *Flags) executeDiffArtifacts(ctx context.Context, verify bool) error {
 	if verify || f.ManifestOut != "" || f.KeyFile != "" || f.DiffPrev == "" || f.DiffNext == "" {
 		return fmt.Errorf("%w: expected only a pair of CIDR files and optional limit", gobgp.ErrFeed)
 	}
 
-	return f.runDiff()
+	return f.runDiff(ctx)
 }
 
 func (f *Flags) executeVerifyArtifacts() error {
@@ -124,8 +133,16 @@ func (f *Flags) validateManifestOutputFlags() (bool, error) {
 	return false, nil
 }
 
-// CheckArtifactPaths rejects shared paths before the first lock or cache write.
+// CheckArtifactPaths rejects shared paths and records the physical state directory for this cycle.
 func (f *Flags) CheckArtifactPaths() error {
+	if err := f.validateBreaker(); err != nil {
+		return err
+	}
+	if f.Breaker.Enabled {
+		if err := f.breakerThresholds().Key.Validate(); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
+		}
+	}
 	_, err := f.artifactPaths(nil, nil)
 
 	return err
@@ -149,6 +166,10 @@ func (f *Flags) artifactPaths(feed, signed *os.Root) ([]artifactPath, error) {
 	if f.TargetOutput != TargetOutputStdout {
 		outputs = append(outputs, artifactFile{feed, "target-output", f.TargetOutput})
 	}
+	if f.Target == TargetFRR {
+		lock := filepath.Join(filepath.Dir(f.FRRConf), frr.SharedLockName)
+		outputs = append(outputs, artifactFile{nil, frrLockArtifact, lock})
+	}
 	others := []artifactFile{
 		{nil, "frr-conf", f.FRRConf},
 		{nil, "lock-file", f.LockFile},
@@ -165,8 +186,250 @@ func (f *Flags) artifactPaths(feed, signed *os.Root) ([]artifactPath, error) {
 	if err != nil {
 		return nil, err
 	}
+	paths, err = f.reserveCachePaths(paths, len(seen))
+	if err != nil {
+		return nil, err
+	}
+	if f.Breaker.Enabled || f.Target == TargetFRR {
+		if err = f.checkPrivatePaths(paths); err != nil {
+			return nil, err
+		}
+	}
 
-	return f.reserveCachePaths(paths, len(seen))
+	return paths, nil
+}
+
+func canonicalStateDir(dir string) (artifactPath, error) {
+	// Resolve ancestor links physically, but keep the private directory itself link-free.
+	dir = strings.TrimRight(dir, string(filepath.Separator))
+	for strings.HasSuffix(dir, "/.") {
+		dir = strings.TrimRight(strings.TrimSuffix(dir, "."), string(filepath.Separator))
+	}
+	if dir == "" {
+		return artifactPath{}, fmt.Errorf("%w: invalid --%s", ErrInvalidStartup, breakerDirFlag)
+	}
+	info, err := statOptional(os.Lstat, dir)
+	if err != nil {
+		return artifactPath{}, fmt.Errorf("%w: inspect --%s: %w", ErrInvalidStartup, breakerDirFlag, err)
+	}
+	if info != nil && info.Mode()&os.ModeSymlink != 0 {
+		return artifactPath{}, fmt.Errorf("%w: --%s must not be a symlink", ErrInvalidStartup, breakerDirFlag)
+	}
+	state, err := resolveDirectory(breakerDirFlag, dir)
+	if err != nil {
+		return artifactPath{}, fmt.Errorf("%w: resolve --%s: %w", ErrInvalidStartup, breakerDirFlag, err)
+	}
+
+	if (info == nil) != (state.info == nil) || (info != nil && !os.SameFile(info, state.info)) {
+		return artifactPath{}, fmt.Errorf("%w: --%s changed during validation", ErrInvalidStartup, breakerDirFlag)
+	}
+
+	return state, nil
+}
+
+func (f *Flags) checkPrivatePaths(paths []artifactPath) error {
+	for _, file := range []artifactFile{
+		{nil, "iosxe-ssh-key-file", f.IOSXESSHKeyFile},
+		{nil, "iosxe-known-hosts-file", f.IOSXEKnownHostsFile},
+		{nil, "ipintel-token-file", f.IPIntelTokenFile},
+		{nil, "ipintel-ca-file", f.IPIntelCAFile},
+		{nil, "ipinfo-token-file", f.Multi.IPInfoTokenFile},
+		{nil, "iplocate-token-file", f.Multi.IPLocateTokenFile},
+		{nil, "ip2location-token-file", f.Multi.IP2LocationTokenFile},
+	} {
+		if file.path == "" {
+			continue
+		}
+		resolved, resolveErr := file.resolve()
+		if resolveErr != nil {
+			return fmt.Errorf("%w: resolve --%s: %w", ErrInvalidStartup, file.flag, resolveErr)
+		}
+		for _, path := range paths {
+			if path.flag == frrLockArtifact && path.conflicts(resolved) {
+				return fmt.Errorf("%w: conflicting paths for --%s and --%s", ErrInvalidStartup, path.flag, file.flag)
+			}
+		}
+		paths = append(paths, resolved)
+	}
+	if !f.Breaker.Enabled {
+		return nil
+	}
+
+	return f.checkBreakerPaths(paths)
+}
+
+func (f *Flags) checkBreakerPaths(paths []artifactPath) error {
+	state, err := canonicalStateDir(f.Breaker.StateDir)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		if state.conflicts(path) || state.overlappingTail(path) {
+			return fmt.Errorf("%w: --%s overlaps --%s", ErrInvalidStartup, path.flag, breakerDirFlag)
+		}
+		if strings.HasPrefix(state.canonical, path.canonical+string(filepath.Separator)) {
+			return fmt.Errorf("%w: --%s contains --%s", ErrInvalidStartup, path.flag, breakerDirFlag)
+		}
+	}
+	if err = checkRIPECacheParents(state, f.CacheFile); err != nil {
+		return err
+	}
+	if err = excludeCache(breakerDirFlag, state.canonical, paths, len(paths)); err != nil {
+		return err
+	}
+	if err = checkBreakerCache(state, "sources-cache-dir", f.Multi.SourcesCacheDir); err != nil {
+		return err
+	}
+	if err = checkBreakerCache(state, bgpToolsCacheFlag, f.BGPToolsCache); err != nil {
+		return err
+	}
+
+	return f.Breaker.pinStateDir(state)
+}
+
+func checkRIPECacheParents(state artifactPath, cacheFile string) error {
+	if cacheFile == "" {
+		return nil
+	}
+	// RIPE stages in the cleaned directory but Rename replaces the final component without following it.
+	parent, _, err := fsio.SplitParent(cacheFile)
+	if err != nil {
+		return fmt.Errorf("%w: split --cache-file: %w", ErrInvalidStartup, err)
+	}
+	for _, dir := range []string{filepath.Dir(cacheFile), parent} {
+		resolved, resolveErr := resolveDirectory("cache-file", dir)
+		if resolveErr != nil {
+			return fmt.Errorf("%w: resolve --cache-file directory: %w", ErrInvalidStartup, resolveErr)
+		}
+		inside, checkErr := resolved.inCache(state.canonical, state.info)
+		if checkErr != nil {
+			return fmt.Errorf("%w: inspect --cache-file directory: %w", ErrInvalidStartup, checkErr)
+		}
+		if inside || state.conflicts(resolved) || state.containsTail(resolved) {
+			return fmt.Errorf("%w: --cache-file overlaps --%s", ErrInvalidStartup, breakerDirFlag)
+		}
+	}
+
+	return nil
+}
+
+// A pending seed can be reopened for evaluation but cannot authorize last-success.
+type breakerDir struct {
+	*artifactPath
+
+	seedRoot    *artifactPath
+	pendingSeed os.FileInfo
+}
+
+func (d *breakerDir) checkSeedRoot() error {
+	if d.seedRoot == nil {
+		return nil
+	}
+
+	return d.seedRoot.checkAncestor()
+}
+
+func (d *breakerDir) expected() artifactPath {
+	path := *d.artifactPath
+	if d.pendingSeed != nil {
+		path.info = d.pendingSeed
+	}
+
+	return path
+}
+
+func (b *BreakerFlags) pinStateDir(state artifactPath) error {
+	if b.checkedDir == nil {
+		initial := &breakerDir{artifactPath: &state}
+		if state.info == nil {
+			initial.seedRoot = &state
+		}
+		b.checkedDir = new(atomic.Pointer[breakerDir])
+		b.checkedDir.Store(initial)
+
+		return nil
+	}
+	old := b.checkedDir.Load()
+	// An intermediate or partially seeded directory could move under a replacement ancestor.
+	if err := old.checkSeedRoot(); err != nil {
+		return err
+	}
+	expected := old.expected()
+	if expected.sameDirectory(state) {
+		return nil
+	}
+	// A cache write can create intermediate directories before the first seed.
+	if old.canonical != state.canonical || expected.info != nil || state.info != nil ||
+		!strings.HasSuffix(old.base, "/"+state.base) {
+		return fmt.Errorf("%w: --%s changed after validation", ErrInvalidStartup, breakerDirFlag)
+	}
+	if err := old.checkAncestor(); err != nil {
+		return err
+	}
+	if !b.checkedDir.CompareAndSwap(old, &breakerDir{artifactPath: &state, seedRoot: old.seedRoot}) {
+		return fmt.Errorf("%w: concurrent --%s change", ErrInvalidStartup, breakerDirFlag)
+	}
+
+	return nil
+}
+
+func (a artifactPath) checkAncestor() error {
+	ancestor, err := os.Lstat(a.ancestorPath())
+	if err != nil {
+		return fmt.Errorf("%w: inspect --%s ancestor: %w", ErrInvalidStartup, breakerDirFlag, err)
+	}
+	if !os.SameFile(a.dir, ancestor) {
+		return fmt.Errorf("%w: --%s ancestor changed after validation", ErrInvalidStartup, breakerDirFlag)
+	}
+
+	return nil
+}
+
+func (a artifactPath) ancestorPath() string {
+	return filepath.Clean(strings.TrimSuffix(a.canonical, a.base))
+}
+
+func (a artifactPath) sameDirectory(b artifactPath) bool {
+	if a.canonical != b.canonical {
+		return false
+	}
+	if a.info != nil {
+		return b.info != nil && os.SameFile(a.info, b.info)
+	}
+
+	return b.info == nil && a.base == b.base && os.SameFile(a.dir, b.dir)
+}
+
+// Missing descendants of the same directory may have different bind mount prefixes.
+func (a artifactPath) overlappingTail(b artifactPath) bool {
+	return a.containsTail(b) || b.containsTail(a)
+}
+
+func (a artifactPath) containsTail(b artifactPath) bool {
+	return os.SameFile(a.dir, b.dir) && strings.HasPrefix(strings.ToLower(b.base), strings.ToLower(a.base)+"/")
+}
+
+func checkBreakerCache(state artifactPath, name, cache string) error {
+	if cache == "" {
+		return nil
+	}
+	for _, dir := range []string{cache, filepath.Clean(cache)} {
+		resolved, err := resolveDirectory(name, dir)
+		if err != nil {
+			return fmt.Errorf("%w: resolve --%s: %w", ErrInvalidStartup, name, err)
+		}
+		if state.conflicts(resolved) || state.overlappingTail(resolved) {
+			return fmt.Errorf("%w: --%s overlaps --%s", ErrInvalidStartup, name, breakerDirFlag)
+		}
+		if err = excludeCache(name, resolved.canonical, []artifactPath{state}, 1); err != nil {
+			return err
+		}
+		if err = excludeCache(breakerDirFlag, state.canonical, []artifactPath{resolved}, 1); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 func resolveArtifacts(seen []artifactPath, files []artifactFile) ([]artifactPath, error) {
@@ -220,12 +483,50 @@ func (a artifactFile) resolve() (artifactPath, error) {
 	if err != nil {
 		return artifactPath{}, fmt.Errorf("stat parent: %w", err)
 	}
+	if dir == nil {
+		dir, base, err = existingAncestor(canonical)
+		if err != nil {
+			return artifactPath{}, err
+		}
+	}
 	info, err := statOptional(stat, name)
 	if err != nil {
 		return artifactPath{}, err
 	}
 
 	return artifactPath{dir: dir, info: info, flag: a.flag, canonical: canonical, base: base}, nil
+}
+
+func resolveDirectory(flagName, path string) (artifactPath, error) {
+	canonical, err := fsio.CanonicalPath(path)
+	if err != nil {
+		return artifactPath{}, fmt.Errorf("canonicalize directory: %w", err)
+	}
+	dir, base, err := existingAncestor(canonical)
+	if err != nil {
+		return artifactPath{}, err
+	}
+	info, err := statOptional(os.Lstat, canonical)
+	if err != nil {
+		return artifactPath{}, err
+	}
+
+	return artifactPath{dir: dir, info: info, flag: flagName, canonical: canonical, base: base}, nil
+}
+
+func existingAncestor(path string) (os.FileInfo, string, error) {
+	parent, tail := filepath.Dir(path), filepath.Base(path)
+	for {
+		info, err := os.Stat(parent)
+		if err == nil {
+			return info, tail, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) || parent == filepath.Dir(parent) {
+			return nil, "", fmt.Errorf("inspect ancestor %s: %w", parent, err)
+		}
+		tail = filepath.Join(filepath.Base(parent), tail)
+		parent = filepath.Dir(parent)
+	}
 }
 
 func statOptional(stat func(string) (os.FileInfo, error), name string) (os.FileInfo, error) {
@@ -257,7 +558,7 @@ func (f *Flags) reserveCachePaths(paths []artifactPath, outputs int) ([]artifact
 		flag, path string
 		names      []string
 	}{
-		{"bgptools-cache-dir", f.BGPToolsCache, []string{providers.CacheLockName, "asns.csv", "table.jsonl"}},
+		{bgpToolsCacheFlag, f.BGPToolsCache, []string{providers.CacheLockName, "asns.csv", "table.jsonl"}},
 		{"sources-cache-dir", f.Multi.SourcesCacheDir, []string{providers.CacheLockName}},
 	} {
 		if cache.path == "" {
@@ -382,22 +683,30 @@ func artifactReader(path string, limit int64) func() ([]byte, error) {
 }
 
 type pairOps struct {
-	rename   func(*os.Root, string, string) error
-	syncDir  func(*os.Root) error
-	syncFile func(*os.File) error
+	checkPaths   func() error
+	beforeRename func() error
+	rename       func(*os.Root, string, string) error
+	syncDir      func(*os.Root) error
+	syncFile     func(*os.File) error
 }
 
 type pairFile struct {
-	dir    *os.Root
-	base   string
-	staged string
+	dir          *os.Root
+	stagedInfo   os.FileInfo
+	previousInfo os.FileInfo
+	base         string
+	staged       string
+	previous     string
+	digest       [sha256.Size]byte
+}
+
+func defaultPairOps() pairOps {
+	return pairOps{rename: (*os.Root).Rename, syncDir: fsio.SyncParent, syncFile: (*os.File).Sync}
 }
 
 // WriteSignedOutput publishes the feed first and commits the pair with the manifest rename.
 func (f *Flags) WriteSignedOutput(ctx context.Context, candidate string) error {
-	ops := pairOps{rename: (*os.Root).Rename, syncDir: fsio.SyncParent, syncFile: (*os.File).Sync}
-
-	return f.writeSignedOutput(ctx, candidate, ops)
+	return f.writeSignedOutput(ctx, candidate, defaultPairOps())
 }
 
 func (f *Flags) writeSignedOutput(ctx context.Context, candidate string, ops pairOps) error {
@@ -436,10 +745,15 @@ func (ops pairOps) signAndPublish(
 		return fmt.Errorf("publish signed output: %w", err)
 	}
 
-	return ops.publishPair(f, before, feed, append(raw, '\n'))
+	return ops.publishPair(ctx, f, before, feed, append(raw, '\n'))
 }
 
-func (ops pairOps) publishPair(f *Flags, before []artifactPath, data, signature []byte) error {
+func (ops pairOps) publishPair(
+	ctx context.Context,
+	f *Flags,
+	before []artifactPath,
+	data, signature []byte,
+) error {
 	root, base, err := fsio.OpenParent(f.TargetOutput)
 	if err != nil {
 		return fmt.Errorf("open feed directory: %w", err)
@@ -461,9 +775,17 @@ func (ops pairOps) publishPair(f *Flags, before []artifactPath, data, signature 
 		err = ops.stagePair(&feed, &signed, data, signature)
 	}
 	if err == nil {
-		err = ops.commitPair(&feed, &signed, ".georoute-prev-"+rand.Text())
+		err = ctx.Err()
 	}
-	err = errors.Join(err, fsio.RemoveTemp(signed.dir.Remove, signed.staged), fsio.RemoveTemp(root.Remove, feed.staged))
+	if err == nil {
+		checked := ops
+		if f.Breaker.Enabled {
+			checked.checkPaths = func() error { return f.checkPinnedPaths(feed.dir, signed.dir, before) }
+		}
+		err = checked.commitPair(ctx, &feed, &signed, ".georoute-prev-"+rand.Text())
+	}
+	err = errors.Join(err, fsio.RemoveStaged(signed.dir, signed.staged, signed.stagedInfo),
+		fsio.RemoveStaged(root, feed.staged, feed.stagedInfo))
 	if signed.dir != root {
 		err = errors.Join(err, signed.dir.Close())
 	}
@@ -490,12 +812,13 @@ func (f *Flags) checkPinnedPaths(feed, signed *os.Root, before []artifactPath) e
 }
 
 func (ops pairOps) stagePair(feed, signed *pairFile, data, signature []byte) error {
+	feed.digest, signed.digest = sha256.Sum256(data), sha256.Sum256(signature)
 	var err error
-	feed.staged, err = fsio.StageFile(feed.dir, feed.base, data, ops.syncFile)
+	feed.staged, feed.stagedInfo, err = fsio.StageFile(feed.dir, feed.base, data, ops.syncFile)
 	if err != nil {
 		return fmt.Errorf("stage feed: %w", err)
 	}
-	signed.staged, err = fsio.StageFile(signed.dir, signed.base, signature, ops.syncFile)
+	signed.staged, signed.stagedInfo, err = fsio.StageFile(signed.dir, signed.base, signature, ops.syncFile)
 	if err != nil {
 		return fmt.Errorf("stage manifest: %w", err)
 	}
@@ -503,69 +826,150 @@ func (ops pairOps) stagePair(feed, signed *pairFile, data, signature []byte) err
 	return nil
 }
 
-func (ops pairOps) commitPair(feed, signed *pairFile, previous string) error {
-	// Keep the old inode until the manifest commits. The writer holds the run lock.
-	if err := feed.dir.Link(feed.base, previous); err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("snapshot feed: %w", err)
+func (file *pairFile) snapshot(name string) error {
+	info, err := statOptional(file.dir.Lstat, file.base)
+	if err != nil || info == nil {
+		return err
+	}
+	if err = file.dir.Link(file.base, name); err != nil {
+		return fmt.Errorf("snapshot %s: %w", file.base, err)
+	}
+	file.previous, file.previousInfo = name, info
+
+	return nil
+}
+
+func (file *pairFile) discardSnapshot() error {
+	if err := fsio.RemoveStaged(file.dir, file.previous, file.previousInfo); err != nil {
+		return fmt.Errorf("discard snapshot of %s: %w", file.base, err)
+	}
+
+	return nil
+}
+
+func (file *pairFile) currentName() string {
+	if file.staged == "" {
+		return file.base
+	}
+
+	return file.staged
+}
+
+func (file *pairFile) checkIdentity() error {
+	if err := fsio.CheckStaged(file.dir, file.currentName(), file.stagedInfo); err != nil {
+		return fmt.Errorf("verify %s: %w", file.base, err)
+	}
+
+	return nil
+}
+
+func (file *pairFile) checkBytes() error {
+	if err := fsio.CheckStagedBytes(file.dir, file.currentName(), file.stagedInfo, file.digest); err != nil {
+		return fmt.Errorf("verify %s: %w", file.base, err)
+	}
+
+	return nil
+}
+
+func (ops pairOps) checkRename(ctx context.Context, feed, signed *pairFile) error {
+	if ops.checkPaths != nil {
+		if err := ops.checkPaths(); err != nil {
+			return err
 		}
-		previous = ""
+	}
+	if err := errors.Join(feed.checkBytes(), signed.checkBytes()); err != nil {
+		return err
+	}
+	if ops.beforeRename != nil {
+		if err := ops.beforeRename(); err != nil {
+			return err
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("cancel signed publication: %w", err)
+	}
+
+	return nil
+}
+
+func (ops pairOps) commitPair(ctx context.Context, feed, signed *pairFile, previous string) error {
+	if err := errors.Join(feed.checkIdentity(), signed.checkIdentity()); err != nil {
+		return err
+	}
+	// Retain both previous inodes until both published names have been verified.
+	if err := feed.snapshot(previous); err != nil {
+		return err
+	}
+	if err := signed.snapshot(previous + "-manifest"); err != nil {
+		return errors.Join(err, feed.discardSnapshot())
+	}
+	if err := ops.checkRename(ctx, feed, signed); err != nil {
+		return errors.Join(fmt.Errorf("before feed rename: %w", err), feed.discardSnapshot(), signed.discardSnapshot())
 	}
 	if err := ops.rename(feed.dir, feed.staged, feed.base); err != nil {
-		return errors.Join(fmt.Errorf("publish feed: %w", err), fsio.RemoveTemp(feed.dir.Remove, previous))
+		return errors.Join(fmt.Errorf("publish feed: %w", err), feed.discardSnapshot(), signed.discardSnapshot())
 	}
 	feed.staged = ""
 	if err := checkPublishedFeed(feed, signed); err != nil {
-		return errors.Join(err, ops.restoreFeed(feed, previous))
+		return errors.Join(err, ops.restore(feed), signed.discardSnapshot())
+	}
+	if err := ops.checkRename(ctx, feed, signed); err != nil {
+		return errors.Join(fmt.Errorf("before manifest rename: %w", err), ops.restore(feed), signed.discardSnapshot())
 	}
 	if err := ops.rename(signed.dir, signed.staged, signed.base); err != nil {
-		return errors.Join(fmt.Errorf("publish manifest: %w", err), ops.restoreFeed(feed, previous))
+		return errors.Join(fmt.Errorf("publish manifest: %w", err), ops.restore(feed), signed.discardSnapshot())
 	}
 	signed.staged = ""
-
-	err := errors.Join(fsio.RemoveTemp(feed.dir.Remove, previous), ops.syncDir(feed.dir))
-	if signed.dir != feed.dir {
-		err = errors.Join(err, ops.syncDir(signed.dir))
+	if err := errors.Join(feed.checkIdentity(), signed.checkIdentity()); err != nil {
+		return errors.Join(err, ops.restore(signed), ops.restore(feed))
 	}
 
-	return err
+	syncErr := ops.syncDir(feed.dir)
+	if signed.dir != feed.dir {
+		syncErr = errors.Join(syncErr, ops.syncDir(signed.dir))
+	}
+	if err := errors.Join(feed.checkBytes(), signed.checkBytes()); err != nil {
+		return errors.Join(syncErr, err, ops.restore(signed), ops.restore(feed))
+	}
+
+	return errors.Join(syncErr, feed.discardSnapshot(), signed.discardSnapshot())
 }
 
 func checkPublishedFeed(feed, signed *pairFile) error {
-	published, err := feed.dir.Stat(feed.base)
-	if err != nil {
-		return fmt.Errorf("stat published feed: %w", err)
+	if err := errors.Join(feed.checkIdentity(), signed.checkIdentity()); err != nil {
+		return err
 	}
 	destination, err := statOptional(signed.dir.Stat, signed.base)
 	if err != nil {
 		return fmt.Errorf("stat manifest destination: %w", err)
 	}
-	if destination != nil && os.SameFile(published, destination) {
+	if destination != nil && os.SameFile(feed.stagedInfo, destination) {
 		return fmt.Errorf("%w: --manifest-out aliases the published feed", ErrInvalidStartup)
 	}
 
 	return nil
 }
 
-func (ops pairOps) restoreFeed(feed *pairFile, previous string) error {
+func (ops pairOps) restore(file *pairFile) error {
 	var err error
-	if previous == "" {
-		err = feed.dir.Remove(feed.base)
-	} else {
+	if file.previous == "" {
+		err = file.dir.Remove(file.base)
+	} else if err = fsio.CheckStaged(file.dir, file.previous, file.previousInfo); err == nil {
 		// Leave the snapshot available for recovery if the restore fails.
-		err = ops.rename(feed.dir, previous, feed.base)
+		err = ops.rename(file.dir, file.previous, file.base)
 	}
 	if err != nil {
-		return fmt.Errorf("%w: %w", errFeedRollback, err)
+		return fmt.Errorf("%w: restore %s: %w", errFeedRollback, file.base, err)
 	}
-	if syncErr := ops.syncDir(feed.dir); syncErr != nil {
+	if syncErr := ops.syncDir(file.dir); syncErr != nil {
 		return fmt.Errorf("%w: %w", errFeedRollback, syncErr)
 	}
 
 	return nil
 }
 
-func (f *Flags) runDiff() error {
+func (f *Flags) runDiff(ctx context.Context) error {
 	var limit big.Rat
 	if f.MaxDrop != "" {
 		if !fractionPattern.MatchString(f.MaxDrop) {
@@ -591,7 +995,7 @@ func (f *Flags) runDiff() error {
 	if err != nil {
 		return fmt.Errorf("canonical diff json: %w", err)
 	}
-	if err := WriteTargetOutput(TargetOutputStdout, string(data)); err != nil {
+	if err := WriteTargetOutput(ctx, TargetOutputStdout, string(data), nil); err != nil {
 		return err
 	}
 	if f.MaxDrop != "" && d.DropRatio.Cmp(&limit) > 0 {
@@ -602,15 +1006,36 @@ func (f *Flags) runDiff() error {
 }
 
 // WriteTargetOutput writes contents with a trailing newline to stdout ("-" or "") or atomically to path.
-func WriteTargetOutput(path, contents string) error {
+func WriteTargetOutput(ctx context.Context, path, contents string, syncFile func(*os.File) error) error {
+	return writeTargetOutput(ctx, path, contents, syncFile, nil)
+}
+
+func writeTargetOutput(
+	ctx context.Context,
+	path, contents string,
+	syncFile func(*os.File) error,
+	beforeRename func() error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("write target output: %w", err)
+	}
 	if path == "" || path == TargetOutputStdout {
+		if beforeRename != nil {
+			if err := beforeRename(); err != nil {
+				return fmt.Errorf("before stdout: %w", err)
+			}
+		}
 		if _, err := fmt.Fprintln(os.Stdout, contents); err != nil {
 			return fmt.Errorf("write stdout: %w", err)
 		}
 
 		return nil
 	}
-	if err := fsio.AtomicWrite(path, []byte(contents+"\n")); err != nil {
+	check := ctx.Err
+	if beforeRename != nil {
+		check = func() error { return errors.Join(beforeRename(), ctx.Err()) }
+	}
+	if err := fsio.AtomicWriteChecked(path, []byte(contents+"\n"), check, syncFile); err != nil {
 		return fmt.Errorf("write target output: %w", err)
 	}
 

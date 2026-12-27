@@ -38,6 +38,8 @@ podman run --rm --network=none --memory=256m --memory-swap=256m --cpus=0.5 \
 ```
 
 For independent peaks, repeat in fresh containers with `-test.run='^TestSystemdBudgetProfile$/^dfz=false$'` and `-test.run='^TestSystemdBudgetProfile$/^dfz=true$'`.
+
+To measure the circuit breaker separately, use `-test.run='^TestSystemdBudgetProfileWithBreaker$'` in a fresh container. The test publishes the file, seeds the baselines and reads them on the next cycle with cold starts forbidden. The same 128 MiB limit applies to both cycles.
 Check `memory.max`, `memory.high`, `memory.swap.max` and `cpu.max` inside the cgroup.
 Expect 268435456, 134217728, 0 and a quota/period ratio of 0.5.
 If Podman rejects equal memory and swap limits, replace `--memory-swap=256m` with `--cgroup-conf=memory.swap.max=0`.

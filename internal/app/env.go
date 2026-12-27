@@ -12,12 +12,12 @@ import (
 	"strings"
 )
 
-// ErrInvalidEnv reports a malformed non-empty GEOROUTE_* environment variable value.
+// ErrInvalidEnv reports a malformed GEOROUTE_* environment variable value.
 var ErrInvalidEnv = errors.New("invalid GEOROUTE_* environment variable")
 
 // ApplyEnv populates any CLI flag not explicitly passed on the command line
 // from its matching GEOROUTE_<FLAG_NAME> environment variable. Empty values are
-// ignored so systemd EnvironmentFile templates never clobber defaults.
+// ignored except for breaker settings, where explicit empty values have meaning.
 func ApplyEnv(fs *flag.FlagSet) error {
 	return ApplyEnvLookup(fs, os.LookupEnv)
 }
@@ -39,12 +39,14 @@ func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error 
 		if !ok {
 			return
 		}
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			return
+		if !strings.HasPrefix(fl.Name, "circuit-breaker") {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				return
+			}
 		}
 		// Record explicit environment settings, including false, for source validation.
-		if setErr := fs.Set(fl.Name, trimmed); setErr != nil {
+		if setErr := fs.Set(fl.Name, raw); setErr != nil {
 			applyErr = fmt.Errorf("%w: %s: %w", ErrInvalidEnv, envName, setErr)
 		}
 		visited[fl.Name] = true

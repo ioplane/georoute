@@ -38,6 +38,8 @@ podman run --rm --network=none --memory=256m --memory-swap=256m --cpus=0.5 \
 ```
 
 Для независимых пиков повторите запуск в отдельных контейнерах с `-test.run='^TestSystemdBudgetProfile$/^dfz=false$'` и `-test.run='^TestSystemdBudgetProfile$/^dfz=true$'`.
+
+Для отдельного замера с включённым circuit breaker укажите `-test.run='^TestSystemdBudgetProfileWithBreaker$'` в новом контейнере. Тест публикует файл, создаёт baseline и читает их в следующем цикле с запретом холодного старта. Для обоих циклов действует тот же лимит 128 МиБ.
 Проверьте `memory.max`, `memory.high`, `memory.swap.max` и `cpu.max` внутри группы.
 Ожидаются значения 268435456, 134217728, 0 и отношение квоты к периоду 0,5.
 Если Podman отклоняет равные лимиты памяти и подкачки, замените `--memory-swap=256m` на `--cgroup-conf=memory.swap.max=0`.

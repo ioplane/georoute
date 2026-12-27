@@ -74,6 +74,9 @@ func TestFileOutputBounded(t *testing.T) {
 	if !bytes.Equal(out.digest.Sum(nil), expected.Sum(nil)) {
 		t.Fatal("incorrect candidate digest")
 	}
+	if err = out.verifyFile(t.Context(), file); err != nil {
+		t.Fatal(err)
+	}
 	if _, err = expected.Write([]byte{'\n'}); err != nil {
 		t.Fatal(err)
 	}
@@ -100,7 +103,7 @@ func TestFileStageFailure(t *testing.T) {
 		cancel()
 
 		return nil
-	})
+	}, nil, nil)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled publication: %v", err)
 	}
@@ -117,7 +120,7 @@ func TestFileStageFailure(t *testing.T) {
 		}
 
 		return nil
-	}); err != nil {
+	}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -141,7 +144,7 @@ func TestFileStageRejectsReplacedParent(t *testing.T) {
 		}
 
 		return os.Mkdir(dir, 0o700)
-	})
+	}, nil, nil)
 	if !errors.Is(err, fsio.ErrArtifact) {
 		t.Fatalf("expected changed parent error, got %v", err)
 	}
@@ -174,7 +177,7 @@ func TestFileWriteFailure(t *testing.T) {
 		}
 
 		return flushErr
-	})
+	}, nil, nil)
 	if !errors.Is(err, os.ErrClosed) {
 		t.Fatalf("failed write: %v", err)
 	}

@@ -128,6 +128,7 @@ type stalledConn struct {
 	stage    string
 	stdin    strings.Builder
 	stdout   strings.Reader
+	pty      bool
 }
 
 func (c *stalledConn) OpenChannel(name string, _ []byte) (ssh.Channel, <-chan *ssh.Request, error) {
@@ -151,6 +152,9 @@ type stalledChannel struct {
 }
 
 func (ch *stalledChannel) SendRequest(name string, _ bool, _ []byte) (bool, error) {
+	if name == "pty-req" {
+		ch.conn.pty = true
+	}
 	if name == ch.conn.stage {
 		<-ch.conn.requests
 
@@ -187,7 +191,7 @@ func TestSSHPostcheckOverflowStopsSave(t *testing.T) {
 				return reply, err
 			}
 
-			return runSession(ctx, &ssh.Client{Conn: conn}, script, len(response))
+			return runSession(ctx, &ssh.Client{Conn: conn}, script, len(response), nil)
 		}
 		err := applyScripts(cfg, candidate, slog.Default(), run)
 		if !errors.Is(err, ErrOutputTruncated) || ctx.Err() != nil {
@@ -205,6 +209,27 @@ func TestSSHPostcheckOverflowStopsSave(t *testing.T) {
 	})
 }
 
+func TestSessionRejectsConflictBeforeSendingConfig(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		conn := &stalledConn{requests: make(chan *ssh.Request)}
+		client := &ssh.Client{Conn: conn}
+		check := func() error {
+			if !conn.pty {
+				t.Fatal("checked state before PTY setup")
+			}
+
+			return ErrApplyRejected
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, err := runSession(ctx, client, "configure terminal\n", maxOutputBytes, check)
+		if !errors.Is(err, ErrApplyRejected) || conn.stdin.Len() != 0 {
+			t.Fatalf("expected rejection before shell input: %v, sent %q", err, conn.stdin.String())
+		}
+	})
+}
+
 func TestSessionInitializationDeadline(t *testing.T) {
 	t.Parallel()
 	for _, stage := range []string{"session", "pty-req", "shell"} {
@@ -216,7 +241,7 @@ func TestSessionInitializationDeadline(t *testing.T) {
 				start := time.Now()
 				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 				defer cancel()
-				out, err := runSession(ctx, client, showScript, maxOutputBytes)
+				out, err := runSession(ctx, client, showScript, maxOutputBytes, nil)
 				if !errors.Is(err, context.DeadlineExceeded) || out != (shellResult{}) || time.Since(start) != time.Second {
 					t.Fatalf("elapsed = %v, output = %q, error = %v", time.Since(start), out, err)
 				}

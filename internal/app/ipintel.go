@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/netip"
@@ -30,6 +31,13 @@ func runIPIntel(ctx context.Context, f Flags, logger *slog.Logger, m *telemetry.
 	if err != nil {
 		return fmt.Errorf("fetch ipintel: %w", err)
 	}
+	if len(snap.v4)+len(snap.v6) == 0 {
+		// A valid snapshot lost every selected policy. Extras cannot replace the missing source.
+		batch, evalErr := evaluateCovers(&f, logger, m, targetCovers{policies: snap.policies})
+		defer batch.close()
+
+		return errors.Join(cover.ErrEmptyCover, evalErr)
+	}
 	logger.Info("raw fetched",
 		slog.Int("v4_count", len(snap.v4)),
 		slog.Int("v6_count", len(snap.v6)),
@@ -53,59 +61,59 @@ func fetchIPIntel(ctx context.Context, f Flags) (sourceSnapshot, error) {
 		return sourceSnapshot{}, err
 	}
 
-	return splitIPIntelRecords(snap.Observations, blocks, filter)
+	return splitIPIntelRecords(snap.Observations, blocks, filter, f.Breaker.Enabled)
 }
 
 func splitIPIntelRecords(
 	records []provenance.Observation,
 	blocks []netip.Prefix,
 	policyFilter map[provenance.Policy]bool,
+	keepPolicies bool,
 ) (sourceSnapshot, error) {
-	var routable []netip.Prefix
+	var policies policyCovers
+	if keepPolicies {
+		policies = make(policyCovers)
+	}
+	routable := make([]netip.Prefix, 0, len(records))
 	for _, rec := range records {
 		switch rec.Policy {
 		case provenance.PolicyBlock:
 			blocks = append(blocks, rec.Prefix)
 		case provenance.Policy201, provenance.Policy202, provenance.Policy203:
-			if len(policyFilter) == 0 || policyFilter[rec.Policy] {
-				routable = append(routable, rec.Prefix)
+			if err := validateIPIntelPrefix(rec.Prefix, true); err != nil {
+				return sourceSnapshot{}, err
+			}
+			if len(policyFilter) > 0 && !policyFilter[rec.Policy] {
+				continue
+			}
+			routable = append(routable, rec.Prefix)
+			if keepPolicies {
+				policies[rec.Policy] = append(policies[rec.Policy], rec.Prefix)
 			}
 		default:
 			return sourceSnapshot{}, fmt.Errorf("%w: unexpected ipintel policy", providers.ErrFormat)
 		}
 	}
-	if len(routable) == 0 {
-		return sourceSnapshot{}, cover.ErrEmptyCover
+	for _, p := range blocks {
+		if err := validateIPIntelPrefix(p, false); err != nil {
+			return sourceSnapshot{}, err
+		}
 	}
-	v4, v6, err := partitionPrefixes(routable, true)
-	if err != nil {
-		return sourceSnapshot{}, err
-	}
-	blV4, blV6, err := partitionPrefixes(blocks, false)
-	if err != nil {
-		return sourceSnapshot{}, err
-	}
+	v4, v6 := appendCandidates(nil, nil, routable)
+	blV4, blV6 := appendCandidates(nil, nil, blocks)
 
-	return sourceSnapshot{v4: v4, v6: v6, blocksV4: blV4, blocksV6: blV6}, nil
+	return sourceSnapshot{policies: policies, v4: v4, v6: v6, blocksV4: blV4, blocksV6: blV6}, nil
 }
 
-func partitionPrefixes(ps []netip.Prefix, rejectDefaultRoute bool) ([]netip.Prefix, []netip.Prefix, error) {
-	var v4, v6 []netip.Prefix
-	for _, p := range ps {
-		if !p.IsValid() || p != p.Masked() || p.Addr().Is4In6() {
-			return nil, nil, fmt.Errorf("%w: %s", cover.ErrInvalidPrefix, p)
-		}
-		if rejectDefaultRoute && p.Bits() == 0 {
-			return nil, nil, fmt.Errorf("%w: default route %s is forbidden", cover.ErrInvalidPrefix, p)
-		}
-		if p.Addr().Is4() {
-			v4 = append(v4, p)
-		} else {
-			v6 = append(v6, p)
-		}
+func validateIPIntelPrefix(p netip.Prefix, routable bool) error {
+	if !p.IsValid() || p != p.Masked() || p.Addr().Is4In6() {
+		return fmt.Errorf("%w: %s", cover.ErrInvalidPrefix, p)
+	}
+	if routable && p.Bits() == 0 {
+		return fmt.Errorf("%w: default route %s is forbidden", cover.ErrInvalidPrefix, p)
 	}
 
-	return v4, v6, nil
+	return nil
 }
 
 func buildIPIntelAggregates(

@@ -66,14 +66,19 @@ func ParsePprofAddr(addr string) (netip.AddrPort, error) {
 	return netip.AddrPortFrom(ip, uint16(number)), nil
 }
 
-// WriteLastSuccess atomically records the current UTC RFC3339 timestamp to path.
-func WriteLastSuccess(path string) error {
+// WriteLastSuccess checks state before staging the UTC timestamp and again immediately before rename.
+func WriteLastSuccess(path string, verifyState func() error, syncFile func(*os.File) error) error {
+	if verifyState != nil {
+		if err := verifyState(); err != nil {
+			return fmt.Errorf("before staging last-success: %w", err)
+		}
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, fsio.DefaultDirMode); err != nil {
 		return fmt.Errorf("mkdir last-success dir %s: %w", dir, err)
 	}
 	payload := []byte(time.Now().UTC().Format(time.RFC3339) + "\n")
-	if err := fsio.AtomicWrite(path, payload); err != nil {
+	if err := fsio.AtomicWriteChecked(path, payload, verifyState, syncFile); err != nil {
 		return fmt.Errorf("write last-success: %w", err)
 	}
 
@@ -191,8 +196,8 @@ func (h *Server) checkLastSuccess(_ context.Context) error {
 }
 
 // WriteLastSuccess keeps readiness down after a failed write even if the previous marker is fresh.
-func (h *Server) WriteLastSuccess() error {
-	err := WriteLastSuccess(h.lastSuccessPath)
+func (h *Server) WriteLastSuccess(verifyState func() error, syncFile func(*os.File) error) error {
+	err := WriteLastSuccess(h.lastSuccessPath, verifyState, syncFile)
 	h.markerFailed.Store(err != nil)
 
 	return err

@@ -178,29 +178,36 @@ func resolveTimestamp() (string, error) {
 // Render subtracts protected exclusions from ps, verifies the minimal cover,
 // and returns a round-trip SHA-256 verified JSON feed line.
 func Render(cfg Config, ps []netip.Prefix) (string, error) {
+	data, _, err := RenderWithCover(cfg, ps)
+
+	return data, err
+}
+
+// RenderWithCover returns the exact prefixes used for the verified feed.
+func RenderWithCover(cfg Config, ps []netip.Prefix) (string, []netip.Prefix, error) {
 	feed, err := Validate(cfg)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	excluded, err := loadExcluded(cfg.ExcludeFile)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	ps = cover.FilterByFamily(ps, cfg.Family)
 	excluded = cover.FilterByFamily(excluded, cfg.Family)
 	if len(excluded) == 0 {
-		return "", fmt.Errorf("%w: no excluded prefixes match family %s", ErrFeed, cfg.Family)
+		return "", nil, fmt.Errorf("%w: no excluded prefixes match family %s", ErrFeed, cfg.Family)
 	}
 	minimalCover, err := cover.SubtractPrefixes(ps, excluded)
 	if err != nil {
-		return "", fmt.Errorf("subtract excluded prefixes: %w", err)
+		return "", nil, fmt.Errorf("subtract excluded prefixes: %w", err)
 	}
 	if err = cover.VerifyMinimalCover(minimalCover, excluded); err != nil {
-		return "", fmt.Errorf("verify minimal cover: %w", err)
+		return "", nil, fmt.Errorf("verify minimal cover: %w", err)
 	}
 	feed.Generated, err = resolveTimestamp()
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 
 	n := 0
@@ -211,7 +218,12 @@ func Render(cfg Config, ps []netip.Prefix) (string, error) {
 	feed.Counts.IPv4, feed.Counts.IPv6 = n, len(minimalCover)-n
 	feed.SHA256 = fsio.HashSHA256Hex(cover.RenderLines(minimalCover))
 
-	return marshalVerified(feed)
+	data, err := marshalVerified(feed)
+	if err != nil {
+		return "", nil, err
+	}
+
+	return data, minimalCover, nil
 }
 
 func marshalVerified(feed Feed) (string, error) {

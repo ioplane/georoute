@@ -70,6 +70,26 @@ func TestLoggerFormatsLevelsAndRunID(t *testing.T) {
 	}
 }
 
+func TestBreakerTripLabels(t *testing.T) {
+	t.Parallel()
+	reg := prometheus.NewRegistry()
+	m := NewMetrics(reg, "UZ")
+	for _, reason := range []string{"none", "unknown", "empty_next", "empty_next"} {
+		m.IncBreakerTrip("frr", "ipv6", "201", reason)
+	}
+	m.IncBreakerTrip("file", "ipv4", "aggregate", "cold_start")
+	const (
+		name = "georoute_circuit_breaker_trips_total"
+		want = "# HELP " + name + " Circuit breaker trips by target, family, policy and reason, including overrides.\n" +
+			"# TYPE " + name + " counter\n" +
+			name + `{country="uz",family="ipv6",policy="201",reason="empty_next",target="frr"} 2` + "\n" +
+			name + `{country="uz",family="ipv4",policy="aggregate",reason="cold_start",target="file"} 1` + "\n"
+	)
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(want), name); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMetricsAndHealthServer(t *testing.T) {
 	t.Parallel()
 
@@ -105,7 +125,7 @@ func TestMetricsAndHealthServer(t *testing.T) {
 		t.Fatal("expected /ready 503 before WriteLastSuccess")
 	}
 
-	if err := WriteLastSuccess(markerPath); err != nil {
+	if err := WriteLastSuccess(markerPath, nil, nil); err != nil {
 		t.Fatalf("WriteLastSuccess: %v", err)
 	}
 	rec = httptest.NewRecorder()

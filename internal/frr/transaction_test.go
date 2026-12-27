@@ -503,6 +503,23 @@ func TestTransactionConfigOnly(t *testing.T) {
 	}
 }
 
+func TestBeforeApplyRejectsConflictAfterNftCheck(t *testing.T) {
+	t.Parallel()
+	f, tx := newPlane(t, ReloadModeIncremental, "")
+	tx.cfg.BeforeApply = func() error {
+		f.checkLock()
+		if f.checked != newNft {
+			t.Fatalf("guard ran before nft validation: %v", f.calls)
+		}
+
+		return fsio.ErrArtifact
+	}
+	err := tx.apply(t.Context(), slog.New(slog.DiscardHandler), nil, targetNetworks())
+	if !errors.Is(err, fsio.ErrArtifact) || f.nftUpdates+f.writes+f.reloads+len(f.batches) != 0 {
+		t.Fatalf("expected conflict without mutations: %v, calls=%v", err, f.calls)
+	}
+}
+
 func TestTransactionLockCancellation(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

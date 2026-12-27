@@ -2,6 +2,7 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,7 @@ type multiOutput struct {
 	v4      []netip.Prefix
 	v6      []netip.Prefix
 	sample  []byte
+	size    int64
 	count4  int
 	count6  int
 	pending int
@@ -80,6 +82,7 @@ func (o *multiOutput) stage(pol provenance.Policy, p netip.Prefix) error {
 		return fmt.Errorf("write CIDR: %w", err)
 	}
 	o.pending += len(line)
+	o.size += int64(len(line))
 	if o.pending >= outputWindow {
 		return o.flushFile(false)
 	}
@@ -123,7 +126,36 @@ func (o *multiOutput) finishFile(logger *slog.Logger, f Flags) error {
 	return nil
 }
 
-func (c *multiCycle) stageFile(ctx context.Context, render func(*os.File) error) error {
+func (o *multiOutput) verifyFile(ctx context.Context, file *os.File) error {
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat staged CIDRs: %w", err)
+	}
+	if info.Size() != o.size+1 {
+		return fmt.Errorf("%w: staged CIDR size changed", fsio.ErrArtifact)
+	}
+	digest := sha256.New()
+	if err = copyCandidateBytes(ctx, digest, file, o.size); err != nil {
+		return err
+	}
+	// Probe past the terminator to catch growth during the hash pass.
+	var tail [2]byte
+	n, err := file.ReadAt(tail[:], o.size)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("read CIDR terminator: %w", err)
+	}
+	if n != 1 || tail[0] != '\n' || !bytes.Equal(digest.Sum(nil), o.digest.Sum(nil)) {
+		return fmt.Errorf("%w: staged CIDRs changed", fsio.ErrArtifact)
+	}
+
+	return nil
+}
+
+func (c *multiCycle) stageFile(
+	ctx context.Context,
+	render, verify func(*os.File) error,
+	beforeRename func() error,
+) error {
 	if c.flags.ManifestOut != "" {
 		return fmt.Errorf("%w: manifest requires a GoBGP feed", ErrInvalidStartup)
 	}
@@ -139,14 +171,22 @@ func (c *multiCycle) stageFile(ctx context.Context, render func(*os.File) error)
 		if err = fsio.CheckSpillDir(dir); err != nil {
 			return fmt.Errorf("verify staging directory: %w", err)
 		}
-		if err = fsio.AtomicStream(ctx, path, render); err != nil {
+		if err = fsio.AtomicStream(ctx, path, render, verify, beforeRename); err != nil {
 			return fmt.Errorf("stage target file: %w", err)
 		}
 
 		return nil
 	}
 
-	// Stdout cannot be rolled back. Keep the candidate private until verification.
+	return c.stageStdout(ctx, render, verify, beforeRename)
+}
+
+// Stdout cannot be rolled back. Keep the candidate private until verification.
+func (c *multiCycle) stageStdout(
+	ctx context.Context,
+	render, verify func(*os.File) error,
+	beforeRename func() error,
+) error {
 	dir, err := c.store.spillBase()
 	if err != nil {
 		return err
@@ -157,6 +197,12 @@ func (c *multiCycle) stageFile(ctx context.Context, render func(*os.File) error)
 	}
 	if err = fsio.RemoveTemp(os.Remove, file.Name()); err == nil {
 		err = render(file)
+	}
+	if err == nil && verify != nil {
+		err = verify(file)
+	}
+	if err == nil && beforeRename != nil {
+		err = beforeRename()
 	}
 	if err == nil {
 		err = copyCandidate(ctx, os.Stdout, file)
@@ -170,15 +216,25 @@ func copyCandidate(ctx context.Context, dst io.Writer, file *os.File) error {
 	if err != nil {
 		return fmt.Errorf("stat stdout candidate: %w", err)
 	}
+
+	return copyCandidateBytes(ctx, dst, file, info.Size())
+}
+
+func copyCandidateBytes(ctx context.Context, dst io.Writer, file *os.File, size int64) error {
 	fsio.DisableReadAhead(file)
-	src := io.NewSectionReader(file, 0, info.Size())
-	for left := info.Size(); left > 0; {
-		if err = ctx.Err(); err != nil {
-			return fmt.Errorf("publish stdout: %w", err)
+	src := io.NewSectionReader(file, 0, size)
+	buf := make([]byte, runBuffer)
+	for left := size; left > 0; {
+		if err := ctx.Err(); err != nil {
+			return fmt.Errorf("copy candidate: %w", err)
 		}
-		n, copyErr := io.CopyN(dst, src, min(left, outputWindow))
+		want := min(left, outputWindow)
+		n, copyErr := io.CopyBuffer(dst, io.LimitReader(src, want), buf)
 		if copyErr != nil {
-			return fmt.Errorf("write stdout: %w", copyErr)
+			return fmt.Errorf("copy candidate: %w", copyErr)
+		}
+		if n != want {
+			return fmt.Errorf("copy candidate: %w", io.ErrUnexpectedEOF)
 		}
 		fsio.DropPages(file)
 		left -= n

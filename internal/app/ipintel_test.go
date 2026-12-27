@@ -617,12 +617,13 @@ func TestIPIntelFormatErrorsDiscardPartialResults(t *testing.T) {
 	}{
 		{providers.ErrFormat, provenance.Observation{Prefix: valid.Prefix, Policy: "invalid"}},
 		{cover.ErrInvalidPrefix, provenance.Observation{Policy: provenance.Policy201}},
+		{cover.ErrInvalidPrefix, provenance.Observation{Policy: provenance.Policy202}},
 		{cover.ErrInvalidPrefix, provenance.Observation{Policy: provenance.PolicyBlock}},
 	} {
 		snap, splitErr := splitIPIntelRecords([]provenance.Observation{
 			{Prefix: valid.Prefix, Policy: provenance.Policy201},
 			tc.bad,
-		}, nil, nil)
+		}, nil, map[provenance.Policy]bool{provenance.Policy201: true}, true)
 		if !errors.Is(splitErr, tc.want) || snap.v4 != nil || snap.v6 != nil ||
 			snap.blocksV4 != nil || snap.blocksV6 != nil {
 			t.Fatalf("invalid observation returned %+v, %v", snap, splitErr)

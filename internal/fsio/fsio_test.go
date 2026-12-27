@@ -3,6 +3,7 @@ package fsio
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,7 +33,7 @@ func TestAtomicStreamPreservesModeChangedDuringWrite(t *testing.T) {
 		}
 
 		return os.Chmod(path, SecretFileMode)
-	})
+	}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +60,7 @@ func TestAtomicStreamRejectsReplacedSibling(t *testing.T) {
 		}
 
 		return os.WriteFile(staged, []byte("replacement"), SecretFileMode)
-	})
+	}, nil, nil)
 	if !errors.Is(err, ErrArtifact) {
 		t.Fatalf("expected changed sibling error, got %v", err)
 	}
@@ -90,9 +91,15 @@ func TestStageFileUsesDestinationDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer CloseQuietly(root)
-	staged, err := StageFile(root, base, []byte("new"), (*os.File).Sync)
+	staged, info, err := StageFile(root, base, []byte("new"), (*os.File).Sync)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err = CheckStaged(root, staged, info); err != nil {
+		t.Fatal(err)
+	}
+	if err = RemoveStaged(root, staged, nil); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("cleanup without staged identity: %v", err)
 	}
 	if data, readErr := os.ReadFile(path); readErr != nil || string(data) != "old" {
 		t.Fatalf("live file changed: %q, err=%v", data, readErr)
@@ -106,6 +113,23 @@ func TestStageFileUsesDestinationDirectory(t *testing.T) {
 	}
 	if _, _, openErr := OpenParent(filepath.Join(dir, "missing", "feed")); !errors.Is(openErr, os.ErrNotExist) {
 		t.Fatalf("missing parent: %v", openErr)
+	}
+}
+
+func TestStageFileStatFailureCleansUp(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	root, base, err := OpenParent(filepath.Join(dir, "feed"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseQuietly(root)
+	name, info, err := StageFile(root, base, []byte("new"), (*os.File).Close)
+	if name != "" || info != nil || !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), "stat staged file") {
+		t.Fatalf("expected stat failure on closed file: %q, %v", name, err)
+	}
+	if entries, readErr := os.ReadDir(dir); readErr != nil || len(entries) != 0 {
+		t.Fatalf("unexpected staging residue: %v, %v", entries, readErr)
 	}
 }
 
@@ -129,6 +153,110 @@ func TestAtomicWriteLongName(t *testing.T) {
 	}
 }
 
+func TestAtomicWriteRejectsSwappedSeed(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	root, base, err := OpenParent(filepath.Join(dir, "baseline"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseQuietly(root)
+	foreign := filepath.Join(dir, "foreign")
+	if err = os.WriteFile(foreign, []byte("replacement"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	var staged string
+	swap := func(tmp *os.File) error {
+		if syncErr := tmp.Sync(); syncErr != nil {
+			return syncErr
+		}
+		staged = filepath.Base(tmp.Name())
+
+		return root.Rename(filepath.Base(foreign), staged)
+	}
+	_, err = atomicWriteAt(t.Context().Err, root, base, writeBytes([]byte("seed")), SecretFileMode, true,
+		(*os.File).Chown, swap, SyncParent)
+	if !errors.Is(err, ErrArtifact) {
+		t.Fatalf("accepted swapped temporary baseline: %v", err)
+	}
+	target := filepath.Join(dir, base)
+	if _, statErr := os.Lstat(target); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unexpected publication: %v", statErr)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(dir, staged)); readErr != nil || string(got) != "replacement" {
+		t.Fatalf("swapped seed changed: %q, %v", got, readErr)
+	}
+	if err = os.WriteFile(target, []byte("previous"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(foreign, []byte("other"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	_, err = atomicWriteAt(t.Context().Err, root, base, writeBytes([]byte("update")), SecretFileMode, false,
+		(*os.File).Chown, swap, SyncParent)
+	if !errors.Is(err, ErrArtifact) {
+		t.Fatalf("accepted swapped update: %v", err)
+	}
+	if got, readErr := os.ReadFile(target); readErr != nil || string(got) != "previous" {
+		t.Fatalf("previous baseline changed: %q, %v", got, readErr)
+	}
+	if got, readErr := os.ReadFile(filepath.Join(dir, staged)); readErr != nil || string(got) != "other" {
+		t.Fatalf("rename cleanup changed the foreign file: %q, %v", got, readErr)
+	}
+}
+
+func TestAtomicWriteCanceledPreservesSwappedTemp(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	target := filepath.Join(dir, "feed")
+	foreign := filepath.Join(dir, "foreign")
+	if err := os.WriteFile(foreign, []byte("replacement"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var staged string
+	swap := func(tmp *os.File) error {
+		if err := tmp.Sync(); err != nil {
+			return err
+		}
+		staged = filepath.Join(dir, filepath.Base(tmp.Name()))
+		if err := os.Rename(foreign, staged); err != nil {
+			return err
+		}
+		cancel()
+
+		return nil
+	}
+	err := AtomicWriteContext(ctx, target, []byte("candidate"), swap)
+	if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrArtifact) {
+		t.Fatalf("missing cancellation or identity failure: %v", err)
+	}
+	if got, readErr := os.ReadFile(staged); readErr != nil || string(got) != "replacement" {
+		t.Fatalf("foreign file changed: %q, %v", got, readErr)
+	}
+	if _, statErr := os.Lstat(target); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("unexpected publication: %v", statErr)
+	}
+}
+
+func TestAtomicWriteRejectsMissingPublication(t *testing.T) {
+	t.Parallel()
+	root, base, err := OpenParent(filepath.Join(t.TempDir(), "baseline"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseQuietly(root)
+	remove := func(parent *os.Root) error {
+		return parent.Remove(base)
+	}
+	_, err = atomicWriteAt(t.Context().Err, root, base, writeBytes([]byte("new")), SecretFileMode, false,
+		(*os.File).Chown, (*os.File).Sync, remove)
+	if !errors.Is(err, ErrArtifact) || !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing baseline after rename: %v", err)
+	}
+}
+
 func TestAtomicWriteJoinsCleanupFailure(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -148,7 +276,7 @@ func TestAtomicWriteJoinsCleanupFailure(t *testing.T) {
 
 		return syscall.EPERM
 	}
-	err := atomicWriteInternal(target, []byte("replacement"), DefaultConfigMode, deny)
+	err := atomicWriteInternal(nil, target, []byte("replacement"), DefaultConfigMode, deny, (*os.File).Sync)
 	if !errors.Is(err, ErrPreserveOwner) || !errors.Is(err, syscall.EPERM) || !errors.Is(err, ErrArtifact) {
 		t.Fatalf("missing metadata or cleanup failure: %v", err)
 	}
@@ -179,7 +307,7 @@ func TestAtomicWriteChownFailure(t *testing.T) {
 
 		return syscall.EPERM
 	}
-	err = atomicWriteInternal(target, []byte("replacement"), DefaultConfigMode, deny)
+	err = atomicWriteInternal(nil, target, []byte("replacement"), DefaultConfigMode, deny, (*os.File).Sync)
 	if !errors.Is(err, ErrPreserveOwner) || !errors.Is(err, syscall.EPERM) {
 		t.Fatalf("expected owner and permission errors, got %v", err)
 	}
@@ -258,6 +386,398 @@ func TestAtomicWriteAndReadRegularBounded(t *testing.T) {
 	}
 	if _, err := ReadRegularBounded(link, 64, false); err == nil {
 		t.Fatal("expected symlink rejection")
+	}
+}
+
+func TestPrivateStateDirectoryAndMode(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tail := filepath.Join("nested", "state")
+	state := filepath.Join(dir, tail)
+	path := filepath.Join(state, "key")
+	d, err := OpenPrivateDir(dir, info, tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseQuietly(d)
+	if _, err = d.Read("key", 8); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing state: %v", err)
+	}
+	if err = d.Write(t.Context(), "key", []byte("old"), true, SyncParent); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("write before directory creation: %v", err)
+	}
+	pinned, err := d.Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = d.Write(t.Context(), "key", []byte("old"), true, SyncParent); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err = os.Symlink(state, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = OpenPrivateDir(link, pinned, ""); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("opened symlink: %v", err)
+	}
+	if _, err = OpenPrivateDir(state, info, ""); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("ignored directory identity: %v", err)
+	}
+	if err = os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.Write(t.Context(), "key", []byte("new"), false, SyncParent); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("insecure mode: %v", err)
+	}
+	if _, err = OpenPrivateDir(path, pinned, ""); err == nil {
+		t.Fatal("opened a regular file as state directory")
+	}
+	if got, readErr := os.ReadFile(path); readErr != nil || string(got) != "old" {
+		t.Fatalf("state changed: %q, %v", got, readErr)
+	}
+}
+
+func TestPrivateSeedPublication(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"publish", "occupied", "replaced", "replaced-error", "nonempty", "mode"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			checkSeedPublication(t, change)
+		})
+	}
+}
+
+func checkSeedPublication(t *testing.T, change string) {
+	t.Helper()
+	dir := t.TempDir()
+	parent, err := os.Stat(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := OpenPrivateDir(dir, parent, "state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseQuietly(d)
+	state := filepath.Join(dir, "state")
+	var staged os.FileInfo
+	var tmp string
+	d.BeforePublish = func() error {
+		entries, readErr := os.ReadDir(dir)
+		if readErr != nil || len(entries) != 1 {
+			t.Fatalf("staged directories: %v, %v", entries, readErr)
+		}
+		tmp = filepath.Join(dir, entries[0].Name())
+		staged, readErr = os.Lstat(tmp)
+		if readErr != nil || staged.Mode() != os.ModeDir|privateDirMode {
+			t.Fatalf("temporary state directory: %v, %v", staged, readErr)
+		}
+
+		return alterSeed(change, tmp, state)
+	}
+	pinned, err := d.Prepare()
+	if change == "publish" {
+		current, statErr := os.Lstat(state)
+		if err != nil || statErr != nil || !os.SameFile(staged, pinned) || !os.SameFile(pinned, current) {
+			t.Fatalf("published identity: %v, %v, %v", pinned, err, statErr)
+		}
+
+		return
+	}
+	if pinned != nil || !errors.Is(err, ErrArtifact) {
+		t.Fatalf("accepted invalid seed: %v, %v", pinned, err)
+	}
+	checkFailedSeed(t, change, tmp, state, staged, err)
+}
+
+func checkFailedSeed(t *testing.T, change, tmp, state string, staged os.FileInfo, err error) {
+	t.Helper()
+	current, statErr := os.Lstat(state)
+	if change == "occupied" {
+		if !errors.Is(err, os.ErrExist) || statErr != nil || os.SameFile(staged, current) {
+			t.Fatalf("replaced empty destination: %v, %v", err, statErr)
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("published invalid directory: %v", statErr)
+	}
+	if change == "replaced-error" {
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("lost BeforePublish error: %v", err)
+		}
+		if got, readErr := os.ReadFile(tmp); readErr != nil || string(got) != "foreign" {
+			t.Fatalf("foreign file after failed preparation: %q, %v", got, readErr)
+		}
+
+		return
+	}
+	_, tmpErr := os.Lstat(tmp)
+	if change == "replaced" || change == "nonempty" {
+		if tmpErr != nil {
+			t.Fatalf("removed foreign entry: %v", tmpErr)
+		}
+	} else if !errors.Is(tmpErr, os.ErrNotExist) {
+		t.Fatalf("temporary directory left behind: %v", tmpErr)
+	}
+}
+
+func alterSeed(change, tmp, state string) error {
+	switch change {
+	case "occupied":
+		return os.Mkdir(state, privateDirMode)
+	case "replaced", "replaced-error":
+		if err := os.Rename(tmp, tmp+".original"); err != nil {
+			return err
+		}
+		if change == "replaced-error" {
+			if err := os.WriteFile(tmp, []byte("foreign"), SecretFileMode); err != nil {
+				return err
+			}
+
+			return os.ErrPermission
+		}
+
+		return os.Mkdir(tmp, privateDirMode)
+	case "nonempty":
+		return os.WriteFile(filepath.Join(tmp, "key"), []byte("foreign"), SecretFileMode)
+	case "mode":
+		return os.Chmod(tmp, DefaultDirMode)
+	}
+
+	return nil
+}
+
+func TestPrivateStatePinnedRead(t *testing.T) {
+	t.Parallel()
+	state := filepath.Join(t.TempDir(), "state")
+	if err := os.Mkdir(state, privateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := OpenPrivateDir(state, info, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseQuietly(d)
+	if _, err = d.Read("key", 8); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected missing baseline: %v", err)
+	}
+	if err = d.Write(t.Context(), "key", []byte("old"), true, SyncParent); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Symlink("key", filepath.Join(state, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"alias", "../key", filepath.Join(state, "key")} {
+		if _, err = d.Read(name, 8); err == nil || errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("invalid baseline %q: %v", name, err)
+		}
+		if err = d.Write(t.Context(), name, []byte("new"), false, SyncParent); !errors.Is(err, ErrArtifact) {
+			t.Fatalf("accepted invalid write %q: %v", name, err)
+		}
+	}
+	if err = os.Rename(state, state+".old"); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(state, privateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	if got, readErr := d.Read("key", 8); readErr != nil || string(got) != "old" {
+		t.Fatalf("lost pinned baseline: %q, %v", got, readErr)
+	}
+	if err = d.Check(); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("accepted replacement before commit: %v", err)
+	}
+	if err = d.Write(t.Context(), "key", []byte("new"), false, SyncParent); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("wrote after directory replacement: %v", err)
+	}
+	if _, err = os.Stat(filepath.Join(state, "key")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("replacement baseline: %v", err)
+	}
+}
+
+func TestPrivateWriteReplacesPinnedHandle(t *testing.T) {
+	t.Parallel()
+	state := t.TempDir()
+	if err := os.Chmod(state, privateDirMode); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := OpenPrivateDir(state, info, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		current := d.baselines["key"].file
+		if closeErr := d.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+		if current == nil {
+			t.Error("missing published baseline handle")
+		} else if _, statErr := current.Stat(); !errors.Is(statErr, os.ErrClosed) {
+			t.Errorf("published baseline still open: %v", statErr)
+		}
+	})
+	if err = d.Write(t.Context(), "key", []byte("old"), true, SyncParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.Open("key", 2); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("accepted oversized published baseline: %v", err)
+	}
+	old, err := d.Open("key", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = d.Open("key", 3); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("opened a second reader: %v", err)
+	}
+	if err = d.Write(t.Context(), "key", []byte("new"), false, SyncParent); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = old.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Fatalf("previous baseline still open: %v", err)
+	}
+	if err = os.WriteFile(filepath.Join(state, "key"), []byte("old"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err = d.Check(); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("accepted changed replacement: %v", err)
+	}
+}
+
+func TestPrivateWriteRechecksOpenedBaseline(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"delete", "replace", "appear", "truncate", "overwrite"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			state := t.TempDir()
+			if err := os.Chmod(state, privateDirMode); err != nil {
+				t.Fatal(err)
+			}
+			info, err := os.Stat(state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := OpenPrivateDir(state, info, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer CloseQuietly(d)
+			path := filepath.Join(state, "key")
+			seed := change == "appear"
+			original := "old"
+			if change == "overwrite" {
+				original += strings.Repeat("x", 32<<10)
+			}
+			var want error
+			if seed {
+				want = os.ErrNotExist
+			} else if err = os.WriteFile(path, []byte(original), SecretFileMode); err != nil {
+				t.Fatal(err)
+			}
+			file, err := d.Open("key", int64(len(original)))
+			if !errors.Is(err, want) {
+				t.Fatalf("open baseline: %v, want %v", err, want)
+			}
+			if !seed {
+				var head [1]byte
+				if n, readErr := file.Read(head[:]); readErr != nil || n != 1 || head[0] != 'o' {
+					t.Fatalf("read baseline start: %q, %v", head, readErr)
+				}
+				if err = d.Check(); err != nil {
+					t.Fatal(err)
+				}
+				var tail [2]byte
+				if n, readErr := file.Read(tail[:]); readErr != nil || n != len(tail) || string(tail[:]) != "ld" {
+					t.Fatalf("check disturbed baseline offset: %q, %v", tail, readErr)
+				}
+			}
+			expected := "other"
+			write := func(tmp io.Writer) error {
+				if _, writeErr := io.WriteString(tmp, "candidate"); writeErr != nil {
+					return writeErr
+				}
+				switch change {
+				case "delete":
+					return os.Remove(path)
+				case "truncate":
+					expected = ""
+
+					return os.Truncate(path, 0)
+				case "overwrite":
+					expected = original[:len(original)-1] + "y"
+
+					return os.WriteFile(path, []byte(expected), SecretFileMode)
+				}
+
+				return AtomicWriteMode(path, []byte("other"), SecretFileMode)
+			}
+			err = d.WriteStream(t.Context(), "key", write, seed, SyncParent)
+			if !errors.Is(err, ErrArtifact) || !strings.Contains(err.Error(), "before rename") {
+				t.Fatalf("accepted %s during baseline write: %v", change, err)
+			}
+			got, readErr := os.ReadFile(path)
+			if change == "delete" {
+				if !errors.Is(readErr, os.ErrNotExist) {
+					t.Fatalf("recreated baseline: %q, %v", got, readErr)
+				}
+			} else if readErr != nil || string(got) != expected {
+				t.Fatalf("overwrote replacement: %q, %v", got, readErr)
+			}
+		})
+	}
+}
+
+func TestPrivateWriteStreamChecksOriginalBytes(t *testing.T) {
+	t.Parallel()
+	for _, change := range []string{"truncate", "overwrite"} {
+		t.Run(change, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			info, err := os.Stat(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := OpenPrivateDir(dir, info, "state")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer CloseQuietly(d)
+			if _, err = d.Prepare(); err != nil {
+				t.Fatal(err)
+			}
+			write := func(dst io.Writer) error {
+				head := strings.Repeat("x", 32<<10)
+				if _, writeErr := io.WriteString(dst, head); writeErr != nil {
+					return writeErr
+				}
+				if _, writeErr := io.WriteString(dst, "a"); writeErr != nil {
+					return writeErr
+				}
+				// Corrupt the temporary file before its final stat and sync.
+				files, globErr := filepath.Glob(filepath.Join(dir, "state", ".georoute-tmp-*"))
+				if globErr != nil || len(files) != 1 {
+					t.Fatalf("staged files: %v, %v", files, globErr)
+				}
+				if change == "truncate" {
+					return os.Truncate(files[0], int64(len(head)))
+				}
+
+				return os.WriteFile(files[0], []byte(head+"b"), SecretFileMode)
+			}
+			if err = d.WriteStream(t.Context(), "key", write, true, SyncParent); !errors.Is(err, ErrArtifact) {
+				t.Fatalf("accepted %s of streamed bytes: %v", change, err)
+			}
+		})
 	}
 }
 

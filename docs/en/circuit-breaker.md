@@ -13,10 +13,8 @@ The circuit breaker blocks a target update when the new prefix cover differs too
 | Part | Status |
 |---|---|
 | Key, baseline format, and evaluator | Implemented in [internal/cover/breaker.go](../../internal/cover/breaker.go) |
-| CLI flags, state files, target integration, and metric | Specified here, not implemented in the binary |
+| CLI flags, state files, target integration, and metric | Implemented for `frr`, `gobgp-feed`, `file` and `iosxe` |
 | `ocserv` target | Reserved in the key vocabulary, no target adapter exists |
-
-Until the runtime integration is merged, the binary rejects the flags below with exit code `2`. It ignores the matching environment variables without a message, so setting them does not enable protection.
 
 ## CLI flags and environment variables
 
@@ -34,7 +32,11 @@ Startup rules:
 
 - Ratios use the `num/den` form of `--max-drop-ratio`. Decimal fractions such as `0.1` are rejected.
 - An invalid value stops the process before the first fetch. The process never replaces it with a default.
-- A `--circuit-breaker-*` flag without `--circuit-breaker` is a startup error.
+- Enable `--circuit-breaker` before setting any subordinate flag or environment variable, even to its default.
+- GeoRoute rejects an empty state path, a negative age and any cold start mode except `fail` or `seed`.
+- A positive `--refresh-interval` forbids `--circuit-breaker-override`. Invalid settings cause exit code `2` before locking or fetching.
+- Keep the state directory separate from cache directories, lock files, keys and output files.
+- Keep the RIPE cache file and its temporary files outside the state directory. A symlink followed by `..` can place them in different directories. GeoRoute checks the temporary directory and the physical parent of `--cache-file` before fetching. If the file itself is a symlink, `Rename` replaces the link in that parent directory.
 
 ### Separation from `--force`
 
@@ -68,6 +70,8 @@ The runtime evaluates a key if its baseline exists or its candidate is non-empty
 - The `201`, `202`, and `203` keys are evaluated when the source pipeline yields per-policy covers.
 - The per-policy keys detect a policy migration that leaves the aggregate cover unchanged.
 
+If a valid IPIntel snapshot contains only `block` records, GeoRoute evaluates the active keys with empty covers. Each intact baseline triggers an `empty_next` decision and increments the trip counter. An override cannot publish an empty target.
+
 ## Comparison points
 
 The runtime compares the cover that the target is about to publish, not the source cover.
@@ -76,11 +80,15 @@ The runtime compares the cover that the target is about to publish, not the sour
 |---|---|---|---|
 | `frr` | `v4Agg` and `v6Agg` | Before the `nftables` update and before FRR | `frr.Apply` returns success, including an unchanged `frr.conf` |
 | `gobgp-feed` | IPv4 and IPv6 covers of the feed | After `--gobgp-family` and after `--gobgp-exclude-file` | The feed is written, and the manifest too if `--manifest-out` is set |
-| `file` | Published cover per family | Before the output write | The output is written |
+| `file` | Published IPv4 cover | Before publication | The file is replaced and verified, or the write to stdout completes |
 | `iosxe` | Managed prefixes after exclusions | Before `ApplyOverSSH` | `ApplyOverSSH` returns success with its postcheck, or the output is written in `render` mode |
 | `ocserv` | `route =` cover | After the RFC 6890 subtraction | The configuration is written and accepted by the service |
 
 The current `file` and `iosxe` targets publish IPv4 only. The runtime does not create `ipv6` keys for them.
+
+For multi-source `file` output, GeoRoute compares the aggregate and each selected policy with their baselines in bounded batches. It streams the candidate baselines to private temporary files and unlinks them as soon as they open. Each encoded baseline must fit in 32 MiB. GeoRoute publishes the baselines only after the output succeeds. A dry run checks the same limits without staging or publishing baselines.
+
+For an unsigned output file, GeoRoute checks cancellation after syncing the temporary file and before `Rename`. If the cycle is cancelled at this point, GeoRoute removes the temporary file and keeps the previous output and baselines.
 
 ## Set-theoretic formulas
 
@@ -159,11 +167,17 @@ sequenceDiagram
 2. Read each baseline as a bounded regular file without following symlinks.
 3. Evaluate all active keys.
 4. Commit the candidate to the target.
-5. Write each baseline with `CreateTemp`, `Sync`, and `Rename`.
+5. Write each baseline to a private temporary file. Sync the file, rename it, then sync the parent directory.
 
-A successful cycle without changes also writes the baselines. The baseline age therefore measures the time since the last successful cycle.
+At startup, GeoRoute records the identity of the state directory or its nearest existing ancestor. Before the first `seed`, the cache may create missing intermediate directories under that ancestor. GeoRoute rejects a replacement ancestor or a new symlink in the missing path. It creates the state directory only after the target commit. During the first `seed`, GeoRoute checks the original ancestor before creating the directory and after each baseline write.
 
-An empty cover is never stored. If an override commits an empty candidate, the previous baseline stays in place. The next empty candidate trips again, and returning prefixes are compared with the last non-empty cover.
+If the first `seed` fails after directory creation, the daemon retries only if both the new directory and the original ancestor retain their identities. It stops checking the ancestor only after all baseline writes and the final ancestor check succeed.
+
+GeoRoute checks that the service user owns the `0700` state directory. It reads and replaces baselines through the same open directory handle. GeoRoute verifies the configured path after each `SyncParent` and before staging `last-success`. It checks the path again after syncing the temporary marker, immediately before `Rename`. A mismatch fails the cycle and leaves `last-success` unchanged.
+
+A successful cycle also refreshes unchanged baselines. Each baseline age comes from the timestamp in the visible file.
+
+GeoRoute rejects a completely empty target even with an override. It never stores an empty cover. If an override commits an empty candidate, the previous baseline stays in place. The next empty candidate trips again, and returning prefixes are compared with the last non-empty cover.
 
 ### Failure and crash recovery
 
@@ -172,9 +186,11 @@ An empty cover is never stored. If an override commits an empty candidate, the p
 | The target commit fails | Old baseline | Compares with the last committed cover |
 | The process stops between the commit and the baseline write | New target, old baseline | Compares with the old baseline. The same candidate passes the same drop and churn limits again, unless `--circuit-breaker-max-baseline-age` expired during the outage (`stale_baseline`). |
 | The process stops between two baseline writes | Mix of new and old baselines | Each key is evaluated independently against its own file |
-| A baseline write fails after the commit | New target, old baseline | The cycle reports an error and exits with status `1`. The target is not rolled back. |
+| A baseline write fails before `Rename` | The target stays committed. The previous baseline, if any, stays in place. | Check the write error and retry. |
+| `SyncParent` fails after `Rename` | The new baseline may already be visible. Directory entry durability is unconfirmed. | Check the visible baseline against the committed target before retrying. |
 
-If the interrupted commit used `--circuit-breaker-override`, the old baseline trips again. Repeat the override. If the interrupted commit was a cold start, the cold start mode applies again.
+In both cases, GeoRoute reports a failed cycle, keeps the committed target and leaves `last-success` unchanged. A oneshot run exits with status `1`.
+If an old baseline remains after an interrupted override, review the trip before repeating `--circuit-breaker-override`. If no baseline exists, the cold start mode applies again.
 
 ### Dry run
 
@@ -213,6 +229,8 @@ Use the same procedure to retire a key, for example when a country stops publish
 ```text
 georoute_circuit_breaker_trips_total{country,target,family,policy,reason}
 ```
+
+GeoRoute logs oneshot override trips as structured `slog` records and counts them in-process, while Prometheus can scrape metrics over HTTP only in daemon mode.
 
 - The counter increases once per tripped key and cycle, including overridden trips.
 - `reason` uses the closed set from the table above. The value `none` is never exported.

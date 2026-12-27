@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/netip"
 	"os"
@@ -49,12 +51,16 @@ func smokeScale() cycleScale {
 	return cycleScale{Name: "ci", GeoRecords: 64, VRPBytes: 4096, MRTPrefixes: 16}
 }
 
+func systemdScale() cycleScale {
+	return cycleScale{Name: "systemd256m", GeoRecords: 4_194_304, VRPBytes: 128 << 20, MRTPrefixes: 1_048_576}
+}
+
 func profileScale() (cycleScale, error) {
 	scale := smokeScale()
 	switch name := os.Getenv(scaleEnv); name {
 	case "", "ci":
 	case "systemd256m":
-		scale = cycleScale{Name: name, GeoRecords: 4_194_304, VRPBytes: 128 << 20, MRTPrefixes: 1_048_576}
+		scale = systemdScale()
 	default:
 		return cycleScale{}, fmt.Errorf("unknown %s: %q", scaleEnv, name)
 	}
@@ -445,18 +451,23 @@ func (p *cycleProfile) sample(tb testing.TB, boundary string) {
 	}
 }
 
-func (p *cycleProfile) run(tb testing.TB, fetcher *providers.Fetcher) {
-	tb.Helper()
-	f := Flags{Country: "UZ", CacheRefreshTTL: DefaultCacheMaxAge, Target: TargetFile}
+func profileFlags(dfz bool) Flags {
+	f := Flags{Country: "UZ", CacheRefreshTTL: DefaultCacheMaxAge, Target: TargetFile, TargetMode: TargetModeRender}
 	f.Multi.ASNCatalogSource = feedBase + "asns.json"
 	f.Multi.RIRSources = feedBase + "rir"
 	f.Multi.IPInfoURL = feedBase + "geo.gz"
 	f.Multi.BlocklistSources = feedBase + "block"
 	f.Multi.MRTSources = feedBase + "rib.gz"
 	f.Multi.RPKIVRPSource = feedBase + "vrps.gz"
-	f.Multi.RequireDFZAnnounced = p.DFZ
+	f.Multi.RequireDFZAnnounced = dfz
 	f.Multi.PolicyByProvider = true
-	cycle := newMultiCycle(f, fetcher, discardLogger(), nil)
+
+	return f
+}
+
+func (p *cycleProfile) run(tb testing.TB, fetcher *providers.Fetcher) {
+	tb.Helper()
+	cycle := newMultiCycle(profileFlags(p.DFZ), fetcher, discardLogger(), nil)
 	blocks, err := extras.ParseCanonicalCIDRs([]byte(profileBlocks), "profile")
 	if err != nil {
 		tb.Fatal(err)
@@ -638,7 +649,7 @@ func (p *cycleProfile) validate(tb testing.TB, members [2][4]bool) {
 		tb.Fatalf("oracle calls=%d, invalid origins=%d, VRPs=%d, IPv4=%d, IPv6=%d",
 			p.Calls, p.Dropped, p.VRPs, p.IPv4, p.IPv6)
 	}
-	if p.Scale == (cycleScale{Name: "systemd256m", GeoRecords: 4_194_304, VRPBytes: 128 << 20, MRTPrefixes: 1_048_576}) {
+	if p.Scale == systemdScale() {
 		want := "ae44f3f9ca8abf6ea3651759856abff2e69a7b0975ca23e6094d68feab3f6769"
 		if p.DFZ {
 			want = "f930ac1ed4de5773fd603e3512f396771d6708a4aaa4aed8d7828b89c9ab10ea"
@@ -787,6 +798,160 @@ func TestSystemdBudgetProfile(t *testing.T) {
 					}
 					if elapsed := time.Duration(p.Phases["total"].WallNS); elapsed > 5*time.Minute {
 						t.Errorf("%s cycle took %s, limit 5m", p.Cache, elapsed)
+					}
+				}
+			}
+		})
+	}
+}
+
+type fileProfile struct {
+	digest string
+	lines  int64
+}
+
+// Observe the render summary without formatting or storing the log stream.
+type renderHandler struct {
+	slog.Handler
+
+	observe func(slog.Attr) bool
+}
+
+func renderLogger(observe func(slog.Attr) bool) *slog.Logger {
+	return slog.New(&renderHandler{Handler: slog.DiscardHandler, observe: observe})
+}
+
+func (*renderHandler) Enabled(_ context.Context, level slog.Level) bool {
+	return level == slog.LevelInfo
+}
+
+func (h *renderHandler) WithAttrs([]slog.Attr) slog.Handler {
+	return h
+}
+
+func (h *renderHandler) Handle(_ context.Context, record slog.Record) error {
+	if record.Message == "target render summary" {
+		record.Attrs(h.observe)
+	}
+
+	return nil
+}
+
+func (p *fileProfile) logger() *slog.Logger {
+	return renderLogger(func(attr slog.Attr) bool {
+		switch attr.Key {
+		case "candidate_hash":
+			p.digest = attr.Value.String()
+		case "input_count":
+			p.lines = attr.Value.Int64()
+		}
+
+		return true
+	})
+}
+
+func (p *fileProfile) checkPublished(t *testing.T, path string) string {
+	t.Helper()
+	file, err := providers.OpenReadNoFollow(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fsio.CloseQuietly(file)
+	fsio.DisableReadAhead(file)
+	reader := bufio.NewReaderSize(&baselineReader{file: file}, runBuffer)
+	digest := sha256.New()
+	var lines int64
+	for {
+		line, readErr := reader.ReadSlice('\n')
+		if errors.Is(readErr, io.EOF) && len(line) == 0 {
+			break
+		}
+		if readErr != nil || len(line) <= 1 {
+			t.Fatalf("invalid published line %d: %v", lines+1, readErr)
+		}
+		if lines > 0 {
+			if _, err = digest.Write([]byte{'\n'}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err = digest.Write(line[:len(line)-1]); err != nil {
+			t.Fatal(err)
+		}
+		lines++
+	}
+	// The render summary excludes only the final LF. Compare the entire file across cycles.
+	if got := hex.EncodeToString(digest.Sum(nil)); got != p.digest || lines == 0 || lines != p.lines {
+		t.Fatalf("published %d lines, digest %s, want %d lines, digest %s", lines, got, p.lines, p.digest)
+	}
+	if _, err = digest.Write([]byte{'\n'}); err != nil {
+		t.Fatal(err)
+	}
+
+	return hex.EncodeToString(digest.Sum(nil))
+}
+
+// Exercise the actual file commit and the persisted policy baselines in a separate profile.
+func TestSystemdBudgetProfileWithBreaker(t *testing.T) {
+	scale, err := profileScale()
+	if err != nil {
+		t.Fatal(err)
+	}
+	enforce := scale.Name == "systemd256m" && runtime.GOOS == "linux"
+	if enforce {
+		checkBudgetLimits(t)
+	}
+	dir := writeCorpus(t, scale)
+	for _, dfz := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dfz=%t", dfz), func(t *testing.T) {
+			source := &corpusTransport{dir: dir}
+			fetcher := providers.NewFetcher(t.TempDir(), "bench", DefaultRunTimeout, false, false)
+			fetcher.Client.Transport = source
+			defer fetcher.Client.CloseIdleConnections()
+			f := profileFlags(dfz)
+			f.Multi.SourcesCacheDir = fetcher.CacheDir
+			f.Breaker = breakerFlags(t, TargetFile).Breaker
+			f.TargetOutput = filepath.Join(t.TempDir(), "routes")
+			var cold fileProfile
+			for _, mode := range []string{"seed", "fail"} {
+				f.Breaker.ColdStart = mode
+				var rendered fileProfile
+				cycle := newMultiCycle(f, fetcher, rendered.logger(), nil)
+				start := time.Now()
+				if runErr := cycle.runFile(t.Context(), []string{providerRIR, providerIPInfo, providerMRT}, "bench"); runErr != nil {
+					t.Fatal(runErr)
+				}
+				elapsed := time.Since(start)
+				sample := sampleMemory(t)
+				got := fileProfile{digest: rendered.checkPublished(t, f.TargetOutput), lines: rendered.lines}
+				if mode == "seed" {
+					cold = got
+				} else if got != cold {
+					t.Fatalf("warm file %+v, cold file %+v", got, cold)
+				}
+				if scale == systemdScale() {
+					want := int64(1_507_046)
+					if dfz {
+						want = 65_538
+					}
+					if got.lines != want {
+						t.Fatalf("published %d IPv4 prefixes, want %d", got.lines, want)
+					}
+				}
+				t.Logf("breaker=%s elapsed=%s memory=%v lines=%d sha256=%s", mode, elapsed, sample, got.lines, got.digest)
+				if source.reads != 6 {
+					t.Fatalf("unexpected downloads: %d", source.reads)
+				}
+				if enforce {
+					if eventsErr := checkMemoryEvents(kernelFile(t, "/sys/fs/cgroup/memory.events")); eventsErr != nil {
+						t.Fatal(eventsErr)
+					}
+					for _, name := range []string{"memory.peak", "vm_hwm", "vm_rss"} {
+						if sample[name] == 0 || sample[name] > 128<<20 {
+							t.Errorf("%s %s=%d, require a positive sample <= 128 MiB", mode, name, sample[name])
+						}
+					}
+					if elapsed > 5*time.Minute {
+						t.Errorf("%s cycle took %s, limit 5m", mode, elapsed)
 					}
 				}
 			}

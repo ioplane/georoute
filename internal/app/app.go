@@ -8,9 +8,12 @@ import (
 	"log/slog"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/ioplane/georoute/internal/bgptools"
 	"github.com/ioplane/georoute/internal/cover"
@@ -65,17 +68,17 @@ func RunCLI(sigCtx context.Context, args []string, version string) int {
 
 		return 0
 	}
-	if err := validateHTTPFlags(sigCtx, flags); err != nil {
+	if err := errors.Join(flags.validateBreaker(), validateHTTPFlags(sigCtx, flags)); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
 
 		return 2
 	}
-	if handled, code := flags.HandleArtifacts(fs); handled {
+	if handled, code := flags.HandleArtifacts(sigCtx, fs); handled {
 		return code
 	}
 
 	flags.ApplyDefaults()
-	if err := validateStartup(flags, fs); err != nil {
+	if err := validateStartup(&flags, fs); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
 
 		return 2
@@ -87,24 +90,43 @@ func RunCLI(sigCtx context.Context, args []string, version string) int {
 
 		return 1
 	}
-	logger = logger.With(slog.String("country", strings.ToLower(flags.Country)))
-	slog.SetDefault(logger)
+	slog.SetDefault(flags.countryLogger(logger))
 
 	return ExecuteRuntime(sigCtx, flags, version, logger)
+}
+
+func (f *Flags) countryLogger(logger *slog.Logger) *slog.Logger {
+	return logger.With(slog.String("country", strings.ToLower(f.Country)))
 }
 
 // ExecuteRuntime acquires the per-country flock, starts the optional health/metrics
 // HTTP server, and runs oneshot or refresh-interval cycles.
 func ExecuteRuntime(sigCtx context.Context, flags Flags, version string, logger *slog.Logger) int {
+	return executeRuntime(sigCtx, flags, version, logger, prometheus.NewRegistry())
+}
+
+func executeRuntime(
+	sigCtx context.Context,
+	flags Flags,
+	version string,
+	logger *slog.Logger,
+	localReg prometheus.Registerer,
+) int {
+	processLogger := flags.countryLogger(logger)
+	if err := flags.CheckArtifactPaths(); err != nil {
+		processLogger.Error("invalid artifact configuration", slog.String("err", err.Error()))
+
+		return 2
+	}
 	if err := validateHTTPFlags(sigCtx, flags); err != nil {
-		logger.Error("invalid daemon configuration", slog.String("err", err.Error()))
+		processLogger.Error("invalid daemon configuration", slog.String("err", err.Error()))
 
 		return 2
 	}
 	if !flags.DryRun {
 		lockF, err := fsio.AcquireLock(flags.LockFile)
 		if err != nil {
-			logger.Error("acquire lock",
+			processLogger.Error("acquire lock",
 				slog.String("err", err.Error()),
 				slog.String("lock_file", flags.LockFile))
 
@@ -115,20 +137,24 @@ func ExecuteRuntime(sigCtx context.Context, flags Flags, version string, logger 
 
 	runCtx, stop := context.WithCancel(sigCtx)
 	defer stop()
-	hs, err := bindOptionalHealthServer(runCtx, flags, logger)
+	hs, err := bindOptionalHealthServer(runCtx, flags, processLogger)
 	if err != nil {
-		logger.Error("health server startup", slog.String("err", err.Error()), slog.String("addr", flags.HTTPAddr))
+		processLogger.Error("health server startup", slog.String("err", err.Error()), slog.String("addr", flags.HTTPAddr))
 
 		return 1
 	}
 
+	m := hs.Metrics()
+	if m == nil {
+		m = telemetry.NewMetrics(localReg, flags.Country)
+	}
 	var lastRunOK, rollbackFailed atomic.Bool
-	work := buildCycleWork(flags, version, logger, hs, &lastRunOK, func() {
+	work := buildCycleWork(flags, version, logger, hs, m, &lastRunOK, func() {
 		rollbackFailed.Store(true)
 		stop()
 	})
-	if err = runCycles(runCtx, stop, flags.RefreshInterval, work, logger, hs); err != nil {
-		logger.Error("runtime failed", slog.String("err", err.Error()))
+	if err = runCycles(runCtx, stop, flags.RefreshInterval, work, processLogger, hs, m); err != nil {
+		processLogger.Error("runtime failed", slog.String("err", err.Error()))
 
 		return 1
 	}
@@ -177,6 +203,7 @@ func runCycles(
 	work func(context.Context),
 	logger *slog.Logger,
 	hs *telemetry.Server,
+	m *telemetry.Metrics,
 ) error {
 	var served chan error
 	if hs != nil {
@@ -189,7 +216,7 @@ func runCycles(
 			served <- err
 		}()
 	}
-	err := telemetry.RefreshLoop(ctx, interval, work, telemetry.DefaultTickerFactory, logger, hs.Metrics())
+	err := telemetry.RefreshLoop(ctx, interval, work, telemetry.DefaultTickerFactory, logger, m)
 	if hs != nil {
 		shutdownErr := shutdownHealthServer(ctx, hs)
 		err = errors.Join(err, <-served, shutdownErr)
@@ -217,11 +244,10 @@ func buildCycleWork(
 	version string,
 	processLogger *slog.Logger,
 	hs *telemetry.Server,
+	m *telemetry.Metrics,
 	lastRunOK *atomic.Bool,
 	onRollbackFailure func(),
 ) func(context.Context) {
-	m := hs.Metrics()
-
 	return func(parentCtx context.Context) {
 		cycleCtx, cancel := context.WithTimeout(parentCtx, flags.RunTimeout)
 		defer cancel()
@@ -230,15 +256,13 @@ func buildCycleWork(
 		runStart := time.Now()
 		runErr := Run(cycleCtx, flags, version, cycleLogger, m)
 		if runErr == nil {
-			runErr = finishCycle(cycleCtx, flags, hs)
+			runErr = finishCycle(cycleCtx, flags, hs, nil)
 		}
 		if runErr != nil {
-			cycleLogger.Error("run failed",
+			flags.countryLogger(cycleLogger).Error("run failed",
 				slog.String("err", runErr.Error()),
 				slog.Duration("elapsed", time.Since(runStart)))
-			if m != nil {
-				m.ObserveRun(telemetry.ResultError, time.Since(runStart))
-			}
+			m.ObserveRun(telemetry.ResultError, time.Since(runStart))
 			lastRunOK.Store(false)
 			if errors.Is(runErr, frr.ErrRollbackFailed) || errors.Is(runErr, errFeedRollback) {
 				onRollbackFailure()
@@ -246,26 +270,32 @@ func buildCycleWork(
 
 			return
 		}
-		if m != nil {
-			m.ObserveRun(telemetry.ResultSuccess, time.Since(runStart))
-			m.SetLastSuccess(time.Now())
-		}
+		m.ObserveRun(telemetry.ResultSuccess, time.Since(runStart))
+		m.SetLastSuccess(time.Now())
 		lastRunOK.Store(true)
 	}
 }
 
-func finishCycle(ctx context.Context, f Flags, hs *telemetry.Server) error {
+func finishCycle(ctx context.Context, f Flags, hs *telemetry.Server, syncFile func(*os.File) error) error {
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("finish cycle: %w", err)
 	}
 	if f.DryRun {
 		return nil
 	}
+	var verifyState func() error
+	if f.Breaker.Enabled {
+		var pinned *artifactPath
+		if f.Breaker.checkedDir != nil {
+			pinned = f.Breaker.checkedDir.Load().artifactPath
+		}
+		verifyState = func() error { return verifyPersistedDir(pinned, f.Breaker.StateDir) }
+	}
 	var err error
 	if hs == nil {
-		err = telemetry.WriteLastSuccess(f.LastSuccessFile)
+		err = telemetry.WriteLastSuccess(f.LastSuccessFile, verifyState, syncFile)
 	} else {
-		err = hs.WriteLastSuccess()
+		err = hs.WriteLastSuccess(verifyState, syncFile)
 	}
 	if err != nil {
 		return fmt.Errorf("record cycle success: %w", err)
@@ -282,6 +312,7 @@ func Run(
 	logger *slog.Logger,
 	m *telemetry.Metrics,
 ) error {
+	logger = f.countryLogger(logger)
 	// A daemon can encounter different symlinks on a later cycle.
 	if err := f.CheckArtifactPaths(); err != nil {
 		return err
@@ -335,6 +366,7 @@ func runRIPE(ctx context.Context, f Flags, version string, logger *slog.Logger, 
 }
 
 type sourceSnapshot struct {
+	policies policyCovers
 	v4       []netip.Prefix
 	v6       []netip.Prefix
 	blocksV4 []netip.Prefix
@@ -366,9 +398,6 @@ func runSingleSource(
 	if err != nil {
 		return err
 	}
-	if len(v4)+len(v6) == 0 || (f.Target != TargetFRR && f.Target != TargetGoBGPFeed && len(v4) == 0) {
-		return cover.ErrEmptyCover
-	}
 	logger.Info("aggregated", slog.Int("v4_count", len(v4)), slog.Int("v6_count", len(v6)))
 	if m != nil {
 		m.SetPrefixCount("v4", f.Source, snap.rawV4)
@@ -378,7 +407,8 @@ func runSingleSource(
 		m.SetPrefixCount("v4", "merged", len(v4))
 		m.SetPrefixCount("v6", "merged", len(v6))
 	}
-	if err := dispatchTarget(ctx, f, logger, m, v4, v6); err != nil {
+	covers := targetCovers{policies: snap.policies, v4: v4, v6: v6}
+	if err := runTarget(ctx, f, logger, m, covers); err != nil {
 		return err
 	}
 	if f.DryRun || f.BGPToolsOutput == "" {
@@ -459,94 +489,141 @@ func loadAndLogExtras(
 	return extrasV4, extrasV6, nil
 }
 
-func dispatchTarget(
+type targetCovers struct {
+	policies policyCovers
+	v4       []netip.Prefix
+	v6       []netip.Prefix
+}
+
+type targetOps struct {
+	exchange   iosxe.SSHExchange
+	pair       pairOps
+	syncParent func(*os.Root) error
+}
+
+func runTarget(ctx context.Context, f Flags, logger *slog.Logger, m *telemetry.Metrics, covers targetCovers) error {
+	ops := targetOps{pair: defaultPairOps(), syncParent: fsio.SyncParent}
+
+	return ops.run(ctx, f, logger, m, covers)
+}
+
+func (ops targetOps) run(
 	ctx context.Context,
 	f Flags,
 	logger *slog.Logger,
 	m *telemetry.Metrics,
-	v4Agg, v6Agg []netip.Prefix,
+	covers targetCovers,
 ) error {
-	if f.Target != TargetFRR {
-		if f.Target == TargetGoBGPFeed {
-			return runTarget(ctx, f, logger, append(v4Agg, v6Agg...))
-		}
-
-		return runTarget(ctx, f, logger, v4Agg)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("target context: %w", err)
 	}
-	if err := frr.Apply(ctx, f.FRRConfig(), logger, m, v4Agg, v6Agg); err != nil {
+	candidate, renderErr := renderTargetCandidate(&f, &covers)
+	if renderErr != nil && !errors.Is(renderErr, cover.ErrEmptyCover) {
+		return renderErr
+	}
+	updates, err := evaluateCovers(&f, logger, m, covers)
+	defer updates.close()
+	if err != nil || renderErr != nil {
+		return errors.Join(err, renderErr)
+	}
+	// An override can retire a family, but cannot authorize an empty target.
+	if len(covers.v4)+len(covers.v6) == 0 {
+		return cover.ErrEmptyCover
+	}
+	if err = ctx.Err(); err != nil {
+		return fmt.Errorf("before target commit: %w", err)
+	}
+	if err = ops.commitTarget(ctx, f, logger, m, covers, candidate, updates.beforeRename); err != nil {
+		return err
+	}
+	if f.DryRun {
+		return nil
+	}
+
+	return persistBaselines(ctx, updates, ops.syncParent)
+}
+
+func (ops targetOps) commitTarget(
+	ctx context.Context,
+	f Flags,
+	logger *slog.Logger,
+	m *telemetry.Metrics,
+	covers targetCovers,
+	candidate string,
+	beforeRename func() error,
+) error {
+	if f.Target == TargetFRR {
+		cfg := f.FRRConfig()
+		cfg.BeforeApply = beforeRename
+		err := frr.Apply(ctx, cfg, logger, m, covers.v4, covers.v6)
 		if errors.Is(err, frr.ErrUnsupportedMode) {
 			return fmt.Errorf("%w: %w", ErrUnsupportedTargetMode, err)
 		}
+		if err != nil {
+			return fmt.Errorf("apply frr target: %w", err)
+		}
 
-		return fmt.Errorf("apply frr target: %w", err)
-	}
-
-	return nil
-}
-
-func runTarget(ctx context.Context, f Flags, logger *slog.Logger, prefixes []netip.Prefix) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("target context: %w", err)
-	}
-
-	candidate, err := renderTargetCandidate(&f, prefixes)
-	if err != nil {
-		return err
-	}
-
-	return publishTargetCandidate(ctx, f, logger, candidate, len(prefixes))
-}
-
-func publishTargetCandidate(ctx context.Context, f Flags, logger *slog.Logger, candidate string, count int) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("target context: %w", err)
+		return nil
 	}
 	telemetry.PrintSample(logger, "target-"+f.Target, candidate, f.DryRun)
 	logger.Info("target render summary",
 		slog.String("target", f.Target),
 		slog.String("mode", f.TargetMode),
-		slog.Int("input_count", count),
+		slog.Int("input_count", len(covers.v4)+len(covers.v6)),
 		slog.String("candidate_hash", fsio.HashSHA256Hex(candidate)))
 
 	if f.DryRun {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("publish target: %w", err)
+	}
 	if f.TargetMode == TargetModeApply {
 		iosCfg := f.IOSXEConfig()
-		if err := iosxe.ValidateApplyGuard(iosCfg, count); err != nil {
+		if err := iosxe.ValidateApplyGuard(iosCfg, len(covers.v4)); err != nil {
 			return fmt.Errorf("iosxe apply guard: %w", err)
 		}
+		iosCfg.Exchange = ops.exchange
+		iosCfg.BeforeApply = beforeRename
 		if err := iosxe.ApplyOverSSH(ctx, iosCfg, candidate, logger); err != nil {
 			return fmt.Errorf("iosxe apply: %w", err)
 		}
 
 		return nil
 	}
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("publish target: %w", err)
-	}
 	if f.ManifestOut != "" {
-		return f.WriteSignedOutput(ctx, candidate)
+		pair := ops.pair
+		pair.beforeRename = beforeRename
+
+		return f.writeSignedOutput(ctx, candidate, pair)
 	}
 
-	return WriteTargetOutput(f.TargetOutput, candidate)
+	return writeTargetOutput(ctx, f.TargetOutput, candidate, ops.pair.syncFile, beforeRename)
 }
 
-func renderTargetCandidate(f *Flags, prefixes []netip.Prefix) (string, error) {
+func renderTargetCandidate(f *Flags, covers *targetCovers) (string, error) {
 	switch f.Target {
+	case TargetFRR:
+		return "", nil
 	case TargetFile:
 		if err := validateFileTargetMode(f.TargetMode); err != nil {
 			return "", err
 		}
+		covers.v6 = nil
 
-		return cover.RenderLines(prefixes), nil
+		return cover.RenderLines(covers.v4), nil
 	case TargetGoBGPFeed:
-		candidate, err := gobgp.Render(f.GoBGPConfig(), prefixes)
+		ps := slices.Concat(covers.v4, covers.v6)
+		candidate, published, err := gobgp.RenderWithCover(f.GoBGPConfig(), ps)
+		if errors.Is(err, gobgp.ErrUnsupportedMode) {
+			return "", fmt.Errorf("%w: %w", ErrUnsupportedTargetMode, err)
+		}
+		if f.Breaker.Enabled {
+			// Evaluate lost families even when exclusions remove every prefix.
+			covers.v4 = cover.FilterByFamily(published, cover.FamilyIPv4)
+			covers.v6 = cover.FilterByFamily(published, cover.FamilyIPv6)
+		}
 		if err != nil {
-			if errors.Is(err, gobgp.ErrUnsupportedMode) {
-				return "", fmt.Errorf("%w: %w", ErrUnsupportedTargetMode, err)
-			}
-
 			return "", fmt.Errorf("render gobgp feed: %w", err)
 		}
 
@@ -556,8 +633,9 @@ func renderTargetCandidate(f *Flags, prefixes []netip.Prefix) (string, error) {
 			return "", fmt.Errorf("%w: target %q supports %q or %q",
 				ErrUnsupportedTargetMode, TargetIOSXE, TargetModeRender, TargetModeApply)
 		}
+		covers.v6 = nil
 
-		return iosxe.RenderCandidate(f.IOSXEConfig(), prefixes), nil
+		return iosxe.RenderCandidate(f.IOSXEConfig(), covers.v4), nil
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedTarget, f.Target)
 	}

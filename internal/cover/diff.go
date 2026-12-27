@@ -65,6 +65,11 @@ func Diff(prev, next []netip.Prefix) (Changes, error) {
 		RemovedAddrCount: addressCount(removed),
 		DropRatio:        new(big.Rat),
 	}
+
+	return finishChanges(d)
+}
+
+func finishChanges(d Changes) (Changes, error) {
 	d.UnchangedCount = new(big.Int).Sub(d.PrevAddrCount, d.RemovedAddrCount)
 	unchangedFromNext := new(big.Int).Sub(d.NextAddrCount, d.AddedAddrCount)
 	if d.UnchangedCount.Sign() < 0 || d.UnchangedCount.Cmp(unchangedFromNext) != 0 {

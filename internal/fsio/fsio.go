@@ -3,6 +3,7 @@
 package fsio
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -26,6 +27,7 @@ const (
 	SecretFileMode = os.FileMode(0o600)
 	// DefaultDirMode is the default mode for newly created state directories.
 	DefaultDirMode   = os.FileMode(0o750)
+	privateDirMode   = os.FileMode(0o700)
 	lockFileMode     = 0o644
 	lockPollInterval = 50 * time.Millisecond
 	directoryFlags   = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
@@ -34,7 +36,7 @@ const (
 var (
 	// ErrLocked indicates another georoute instance already holds the flock.
 	ErrLocked = errors.New("another georoute run holds the lock")
-	// ErrArtifact indicates a non-regular, oversized, or non-0600 file.
+	// ErrArtifact indicates an invalid or replaced file or directory.
 	ErrArtifact = errors.New("invalid file artifact")
 	// ErrPreserveOwner indicates failure to read or restore the target UID and GID.
 	ErrPreserveOwner = errors.New("cannot preserve file ownership")
@@ -50,16 +52,82 @@ func AtomicWrite(path string, data []byte) error {
 // AtomicWriteMode atomically writes data with an explicit defaultMode when path
 // does not yet exist.
 func AtomicWriteMode(path string, data []byte, defaultMode os.FileMode) error {
-	return atomicWriteInternal(path, data, defaultMode, (*os.File).Chown)
+	return atomicWriteInternal(nil, path, data, defaultMode, (*os.File).Chown, (*os.File).Sync)
+}
+
+// AtomicWriteContext stages a target and checks cancellation after syncFile, immediately before rename.
+// A nil syncFile uses the file's Sync method.
+func AtomicWriteContext(ctx context.Context, path string, data []byte, syncFile func(*os.File) error) error {
+	return AtomicWriteChecked(path, data, ctx.Err, syncFile)
+}
+
+// AtomicWriteChecked verifies the synced bytes before running beforeRename.
+// A nil syncFile uses the file's Sync method.
+func AtomicWriteChecked(path string, data []byte, beforeRename func() error, syncFile func(*os.File) error) error {
+	syncAndVerify := verifiedSync(data, syncFile)
+
+	return atomicWriteInternal(beforeRename, path, data, DefaultConfigMode, (*os.File).Chown, syncAndVerify)
+}
+
+func verifiedSync(data []byte, syncFile func(*os.File) error) func(*os.File) error {
+	if syncFile == nil {
+		syncFile = (*os.File).Sync
+	}
+
+	want := sha256.Sum256(data)
+
+	return func(tmp *os.File) error {
+		if err := syncFile(tmp); err != nil {
+			return err
+		}
+
+		return verifyStagedBytes(tmp, int64(len(data)), want)
+	}
+}
+
+func verifyStagedBytes(tmp *os.File, size int64, want [sha256.Size]byte) error {
+	info, err := tmp.Stat()
+	if err != nil {
+		return fmt.Errorf("stat staged file: %w", err)
+	}
+	if info.Size() != size {
+		return fmt.Errorf("%w: staged file size changed", ErrArtifact)
+	}
+	got, err := fileDigest(tmp, size)
+	if err != nil {
+		return fmt.Errorf("hash staged file: %w", err)
+	}
+	if !bytes.Equal(got, want[:]) {
+		return fmt.Errorf("%w: staged file contents changed", ErrArtifact)
+	}
+
+	return nil
+}
+
+func fileDigest(file *os.File, size int64) ([]byte, error) {
+	const bufferSize = 32 << 10
+	digest := sha256.New()
+	// SectionReader uses ReadAt. Read one byte past the expected end to detect growth.
+	n, err := io.CopyBuffer(digest, io.NewSectionReader(file, 0, size+1), make([]byte, bufferSize))
+	if err != nil {
+		return nil, fmt.Errorf("read file for hashing: %w", err)
+	}
+	if n != size {
+		return nil, fmt.Errorf("%w: file size changed during hashing", ErrArtifact)
+	}
+
+	return digest.Sum(nil), nil
 }
 
 func atomicWriteInternal(
+	beforeRename func() error,
 	path string,
 	data []byte,
 	defaultMode os.FileMode,
 	chown func(*os.File, int, int) error,
+	syncFile func(*os.File) error,
 ) error {
-	return atomicStream(path, writeBytes(data), defaultMode, chown, nil)
+	return atomicStream(path, writeBytes(data), defaultMode, chown, syncFile, beforeRename)
 }
 
 func writeBytes(data []byte) func(*os.File) error {
@@ -72,9 +140,29 @@ func writeBytes(data []byte) func(*os.File) error {
 	}
 }
 
-// AtomicStream checks both the directory and the staged file before publication.
-func AtomicStream(ctx context.Context, path string, write func(*os.File) error) error {
-	return atomicStream(path, write, DefaultConfigMode, (*os.File).Chown, ctx.Err)
+// AtomicStream verifies the synced descriptor before close and rechecks state before rename.
+func AtomicStream(
+	ctx context.Context,
+	path string,
+	write, verify func(*os.File) error,
+	beforeRename func() error,
+) error {
+	syncFile := func(file *os.File) error {
+		if err := file.Sync(); err != nil {
+			return fmt.Errorf("sync stream: %w", err)
+		}
+		if verify != nil {
+			return verify(file)
+		}
+
+		return nil
+	}
+	check := ctx.Err
+	if beforeRename != nil {
+		check = func() error { return errors.Join(beforeRename(), ctx.Err()) }
+	}
+
+	return atomicStream(path, write, DefaultConfigMode, (*os.File).Chown, syncFile, check)
 }
 
 func atomicStream(
@@ -82,55 +170,101 @@ func atomicStream(
 	write func(*os.File) error,
 	defaultMode os.FileMode,
 	chown func(*os.File, int, int) error,
+	syncFile func(*os.File) error,
 	beforeRename func() error,
 ) error {
 	root, base, err := OpenParent(path)
 	if err != nil {
 		return err
 	}
-	tmpName, info, err := stageFile(root, base, write, defaultMode, chown, (*os.File).Sync)
+	check := func() error {
+		if beforeRename != nil {
+			if checkErr := beforeRename(); checkErr != nil {
+				return checkErr
+			}
+		}
+		_, checkErr := PinnedParent(root, root.Name())
+
+		return checkErr
+	}
+	_, err = atomicWriteAt(check, root, base, write, defaultMode, false, chown, syncFile, SyncParent)
+	if closeErr := root.Close(); closeErr != nil {
+		return errors.Join(err, fmt.Errorf("close parent of %s: %w", path, closeErr))
+	}
+
+	return err
+}
+
+func atomicWriteAt(
+	beforeRename func() error,
+	root *os.Root,
+	base string,
+	write func(*os.File) error,
+	defaultMode os.FileMode,
+	createOnly bool,
+	chown func(*os.File, int, int) error,
+	syncFile func(*os.File) error,
+	syncParent func(*os.Root) error,
+) (os.FileInfo, error) {
+	tmpName, staged, err := stageFile(root, base, write, defaultMode, createOnly, chown, syncFile)
 	if err != nil {
-		return errors.Join(err, root.Close())
+		return nil, err
 	}
 	if beforeRename != nil {
-		err = beforeRename()
-	}
-	if err == nil {
-		_, err = PinnedParent(root, root.Name())
-	}
-	if err == nil {
-		if checkErr := CheckStaged(root, tmpName, info); checkErr != nil {
-			return errors.Join(checkErr, root.Close())
+		if err = beforeRename(); err != nil {
+			return nil, errors.Join(fmt.Errorf("before rename: %w", err), RemoveStaged(root, tmpName, staged))
 		}
-		err = root.Rename(tmpName, base)
 	}
-	if err != nil {
-		return errors.Join(fmt.Errorf("publish file: %w", err), RemoveStaged(root, tmpName, info), root.Close())
+	rename := (*os.Root).Rename
+	if createOnly {
+		rename = renameSeed
+	}
+	if err = CheckStaged(root, tmpName, staged); err != nil {
+		return nil, err
+	}
+	if renameErr := rename(root, tmpName, base); renameErr != nil {
+		return nil, errors.Join(fmt.Errorf("rename: %w", renameErr), RemoveStaged(root, tmpName, staged))
+	}
+	if defaultMode == SecretFileMode {
+		if err = syncParent(root); err != nil {
+			return nil, err
+		}
 	}
 
-	return errors.Join(CheckStaged(root, base, info), root.Close())
+	return staged, CheckStaged(root, base, staged)
 }
 
-// CheckStaged verifies that name still identifies the original regular file.
-func CheckStaged(root *os.Root, name string, info os.FileInfo) error {
-	current, err := root.Lstat(name)
-	if err != nil {
-		return fmt.Errorf("inspect staged file %s: %w", name, err)
-	}
-	if !current.Mode().IsRegular() || !os.SameFile(info, current) {
-		return fmt.Errorf("%w: staged file changed: %s", ErrArtifact, name)
+// CheckStaged verifies the staged inode at its temporary or published name.
+func CheckStaged(root *os.Root, name string, staged os.FileInfo) error {
+	if staged == nil || !staged.Mode().IsRegular() {
+		return fmt.Errorf("%w: no staged identity for %s", ErrArtifact, name)
 	}
 
-	return nil
+	return checkEntryIdentity(root, name, staged)
 }
 
-// RemoveStaged removes only the regular file originally opened in root.
-func RemoveStaged(root *os.Root, name string, info os.FileInfo) error {
-	if err := CheckStaged(root, name, info); err != nil {
+// RemoveStaged removes a temporary entry only if it still names the staged file.
+func RemoveStaged(root *os.Root, name string, staged os.FileInfo) error {
+	if name == "" {
+		return nil
+	}
+	if err := CheckStaged(root, name, staged); err != nil {
 		return err
 	}
 
 	return RemoveTemp(root.Remove, name)
+}
+
+func checkEntryIdentity(parent *os.Root, name string, pinned os.FileInfo) error {
+	entry, err := parent.Lstat(name)
+	if err != nil {
+		return fmt.Errorf("%w: inspect entry %s: %w", ErrArtifact, name, err)
+	}
+	if entry.Mode().Type() != pinned.Mode().Type() || !os.SameFile(entry, pinned) {
+		return fmt.Errorf("%w: entry changed: %s", ErrArtifact, name)
+	}
+
+	return nil
 }
 
 // CheckStagedDir verifies that root is still a direct child of parent.
@@ -156,9 +290,7 @@ func RemoveStagedDir(root *os.Root) error {
 	if err != nil {
 		return err
 	}
-	if err = CheckStagedDir(parent, root); err == nil {
-		err = RemoveTemp(parent.Remove, name)
-	}
+	err = RemovePinnedDir(parent, root, name)
 
 	return errors.Join(err, parent.Close())
 }
@@ -288,12 +420,35 @@ func SplitParent(path string) (string, string, error) {
 	return dir, base, nil
 }
 
-// StageFile prepares a synced sibling with AtomicWrite's metadata policy.
-// The caller must rename or remove the returned name relative to root.
-func StageFile(root *os.Root, base string, data []byte, syncFile func(*os.File) error) (string, error) {
-	name, _, err := stageFile(root, base, writeBytes(data), DefaultConfigMode, (*os.File).Chown, syncFile)
+// StageFile verifies the synced bytes of a sibling with AtomicWrite's metadata policy.
+// Use the returned descriptor identity for publication checks and RemoveStaged.
+func StageFile(root *os.Root, base string, data []byte, syncFile func(*os.File) error) (string, os.FileInfo, error) {
+	syncAndVerify := verifiedSync(data, syncFile)
 
-	return name, err
+	return stageFile(root, base, writeBytes(data), DefaultConfigMode, false, (*os.File).Chown, syncAndVerify)
+}
+
+// CheckStagedBytes verifies the inode, mode, size and digest at the staged or published name.
+func CheckStagedBytes(root *os.Root, name string, staged os.FileInfo, want [sha256.Size]byte) error {
+	if err := CheckStaged(root, name, staged); err != nil {
+		return err
+	}
+	file, err := root.OpenFile(name, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("%w: reopen staged file %s: %w", ErrArtifact, name, err)
+	}
+	defer CloseQuietly(file)
+	info, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("stat reopened file %s: %w", name, err)
+	}
+	if !os.SameFile(info, staged) || info.Mode() != staged.Mode() {
+		return fmt.Errorf("%w: staged file changed: %s", ErrArtifact, name)
+	}
+
+	defer DropPages(file)
+
+	return verifyStagedBytes(file, staged.Size(), want)
 }
 
 func stageFile(
@@ -301,27 +456,35 @@ func stageFile(
 	base string,
 	write func(*os.File) error,
 	defaultMode os.FileMode,
+	createOnly bool,
 	chown func(*os.File, int, int) error,
 	syncFile func(*os.File) error,
 ) (string, os.FileInfo, error) {
 	name := ".georoute-tmp-" + rand.Text()
-	tmp, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, SecretFileMode)
+	tmp, err := root.OpenFile(name, os.O_RDWR|os.O_CREATE|os.O_EXCL, SecretFileMode)
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp: %w", err)
 	}
-	info, err := tmp.Stat()
+	// Pin the inode before callbacks can fail or close the descriptor.
+	created, err := tmp.Stat()
 	if err != nil {
-		return "", nil, errors.Join(fmt.Errorf("stat temp: %w", err), tmp.Close())
+		return "", nil, errors.Join(fmt.Errorf("stat new temp %s: %w", name, err), tmp.Close())
 	}
-	writeErr := write(tmp)
-	if writeErr == nil {
-		writeErr = finishStaged(tmp, root, base, defaultMode, chown, syncFile)
+	if err = write(tmp); err == nil {
+		err = finishStaged(tmp, root, base, defaultMode, createOnly, chown, syncFile)
 	}
-	if err = errors.Join(writeErr, tmp.Close()); err != nil {
-		return "", nil, errors.Join(err, RemoveStaged(root, name, info))
+	if err != nil {
+		return "", nil, errors.Join(err, tmp.Close(), RemoveStaged(root, name, created))
+	}
+	staged, err := tmp.Stat()
+	if err != nil {
+		err = fmt.Errorf("stat staged file: %w", err)
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		return "", nil, errors.Join(err, RemoveStaged(root, name, created))
 	}
 
-	return name, info, nil
+	return name, staged, nil
 }
 
 func finishStaged(
@@ -329,22 +492,32 @@ func finishStaged(
 	root *os.Root,
 	base string,
 	defaultMode os.FileMode,
+	createOnly bool,
 	chown func(*os.File, int, int) error,
 	syncFile func(*os.File) error,
 ) error {
-	mode, owner, err := detectExistingFileMeta(root, base, defaultMode)
-	if err != nil {
-		return err
+	// Read metadata after the stream finishes. A seed must never inherit a competing file's owner.
+	mode := defaultMode
+	var owner *syscall.Stat_t
+	if !createOnly {
+		var err error
+		mode, owner, err = detectExistingFileMeta(root, base, defaultMode)
+		if err != nil {
+			return err
+		}
 	}
-	if err = tmp.Chmod(mode); err != nil {
+	if defaultMode == SecretFileMode && mode != SecretFileMode {
+		return fmt.Errorf("%w: expected 0600 file at %s", ErrArtifact, base)
+	}
+	if err := tmp.Chmod(mode); err != nil {
 		return fmt.Errorf("chmod tmp: %w", err)
 	}
 	if owner != nil {
-		if err = chown(tmp, int(owner.Uid), int(owner.Gid)); err != nil {
+		if err := chown(tmp, int(owner.Uid), int(owner.Gid)); err != nil {
 			return fmt.Errorf("%w: chown %s: %w", ErrPreserveOwner, tmp.Name(), err)
 		}
 	}
-	if err = syncFile(tmp); err != nil {
+	if err := syncFile(tmp); err != nil {
 		return fmt.Errorf("sync tmp: %w", err)
 	}
 
@@ -393,6 +566,10 @@ func ReadRegularBounded(path string, limit int64, secret bool) ([]byte, error) {
 	}
 	defer CloseQuietly(file)
 
+	return readRegularBounded(file, limit, secret)
+}
+
+func readRegularBounded(file *os.File, limit int64, secret bool) ([]byte, error) {
 	stat, err := file.Stat()
 	if err != nil {
 		return nil, fmt.Errorf("stat artifact: %w", err)

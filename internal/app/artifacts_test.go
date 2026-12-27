@@ -16,8 +16,8 @@ import (
 	"github.com/ioplane/georoute/internal/manifest"
 )
 
-func TestSignedOutputRejectsStdout(t *testing.T) {
-	dir := t.TempDir()
+func captureStdout(t *testing.T) *os.File {
+	t.Helper()
 	out, err := os.CreateTemp(t.TempDir(), "stdout")
 	if err != nil {
 		t.Fatal(err)
@@ -31,6 +31,12 @@ func TestSignedOutputRejectsStdout(t *testing.T) {
 		}
 	})
 
+	return out
+}
+
+func TestSignedOutputRejectsStdout(t *testing.T) {
+	dir := t.TempDir()
+	out := captureStdout(t)
 	f := testFeedFlags(t)
 	f.ApplyDefaults()
 	f.ManifestOut = filepath.Join(dir, "manifest")
@@ -88,7 +94,7 @@ func TestDiffCLI(t *testing.T) {
 		if err := fs.Parse([]string{"--diff-prev", prev, "--diff-next", next, "--max-drop-ratio", limit}); err != nil {
 			t.Fatal(err)
 		}
-		if handled, code := f.HandleArtifacts(fs); !handled || code != want {
+		if handled, code := f.HandleArtifacts(t.Context(), fs); !handled || code != want {
 			t.Errorf("limit %q: handled=%t code=%d, want %d", limit, handled, code, want)
 		}
 	}
@@ -99,8 +105,24 @@ func TestDiffCLI(t *testing.T) {
 	if err := fs.Parse([]string{"--diff-prev", prev, "--diff-next", next, "unexpected", "--max-drop-ratio", "0/1"}); err != nil {
 		t.Fatal(err)
 	}
-	if handled, code := f.HandleArtifacts(fs); !handled || code != 1 {
+	if handled, code := f.HandleArtifacts(t.Context(), fs); !handled || code != 1 {
 		t.Errorf("unexpected positional args: handled=%v code=%d, want true/1", handled, code)
+	}
+}
+
+func TestCanceledDiffCLI(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "prefixes")
+	if err := os.WriteFile(path, []byte(testPrefix1+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if code := RunCLI(ctx, []string{"--diff-prev=" + path, "--diff-next=" + path}, "test"); code != 1 {
+		t.Fatalf("canceled diff: exit %d, want 1", code)
+	}
+	if info, err := out.Stat(); err != nil || info.Size() != 0 {
+		t.Fatalf("unexpected stdout: %v, err=%v", info, err)
 	}
 }
 
@@ -166,11 +188,12 @@ func TestSignedFeed(t *testing.T) {
 			t.Fatal("accepted conflicting paths")
 		}
 	}
-	if err := runTarget(t.Context(), f, discardLogger(), feedPrefixes(t, "2001:db8::1/128")); err != nil {
+	covers := targetCovers{v6: feedPrefixes(t, "2001:db8::1/128")}
+	if err := runTarget(t.Context(), f, discardLogger(), nil, covers); err != nil {
 		t.Fatal(err)
 	}
 	f.VerifyManifest, f.VerifyFeed, f.ManifestOut = f.ManifestOut, f.TargetOutput, ""
-	handled, err := f.ProcessArtifacts()
+	handled, err := f.ProcessArtifacts(t.Context())
 	if !handled || err != nil {
 		t.Fatalf("ProcessArtifacts verify: handled=%t err=%v", handled, err)
 	}
@@ -276,7 +299,8 @@ func TestSignedPairRejectsAliasedParents(t *testing.T) {
 	ops := pairOps{rename: (*os.Root).Rename, syncDir: fsio.SyncParent, syncFile: (*os.File).Sync}
 	for _, name := range []string{"feed", "FEED"} {
 		f.ManifestOut = filepath.Join(link, name)
-		if err := ops.publishPair(f, nil, []byte(firstFeed), []byte("manifest")); !errors.Is(err, ErrInvalidStartup) {
+		err := ops.publishPair(t.Context(), f, nil, []byte(firstFeed), []byte("manifest"))
+		if !errors.Is(err, ErrInvalidStartup) {
 			t.Fatalf("accepted aliased targets: %v", err)
 		}
 	}
@@ -322,7 +346,7 @@ func TestSignedPairRejectsRedirectedParent(t *testing.T) {
 
 				return os.ErrInvalid
 			}}
-			err := ops.publishPair(f, nil, []byte(firstFeed), []byte("manifest"))
+			err := ops.publishPair(t.Context(), f, nil, []byte(firstFeed), []byte("manifest"))
 			if !errors.Is(err, ErrInvalidStartup) || !strings.Contains(err.Error(), "--"+artifact) {
 				t.Fatalf("pinned directory conflict: %v", err)
 			}
@@ -359,7 +383,7 @@ func TestSignedPairRejectsSwitchDuringSigning(t *testing.T) {
 		t.Fatal(err)
 	}
 	ops := pairOps{rename: (*os.Root).Rename, syncDir: fsio.SyncParent, syncFile: (*os.File).Sync}
-	err = ops.publishPair(f, before, []byte(firstFeed), []byte("manifest"))
+	err = ops.publishPair(t.Context(), f, before, []byte(firstFeed), []byte("manifest"))
 	if !errors.Is(err, ErrInvalidStartup) || !strings.Contains(err.Error(), "changed during signing") {
 		t.Fatalf("accepted redirected directory: %v", err)
 	}
@@ -375,7 +399,8 @@ func TestSignedPairRejectsHardLinkedKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	ops := pairOps{rename: (*os.Root).Rename, syncDir: fsio.SyncParent, syncFile: (*os.File).Sync}
-	if err := ops.publishPair(f, nil, []byte(firstFeed), []byte("manifest")); !errors.Is(err, ErrInvalidStartup) {
+	err := ops.publishPair(t.Context(), f, nil, []byte(firstFeed), []byte("manifest"))
+	if !errors.Is(err, ErrInvalidStartup) {
 		t.Fatalf("hard-linked key: %v", err)
 	}
 	assertMissing(t, f.TargetOutput)
@@ -486,7 +511,8 @@ func TestSignedPairRejectsUnicodeInSharedDirectory(t *testing.T) {
 		if err := f.WriteSignedOutput(t.Context(), firstFeed); !errors.Is(err, ErrInvalidStartup) {
 			t.Fatalf("accepted Unicode output: %v", err)
 		}
-		if err := ops.publishPair(f, nil, []byte(firstFeed), []byte("manifest")); !errors.Is(err, ErrInvalidStartup) {
+		err := ops.publishPair(t.Context(), f, nil, []byte(firstFeed), []byte("manifest"))
+		if !errors.Is(err, ErrInvalidStartup) {
 			t.Fatalf("accepted Unicode output in pinned directory: %v", err)
 		}
 	}
@@ -513,7 +539,7 @@ func TestSignedPairRollsBackPublishedAlias(t *testing.T) {
 	if err = ops.stagePair(&feed, &signed, []byte(secondFeed), []byte("manifest")); err != nil {
 		t.Fatal(err)
 	}
-	err = ops.commitPair(&feed, &signed, "previous")
+	err = ops.commitPair(t.Context(), &feed, &signed, "previous")
 	if !errors.Is(err, ErrInvalidStartup) || errors.Is(err, errFeedRollback) {
 		t.Fatalf("expected collision and successful rollback: %v", err)
 	}
@@ -669,24 +695,111 @@ func TestSignedPairPinsParentsDuringRollback(t *testing.T) {
 	}
 }
 
+func TestSignedPairRollsBackReplacedPublication(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ target, stage, change string }{
+		{"feed", "feed", "swap"},
+		{"manifest", "manifest", "swap"},
+		{"feed", "manifest", "swap"},
+		{"feed", "manifest", "overwrite"},
+		{"feed", "sync", "truncate"},
+		{"feed", "sync", "overwrite"},
+		{"manifest", "sync", "truncate"},
+		{"manifest", "sync", "overwrite"},
+	} {
+		t.Run(tc.target+"/"+tc.stage+"/"+tc.change, func(t *testing.T) {
+			t.Parallel()
+			f := signedPairFlags(t)
+			if err := f.WriteSignedOutput(t.Context(), firstFeed); err != nil {
+				t.Fatal(err)
+			}
+			before := map[string][]byte{
+				f.TargetOutput: pairBytes(t, f.TargetOutput),
+				f.ManifestOut:  pairBytes(t, f.ManifestOut),
+			}
+			target := f.TargetOutput
+			if tc.target == "manifest" {
+				target = f.ManifestOut
+			}
+			changed := false
+			ops := defaultPairOps()
+			ops.rename = func(dir *os.Root, src, dst string) error {
+				if err := dir.Rename(src, dst); err != nil {
+					return err
+				}
+				if !strings.HasPrefix(src, ".georoute-tmp-") {
+					return nil
+				}
+				if tc.stage == "feed" && dst == "manifest" {
+					t.Fatal("manifest published after feed replacement")
+				}
+				if dst != tc.stage {
+					return nil
+				}
+				changed = true
+
+				return changePublishedFile(t, target, tc.change)
+			}
+			ops.syncDir = func(dir *os.Root) error {
+				if err := fsio.SyncParent(dir); err != nil {
+					return err
+				}
+				if tc.stage == "sync" && !changed && filepath.Clean(dir.Name()) == filepath.Dir(f.ManifestOut) {
+					changed = true
+
+					return changePublishedFile(t, target, tc.change)
+				}
+
+				return nil
+			}
+			err := f.writeSignedOutput(t.Context(), secondFeed, ops)
+			if !changed || !errors.Is(err, fsio.ErrArtifact) || errors.Is(err, errFeedRollback) {
+				t.Fatalf("expected publication failure and successful rollback: %v", err)
+			}
+			assertStagingUnchanged(t, before)
+			verifyPairCLI(t, f, 0)
+		})
+	}
+}
+
+func changePublishedFile(t *testing.T, path, change string) error {
+	t.Helper()
+	switch change {
+	case "swap":
+		writeBreakerFixture(t, path+".other", "replacement")
+
+		return os.Rename(path+".other", path)
+	case "truncate":
+		return os.Truncate(path, 0)
+	case "overwrite":
+		file, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		_, err = file.WriteAt([]byte{0}, 0)
+
+		return errors.Join(err, file.Close())
+	case "mode":
+		return os.Chmod(path, fsio.DefaultConfigMode)
+	default:
+		return os.ErrInvalid
+	}
+}
+
 func TestSignedPairCleanupFailure(t *testing.T) {
 	t.Parallel()
 	f := signedPairFlags(t)
 	if err := f.WriteSignedOutput(t.Context(), firstFeed); err != nil {
 		t.Fatal(err)
 	}
+	var foreign string
 	rename := func(dir *os.Root, src, dst string) error {
 		if dst != "manifest" {
 			return dir.Rename(src, dst)
 		}
-		// A nonempty directory makes removal fail even when running as root.
-		if err := dir.Remove(src); err != nil {
-			t.Fatal(err)
-		}
-		if err := dir.Mkdir(src, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := dir.WriteFile(filepath.Join(src, "child"), nil, fsio.SecretFileMode); err != nil {
+		foreign = filepath.Join(dir.Name(), src)
+		writeBreakerFixture(t, foreign+".other", "replacement")
+		if err := dir.Rename(src+".other", src); err != nil {
 			t.Fatal(err)
 		}
 
@@ -694,8 +807,11 @@ func TestSignedPairCleanupFailure(t *testing.T) {
 	}
 	ops := pairOps{rename: rename, syncDir: fsio.SyncParent, syncFile: (*os.File).Sync}
 	err := f.writeSignedOutput(t.Context(), secondFeed, ops)
-	if !errors.Is(err, os.ErrPermission) || !errors.Is(err, syscall.ENOTEMPTY) {
+	if !errors.Is(err, os.ErrPermission) || !errors.Is(err, fsio.ErrArtifact) {
 		t.Fatalf("expected publication and cleanup errors: %v", err)
+	}
+	if string(pairBytes(t, foreign)) != "replacement" {
+		t.Fatal("cleanup deleted or changed the replacement")
 	}
 	verifyPairCLI(t, f, 0)
 }
@@ -786,6 +902,7 @@ func TestSignedPairLeavesReusedStagingNames(t *testing.T) {
 func TestSignedPairSnapshotFailsBeforePublication(t *testing.T) {
 	t.Parallel()
 	f := signedPairFlags(t)
+	f.ManifestOut = filepath.Join(filepath.Dir(f.TargetOutput), "manifest")
 	if err := f.WriteSignedOutput(t.Context(), firstFeed); err != nil {
 		t.Fatal(err)
 	}
@@ -794,18 +911,32 @@ func TestSignedPairSnapshotFailsBeforePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer fsio.CloseQuietly(dir)
-	staged, err := fsio.StageFile(dir, base, []byte(secondFeed), (*os.File).Sync)
-	if err != nil {
+	feed := &pairFile{dir: dir, base: base}
+	signed := &pairFile{dir: dir, base: "manifest"}
+	ops := defaultPairOps()
+	if err = ops.stagePair(feed, signed, []byte(secondFeed), []byte("manifest")); err != nil {
 		t.Fatal(err)
 	}
-	collision := filepath.Join(dir.Name(), ".georoute-prev-occupied")
+	const previous = ".georoute-prev-occupied"
+	collision := filepath.Join(dir.Name(), previous+"-manifest")
 	if writeErr := os.WriteFile(collision, []byte("occupied"), fsio.SecretFileMode); writeErr != nil {
 		t.Fatal(writeErr)
 	}
-	feed := &pairFile{dir: dir, base: base, staged: staged}
-	ops := pairOps{rename: (*os.Root).Rename, syncDir: fsio.SyncParent, syncFile: (*os.File).Sync}
-	if commitErr := ops.commitPair(feed, &pairFile{}, filepath.Base(collision)); !errors.Is(commitErr, os.ErrExist) {
-		t.Fatalf("snapshot collision: %v", commitErr)
+	for _, name := range []string{filepath.Base(collision), previous} {
+		if commitErr := ops.commitPair(t.Context(), feed, signed, name); !errors.Is(commitErr, os.ErrExist) {
+			t.Fatalf("snapshot collision for %s: %v", name, commitErr)
+		}
+		assertMissing(t, filepath.Join(dir.Name(), previous))
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err = ops.commitPair(ctx, feed, signed, "canceled"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("commit with canceled context: %v", err)
+	}
+	assertMissing(t, filepath.Join(dir.Name(), "canceled"))
+	assertMissing(t, filepath.Join(dir.Name(), "canceled-manifest"))
+	if feed.staged == "" || signed.staged == "" {
+		t.Fatal("published a staged file after cancellation")
 	}
 	if string(pairBytes(t, collision)) != "occupied" || string(pairBytes(t, f.TargetOutput)) != firstFeed+"\n" {
 		t.Fatal("snapshot collision overwrote an existing file")

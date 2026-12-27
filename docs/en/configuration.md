@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-26"
+last_reviewed: "2026-12-27"
 status: "active"
 ---
 
@@ -11,7 +11,7 @@ This reference documents every command-line flag, `GEOROUTE_*` environment varia
 ## Precedence rules
 
 1. Each explicit CLI flag (`--<flag>=<value>`) overrides its own environment variable.
-2. Unvisited flags fall back to `GEOROUTE_<FLAG_NAME>` (hyphens replaced with underscores, uppercase). Empty environment variables (`""`) are ignored so systemd `EnvironmentFile` templates never overwrite defaults.
+2. Unvisited flags fall back to `GEOROUTE_<FLAG_NAME>` (hyphens replaced with underscores, uppercase). GeoRoute ignores empty values except for `GEOROUTE_CIRCUIT_BREAKER` and `GEOROUTE_CIRCUIT_BREAKER_*`.
 3. Unset country-dependent parameters derive automatically from `--country` (`<CC>` uppercase, `<cc>` lowercase).
 
 `--mode` and `--target-mode` name the same setting. GeoRoute resolves each name against its own variable,
@@ -174,6 +174,26 @@ With `--enable-pprof`, specify an address in `127.0.0.0/8`, `[::1]` or the liter
 GeoRoute binds `localhost` to `127.0.0.1` without DNS. It rejects empty addresses, wildcards and other names.
 Invalid combinations exit with code `2` before the first cycle.
 
+## Circuit breaker
+
+| Flag | Environment variable | Default | Purpose |
+|---|---|---|---|
+| `--circuit-breaker` | `GEOROUTE_CIRCUIT_BREAKER` | `false` | Enable the guard for the selected target. |
+| `--circuit-breaker-state-dir` | `GEOROUTE_CIRCUIT_BREAKER_STATE_DIR` | `/var/lib/georoute/circuit-breaker` | Directory with one baseline file per key. |
+| `--circuit-breaker-max-drop-ratio` | `GEOROUTE_CIRCUIT_BREAKER_MAX_DROP_RATIO` | `1/10` | Largest allowed share of removed addresses, within `[0, 1]`. |
+| `--circuit-breaker-max-churn-ratio` | `GEOROUTE_CIRCUIT_BREAKER_MAX_CHURN_RATIO` | `""` | Largest allowed share of changed addresses. Empty disables this limit. |
+| `--circuit-breaker-max-baseline-age` | `GEOROUTE_CIRCUIT_BREAKER_MAX_BASELINE_AGE` | `0` | Largest allowed baseline age. `0` disables this limit. |
+| `--circuit-breaker-cold-start` | `GEOROUTE_CIRCUIT_BREAKER_COLD_START` | `fail` | Behavior without a baseline: `seed` or `fail`. |
+| `--circuit-breaker-override` | `GEOROUTE_CIRCUIT_BREAKER_OVERRIDE` | `false` | Commit a tripped candidate and keep the trip reason in logs and metrics. |
+
+Set the subordinate options only when the breaker is enabled. Use exact `num/den` ratios.
+An empty churn ratio disables that limit. The state directory must be private (`0700`).
+Keep artifacts and keys outside it. Neither cache directory may contain it or be nested inside it.
+Use `--circuit-breaker-override` only with `--refresh-interval=0`. Invalid combinations exit with code `2`.
+The `--force` flag affects only FRR reloads.
+
+See [baseline creation and recovery](circuit-breaker.md) and [decision logs and metrics](observability.md).
+
 ## Target adapters, GoBGP manifests, diffing, and IOS XE flags
 
 | Flag | Default | Supported target / mode | Purpose |
@@ -247,6 +267,7 @@ With `--http-addr`, the daemon serves `/live`, `/ready` and the following Promet
 - `georoute_runs_total{country, result}` (`success` | `error`)
 - `georoute_provider_cache_stale_total{provider}` — verified stale snapshots served, excluding successful revalidations
 - `georoute_fetches_total{country, source, result}` (`fresh` | `cache` | `ipintel`)
+- `georoute_circuit_breaker_trips_total{country, target, family, policy, reason}`
 - `georoute_nft_applies_total{country, result}`
 - `georoute_frr_reloads_total{country, result}` (`success` | `error` | `rolled_back`)
 - `georoute_skipped_overlap_total{country}` and `georoute_degraded_sources_total{country, source, reason}`

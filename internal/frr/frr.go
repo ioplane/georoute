@@ -67,6 +67,7 @@ var (
 
 // Config holds FRR and nftables target execution parameters for one country cycle.
 type Config struct {
+	BeforeApply   func() error
 	ConfPath      string
 	ReloadMode    string
 	VtyshBinary   string
@@ -271,6 +272,11 @@ func (tx *transaction) applyLocked(
 		return err
 	}
 	changed := cfg.Force || before.config != after.config
+	if cfg.BeforeApply != nil {
+		if err = cfg.BeforeApply(); err != nil {
+			return fmt.Errorf("before FRR apply: %w", err)
+		}
+	}
 	if !changed && !cfg.UpdateNft {
 		logger.Info("frr.conf unchanged — skipping reload")
 

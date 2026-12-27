@@ -34,8 +34,21 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if filepath.Base(os.Args[0]) == "test-vtysh" {
+	switch filepath.Base(os.Args[0]) {
+	case "test-vtysh-conflict":
+		if len(os.Args) == 3 && os.Args[1] == "-c" {
+			if err := os.Truncate(os.Args[0]+".baseline", 0); err != nil {
+				os.Exit(2)
+			}
+		}
 		os.Exit(testVtysh(os.Args))
+	case "test-vtysh":
+		os.Exit(testVtysh(os.Args))
+	case "test-nft":
+		if err := os.WriteFile(os.Args[0]+".called", []byte("nft"), 0o600); err != nil {
+			os.Exit(2)
+		}
+		os.Exit(1)
 	}
 	// CLI tests use the system roots, so trust only the shared httptest certificate.
 	srv := httptest.NewTLSServer(http.NotFoundHandler())
@@ -577,7 +590,7 @@ func TestHealthServerFailureCancelsCycles(t *testing.T) {
 		<-cycleCtx.Done()
 		drained.Store(true)
 	}
-	err = runCycles(runCtx, stop, f.RefreshInterval, work, discardLogger(), hs)
+	err = runCycles(runCtx, stop, f.RefreshInterval, work, discardLogger(), hs, hs.Metrics())
 	if !errors.Is(err, syscall.EADDRINUSE) || !errors.Is(runCtx.Err(), context.Canceled) || !drained.Load() {
 		t.Fatalf("Start: err=%v, context=%v, drained=%v", err, runCtx.Err(), drained.Load())
 	}
@@ -597,7 +610,7 @@ func TestHealthServerNormalCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	work := func(context.Context) { stop() }
-	if err = runCycles(ctx, stop, f.RefreshInterval, work, discardLogger(), hs); err != nil {
+	if err = runCycles(ctx, stop, f.RefreshInterval, work, discardLogger(), hs, hs.Metrics()); err != nil {
 		t.Fatal(err)
 	}
 	if !errors.Is(ctx.Err(), context.Canceled) {
@@ -610,7 +623,7 @@ func TestCanceledCycleSkipsMarker(t *testing.T) {
 	f := Flags{LastSuccessFile: filepath.Join(t.TempDir(), "last-success")}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := finishCycle(ctx, f, nil); !errors.Is(err, context.Canceled) {
+	if err := finishCycle(ctx, f, nil, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("finish canceled cycle: %v", err)
 	}
 	assertMissing(t, f.LastSuccessFile)
@@ -726,7 +739,9 @@ func TestLastSuccessWriteFailure(t *testing.T) {
 	}
 	var lastRunOK atomic.Bool
 	lastRunOK.Store(true)
-	work := buildCycleWork(f, "test", logger, hs, &lastRunOK, func() { t.Error("unexpected rollback failure") })
+	work := buildCycleWork(f, "test", logger, hs, hs.Metrics(), &lastRunOK, func() {
+		t.Error("unexpected rollback failure")
+	})
 	work(t.Context())
 	if lastRunOK.Load() {
 		t.Fatal("failed marker write counted as success")
@@ -855,7 +870,7 @@ func TestGoBGPFeedTargetAndPipeline(t *testing.T) {
 		if i == 2 {
 			ps = feedPrefixes(t, "::2/128")
 		}
-		err := runTarget(t.Context(), f, discardLogger(), ps)
+		err := runTarget(t.Context(), f, discardLogger(), nil, targetCovers{v4: ps})
 		if (i == 2 && !errors.Is(err, cover.ErrEmptyCover)) || (i != 2 && err != nil) {
 			t.Fatalf("run %d: %v", i, err)
 		}
@@ -892,7 +907,7 @@ func TestGoBGPFeedTargetAndPipeline(t *testing.T) {
 	if err := fs.Parse([]string{"--gobgp-family="}); err != nil {
 		t.Fatal(err)
 	}
-	if handled, code := explicitEmpty.HandleArtifacts(fs); !handled || code != 1 {
+	if handled, code := explicitEmpty.HandleArtifacts(t.Context(), fs); !handled || code != 1 {
 		t.Fatalf("explicit empty --gobgp-family: handled=%t code=%d, want true/1", handled, code)
 	}
 }
@@ -994,7 +1009,9 @@ func TestRunTargetModeGuards(t *testing.T) {
 		TargetMode:   TargetModeApply,
 		TargetOutput: TargetOutputStdout,
 	}
-	if err := runTarget(t.Context(), fileFlags, discardLogger(), feedPrefixes(t, testPrefix1)); !errors.Is(err, ErrUnsupportedTargetMode) {
+	covers := targetCovers{v4: feedPrefixes(t, testPrefix1)}
+	err := runTarget(t.Context(), fileFlags, discardLogger(), nil, covers)
+	if !errors.Is(err, ErrUnsupportedTargetMode) {
 		t.Fatalf("runTarget(file, apply) = %v, want ErrUnsupportedTargetMode", err)
 	}
 
@@ -1006,7 +1023,8 @@ func TestRunTargetModeGuards(t *testing.T) {
 		IOSXERouteMap:         iosxeRUDefaultRouteMap,
 		IOSXEApplyMaxPrefixes: 1,
 	}
-	err := runTarget(t.Context(), iosFlags, discardLogger(), feedPrefixes(t, testPrefix1+" "+testPrefix2))
+	covers.v4 = feedPrefixes(t, testPrefix1+" "+testPrefix2)
+	err = runTarget(t.Context(), iosFlags, discardLogger(), nil, covers)
 	if !errors.Is(err, iosxe.ErrApplyPrefixLimit) {
 		t.Fatalf("runTarget(iosxe, prefix limit) = %v, want ErrApplyPrefixLimit", err)
 	}

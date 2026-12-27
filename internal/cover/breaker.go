@@ -176,6 +176,12 @@ func (c BreakerThresholds) Validate() error {
 	if err := c.Key.Validate(); err != nil {
 		return err
 	}
+
+	return c.ValidateLimits()
+}
+
+// ValidateLimits checks the breaker settings independently of the publication key.
+func (c BreakerThresholds) ValidateLimits() error {
 	if c.MaxDropRatio == nil {
 		return fmt.Errorf("%w: max drop ratio is required", ErrInvalidBreakerThresholds)
 	}
@@ -209,7 +215,7 @@ func (c BreakerThresholds) isStale(recordedAt, now time.Time) bool {
 
 func (c BreakerThresholds) tripReason(prev *BreakerBaseline, d BreakerDecision, now time.Time) BreakerReason {
 	switch {
-	case len(d.Cover) == 0:
+	case d.Changes.NextAddrCount.Sign() == 0:
 		return ReasonEmptyNext
 	case prev == nil && c.ColdStart == BreakerColdStartFail:
 		return ReasonColdStart
@@ -464,19 +470,28 @@ func EvaluateBreaker(
 		return rejectBreaker(cfg.Key, err)
 	}
 
+	return cfg.decide(prev, candidate, changes, now), nil
+}
+
+func (c BreakerThresholds) decide(
+	prev *BreakerBaseline,
+	candidate []netip.Prefix,
+	changes Changes,
+	now time.Time,
+) BreakerDecision {
 	d := BreakerDecision{
 		ChurnRatio: churnRatio(changes),
-		Key:        cfg.Key,
+		Key:        c.Key,
 		Cover:      candidate,
 		Changes:    changes,
 		ColdStart:  prev == nil,
 	}
-	d.TripReason = cfg.tripReason(prev, d, now)
+	d.TripReason = c.tripReason(prev, d, now)
 	tripped := d.TripReason != ReasonNone
-	d.Overridden = tripped && cfg.Override
+	d.Overridden = tripped && c.Override
 	d.Allowed = !tripped || d.Overridden
 
-	return d, nil
+	return d
 }
 
 // BreakerReasonForError maps an EvaluateBreaker or ParseBaseline error to a metric reason.

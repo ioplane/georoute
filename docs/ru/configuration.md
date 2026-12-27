@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-26"
+last_reviewed: "2026-12-27"
 status: "active"
 ---
 
@@ -11,7 +11,7 @@ status: "active"
 ## Приоритет параметров
 
 1. Каждый явный флаг CLI (`--<flag>=<value>`) имеет приоритет над своей переменной окружения.
-2. Для неуказанных флагов читаются переменные `GEOROUTE_<FLAG_NAME>` (дефисы заменяются на подчёркивания, верхний регистр). Пустые значения (`""`) игнорируются, поэтому шаблоны systemd `EnvironmentFile` не затирают встроенные значения по умолчанию.
+2. Для неуказанных флагов читаются переменные `GEOROUTE_<FLAG_NAME>` (дефисы заменяются на подчёркивания, верхний регистр). GeoRoute игнорирует пустые значения, кроме `GEOROUTE_CIRCUIT_BREAKER` и `GEOROUTE_CIRCUIT_BREAKER_*`.
 3. Зависящие от страны имена выводятся автоматически из `--country` (`<CC>` в верхнем регистре, `<cc>` в нижнем).
 
 `--mode` и `--target-mode` задают один режим. Для каждого имени GeoRoute учитывает свою переменную
@@ -176,6 +176,26 @@ GeoRoute заменяет `localhost` на `127.0.0.1` без DNS.
 Пустой адрес, привязка ко всем интерфейсам и другие имена запрещены.
 При неверном сочетании флагов процесс завершается с кодом `2` до первого цикла.
 
+## Circuit breaker
+
+| Флаг | Переменная окружения | По умолчанию | Назначение |
+|---|---|---|---|
+| `--circuit-breaker` | `GEOROUTE_CIRCUIT_BREAKER` | `false` | Включает защиту для выбранной цели. |
+| `--circuit-breaker-state-dir` | `GEOROUTE_CIRCUIT_BREAKER_STATE_DIR` | `/var/lib/georoute/circuit-breaker` | Каталог, где хранится один файл baseline на ключ. |
+| `--circuit-breaker-max-drop-ratio` | `GEOROUTE_CIRCUIT_BREAKER_MAX_DROP_RATIO` | `1/10` | Наибольшая допустимая доля удалённых адресов в пределах `[0, 1]`. |
+| `--circuit-breaker-max-churn-ratio` | `GEOROUTE_CIRCUIT_BREAKER_MAX_CHURN_RATIO` | `""` | Наибольшая допустимая доля изменённых адресов. Пустое значение отключает предел. |
+| `--circuit-breaker-max-baseline-age` | `GEOROUTE_CIRCUIT_BREAKER_MAX_BASELINE_AGE` | `0` | Наибольший допустимый возраст baseline. Значение `0` отключает предел. |
+| `--circuit-breaker-cold-start` | `GEOROUTE_CIRCUIT_BREAKER_COLD_START` | `fail` | Поведение без baseline: `seed` или `fail`. |
+| `--circuit-breaker-override` | `GEOROUTE_CIRCUIT_BREAKER_OVERRIDE` | `false` | Фиксирует заблокированного кандидата и сохраняет причину в логах и метриках. |
+
+Задавайте зависимые параметры только при включённой защите. Указывайте точные доли `num/den`.
+Пустая доля изменений отключает этот предел. Задайте каталогу состояния права `0700`.
+Храните артефакты и ключи вне этого каталога. Каталоги кэша и состояния не должны совпадать или содержать друг друга.
+Используйте `--circuit-breaker-override` только с `--refresh-interval=0`. При несовместимых настройках программа возвращает код `2`.
+Флаг `--force` влияет только на повторное применение конфигурации FRR.
+
+См. [создание и восстановление baseline](circuit-breaker.md) и [логи решений и метрики](observability.md).
+
 ## Целевые адаптеры, манифесты GoBGP, сравнение CIDR и Cisco IOS XE
 
 | Флаг | По умолчанию | Целевой режим | Назначение |
@@ -253,6 +273,7 @@ GeoRoute удаляет устаревшие маршруты с этим име
 - `georoute_runs_total{country, result}` (`success` | `error`)
 - `georoute_provider_cache_stale_total{provider}` — число выданных просроченных снимков без учёта успешных повторных проверок
 - `georoute_fetches_total{country, source, result}` (`fresh` | `cache` | `ipintel`)
+- `georoute_circuit_breaker_trips_total{country, target, family, policy, reason}`
 - `georoute_nft_applies_total{country, result}`
 - `georoute_frr_reloads_total{country, result}` (`success` | `error` | `rolled_back`)
 - `georoute_skipped_overlap_total{country}` и `georoute_degraded_sources_total{country, source, reason}`

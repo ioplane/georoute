@@ -5,12 +5,15 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math/big"
 	"net"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/ioplane/georoute/internal/bgptools"
+	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/frr"
 	"github.com/ioplane/georoute/internal/gobgp"
 	"github.com/ioplane/georoute/internal/iosxe"
@@ -133,6 +136,18 @@ type MultiSourceFlags struct {
 	AllowInsecureLoopback     bool
 }
 
+// BreakerFlags holds the opt-in circuit breaker configuration.
+type BreakerFlags struct {
+	checkedDir     *atomic.Pointer[breakerDir]
+	MaxDropRatio   *big.Rat
+	MaxChurnRatio  *big.Rat
+	StateDir       string
+	ColdStart      string
+	MaxBaselineAge time.Duration
+	Enabled        bool
+	Override       bool
+}
+
 // Flags holds the full parsed CLI and environment configuration for georoute.
 type Flags struct {
 	ArtifactFlags
@@ -184,6 +199,7 @@ type Flags struct {
 	IOSXESSHKeyFile         string
 	IOSXEKnownHostsFile     string
 	IOSXEVRFLeakRouteMap    string
+	Breaker                 BreakerFlags
 	Multi                   MultiSourceFlags
 	RunTimeout              time.Duration
 	CacheMaxAge             time.Duration
@@ -227,7 +243,7 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 	fs.DurationVar(&flags.RunTimeout, "run-timeout", DefaultRunTimeout, "per-cycle execution time budget")
 	fs.StringVar(&flags.BGPToolsASNs, "bgptools-asns", "", "comma-separated numeric origin ASNs")
 	fs.StringVar(&flags.BGPToolsAgent, "bgptools-user-agent", "", "contact User-Agent for bgp.tools")
-	fs.StringVar(&flags.BGPToolsCache, "bgptools-cache-dir", "", "dedicated bgp.tools cache directory")
+	fs.StringVar(&flags.BGPToolsCache, bgpToolsCacheFlag, "", "dedicated bgp.tools cache directory")
 	fs.StringVar(&flags.BGPToolsOutput, "bgptools-output", "", "candidate extras file")
 	fs.BoolVar(&flags.BGPToolsMerge, "bgptools-merge", false, "include candidates in routing")
 	fs.BoolVar(&flags.ReloadOK, "reload", true, "run frr-reload on change")
@@ -276,11 +292,86 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 	fs.StringVar(&flags.FRRReloadScript, "frr-reload-script", "", "path to frr-reload.py")
 	fs.StringVar(&flags.NftBinary, "nft-binary", "", "path to nft binary (default /usr/sbin/nft)")
 	fs.StringVar(&flags.Target, "target", "", "prefix-loader target: frr|file|iosxe|gobgp-feed (default frr)")
+	flags.Breaker.register(fs)
 	RegisterFeedFlags(fs, flags)
 	fs.StringVar(&flags.TargetOutput, "target-output", "", "output path; '-' writes to stdout without --manifest-out")
 	registerIOSXEFlags(fs, flags)
 	fs.DurationVar(&flags.RefreshInterval, "refresh-interval", 0,
 		"when >0, re-run the work pipeline on an internal ticker (daemon mode); 0 runs once")
+}
+
+const (
+	breakerDirFlag    = "circuit-breaker-state-dir"
+	bgpToolsCacheFlag = "bgptools-cache-dir"
+)
+
+func (b *BreakerFlags) register(fs *flag.FlagSet) {
+	fs.BoolVar(&b.Enabled, "circuit-breaker", false, "check target covers against committed baselines")
+	fs.StringVar(&b.StateDir, breakerDirFlag, "/var/lib/georoute/circuit-breaker", "private baseline directory")
+	b.MaxDropRatio = big.NewRat(1, 10)
+	fs.Func("circuit-breaker-max-drop-ratio", "maximum removed address fraction (num/den, default 1/10)",
+		func(raw string) error { return parseBreakerRatio(raw, &b.MaxDropRatio) })
+	fs.Func("circuit-breaker-max-churn-ratio", "maximum changed address fraction (num/den, empty disables)",
+		func(raw string) error {
+			if raw == "" {
+				b.MaxChurnRatio = nil
+
+				return nil
+			}
+
+			return parseBreakerRatio(raw, &b.MaxChurnRatio)
+		})
+	fs.DurationVar(&b.MaxBaselineAge, "circuit-breaker-max-baseline-age", 0, "maximum baseline age (0 disables)")
+	fs.StringVar(&b.ColdStart, "circuit-breaker-cold-start", string(cover.BreakerColdStartFail),
+		"missing baseline policy: fail or seed")
+	fs.BoolVar(&b.Override, "circuit-breaker-override", false, "allow overridable trips for one run")
+}
+
+func parseBreakerRatio(raw string, dst **big.Rat) error {
+	if !fractionPattern.MatchString(raw) {
+		return fmt.Errorf("%w: expected num/den", ErrInvalidStartup)
+	}
+	ratio, ok := new(big.Rat).SetString(raw)
+	if !ok {
+		return fmt.Errorf("%w: invalid fraction", ErrInvalidStartup)
+	}
+	*dst = ratio
+
+	return nil
+}
+
+func (f *Flags) breakerThresholds() cover.BreakerThresholds {
+	return cover.BreakerThresholds{
+		Key: cover.BreakerKey{
+			Country:  strings.ToUpper(f.Country),
+			Target:   f.Target,
+			Instance: cover.DefaultBreakerInstance,
+			Family:   cover.FamilyIPv4,
+			Policy:   cover.BreakerPolicyAggregate,
+		},
+		MaxDropRatio:   f.Breaker.MaxDropRatio,
+		MaxChurnRatio:  f.Breaker.MaxChurnRatio,
+		MaxBaselineAge: f.Breaker.MaxBaselineAge,
+		ColdStart:      cover.BreakerMode(f.Breaker.ColdStart),
+		Override:       f.Breaker.Override,
+	}
+}
+
+func (f *Flags) validateBreaker() error {
+	if !f.Breaker.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(f.Breaker.StateDir) == "" {
+		return fmt.Errorf("%w: empty --%s", ErrInvalidStartup, breakerDirFlag)
+	}
+	if f.Breaker.Override && f.RefreshInterval > 0 {
+		return fmt.Errorf("%w: --circuit-breaker-override requires a oneshot run", ErrInvalidStartup)
+	}
+	if err := f.breakerThresholds().ValidateLimits(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
+	}
+
+	return nil
 }
 
 // RegisterFeedFlags binds GoBGP feed and offline artifact flags onto fs.
@@ -614,7 +705,7 @@ func ValidateStartup(f Flags) error {
 		return err
 	}
 
-	return validateStartup(f, nil)
+	return validateStartup(&f, nil)
 }
 
 func validateHTTPFlags(ctx context.Context, f Flags) error {
@@ -659,24 +750,23 @@ func validateDaemonMode(f Flags) error {
 	return nil
 }
 
-func validateStartup(f Flags, fs *flag.FlagSet) error {
+func validateStartup(f *Flags, fs *flag.FlagSet) error {
 	if err := ValidateCountry(f.Country); err != nil {
 		return err
 	}
-	if err := validateSourceFlags(f, fs); err != nil {
+	if err := validateSourceFlags(*f, fs); err != nil {
 		return err
 	}
-	if err := validateTimingAndReloadFlags(f); err != nil {
-		return err
-	}
-
-	eff := f
-	eff.ApplyDefaults()
-	if err := eff.CheckArtifactPaths(); err != nil {
+	if err := validateTimingAndReloadFlags(*f); err != nil {
 		return err
 	}
 
-	return validateEffectiveTargetFlags(eff)
+	f.ApplyDefaults()
+	if err := f.CheckArtifactPaths(); err != nil {
+		return err
+	}
+
+	return validateEffectiveTargetFlags(*f)
 }
 
 func validateSourceFlags(f Flags, fs *flag.FlagSet) error {

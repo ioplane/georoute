@@ -66,6 +66,8 @@ var (
 
 // Config holds Cisco IOS XE rendering and SSH apply options.
 type Config struct {
+	Exchange           SSHExchange
+	BeforeApply        func() error
 	TargetMode         string
 	PrefixList         string
 	RouteMap           string

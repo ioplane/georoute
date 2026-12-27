@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"strings"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -34,6 +35,7 @@ type Metrics struct {
 	skippedOverlapTotal  *prometheus.CounterVec
 	degradedSourcesTotal *prometheus.CounterVec
 	providerCacheStale   *prometheus.CounterVec
+	breakerTripsTotal    *prometheus.CounterVec
 
 	prefixesCount   *prometheus.GaugeVec
 	lastSuccessUnix *prometheus.GaugeVec
@@ -50,7 +52,7 @@ type Metrics struct {
 // NewMetrics constructs all collectors and registers them with reg.
 func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 	m := &Metrics{
-		country: country,
+		country: strings.ToLower(country),
 		runsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: metricRunsTotal,
 			Help: "Number of full georoute runs by result.",
@@ -79,6 +81,10 @@ func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 			Name: "georoute_provider_cache_stale_total",
 			Help: "Verified stale snapshots served after transient source failures.",
 		}, []string{"provider"}),
+		breakerTripsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "georoute_circuit_breaker_trips_total",
+			Help: "Circuit breaker trips by target, family, policy and reason, including overrides.",
+		}, []string{metricLabelCountry, "target", metricLabelFamily, "policy", metricLabelReason}),
 		prefixesCount: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "georoute_prefixes",
 			Help: "Number of prefixes in the last aggregated set by family and source.",
@@ -93,17 +99,20 @@ func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 		}, []string{metricLabelCountry}),
 	}
 	m.initDurationHistograms()
+	m.register(reg)
 
+	return m
+}
+
+func (m *Metrics) register(reg prometheus.Registerer) {
 	for _, c := range []prometheus.Collector{
 		m.runsTotal, m.fetchesTotal, m.nftAppliesTotal, m.frrReloadsTotal,
-		m.skippedOverlapTotal, m.degradedSourcesTotal, m.providerCacheStale,
+		m.skippedOverlapTotal, m.degradedSourcesTotal, m.providerCacheStale, m.breakerTripsTotal,
 		m.prefixesCount, m.lastSuccessUnix, m.cacheAge,
 		m.runDuration, m.fetchDuration, m.nftApplyDuration, m.frrReloadDuration,
 	} {
 		reg.MustRegister(c)
 	}
-
-	return m
 }
 
 func (m *Metrics) initDurationHistograms() {
@@ -161,6 +170,15 @@ func (m *Metrics) IncSkippedOverlap() {
 // IncDegradedSource increments the degraded optional-enrichment counter.
 func (m *Metrics) IncDegradedSource(source, reason string) {
 	m.degradedSourcesTotal.WithLabelValues(m.country, source, reason).Inc()
+}
+
+// IncBreakerTrip counts a blocked or overridden key once per cycle.
+func (m *Metrics) IncBreakerTrip(target, family, policy, reason string) {
+	switch reason {
+	case "cold_start", "empty_next", "stale_baseline", "drop_ratio_exceeded", "churn_ratio_exceeded",
+		"corrupt_baseline", "family_mismatch":
+		m.breakerTripsTotal.WithLabelValues(m.country, target, family, policy, reason).Inc()
+	}
 }
 
 // SetPrefixCount sets the current number of prefixes for a family and source.

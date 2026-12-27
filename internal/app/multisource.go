@@ -8,7 +8,6 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
-	"os"
 	"slices"
 	"strings"
 	"time"
@@ -302,37 +301,33 @@ func runMultiSource(
 	defer fetcher.Client.CloseIdleConnections()
 
 	cycle := newMultiCycle(f, fetcher, logger, m)
+	if f.Target == TargetFile {
+		return cycle.runFile(ctx, selected, version)
+	}
 	out := multiOutput{target: f.Target}
 	cycle.output.emit = out.stage
-	if f.Target == TargetFile {
-		if err = validateFileTargetMode(f.TargetMode); err != nil {
-			return err
-		}
-
-		return cycle.stageFile(ctx, func(file *os.File) error {
-			out.startFile(file)
-			if runErr := cycle.render(ctx, selected, version, &out); runErr != nil {
-				return runErr
+	var policies policyCovers
+	if f.Breaker.Enabled {
+		policies = make(policyCovers)
+		cycle.output.emit = func(pol provenance.Policy, p netip.Prefix) error {
+			if pol != "" && (p.Addr().Is4() || f.Target != TargetIOSXE) {
+				policies[pol] = append(policies[pol], p)
 			}
 
-			return out.finishFile(logger, f)
-		})
+			return out.stage(pol, p)
+		}
 	}
 	if err = cycle.render(ctx, selected, version, &out); err != nil {
 		return err
 	}
 
-	return dispatchTarget(ctx, f, logger, m, out.v4, out.v6)
+	return runTarget(ctx, f, logger, m, targetCovers{policies: policies, v4: out.v4, v6: out.v6})
 }
 
 func (c *multiCycle) render(ctx context.Context, selected []string, version string, out *multiOutput) error {
 	start := time.Now()
 	if err := c.run(ctx, selected, version); err != nil {
 		return err
-	}
-	target := c.flags.Target
-	if out.count4+out.count6 == 0 || (target != TargetFRR && target != TargetGoBGPFeed && out.count4 == 0) {
-		return cover.ErrEmptyCover
 	}
 	c.logger.Info("multi-source merge completed",
 		slog.Int("v4_count", out.count4),

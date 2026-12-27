@@ -96,19 +96,44 @@ func (out *shellOutput) result() shellResult {
 	return shellResult{stdout: out.stdout.buf.String(), stderr: out.stderr.buf.String()}
 }
 
+// SSHExchange runs one script and returns stdout and stderr. A nil exchange uses the SSH client.
+type SSHExchange func(context.Context, string) (string, string, error)
+
 // ApplyOverSSH verifies running state in a separate shell so even bare configuration echoes cannot match.
 func ApplyOverSSH(ctx context.Context, cfg Config, candidate string, logger *slog.Logger) error {
+	if cfg.Exchange == nil {
+		return runScripts(cfg, candidate, logger, func(script string, check func() error) (shellResult, error) {
+			return runSSHScript(ctx, cfg, script, check)
+		})
+	}
+
 	return applyScripts(cfg, candidate, logger, func(script string) (shellResult, error) {
-		return runSSHScript(ctx, cfg, script)
+		stdout, stderr, err := cfg.Exchange(ctx, script)
+
+		return shellResult{stdout: stdout, stderr: stderr}, err
 	})
 }
 
 func applyScripts(cfg Config, candidate string, logger *slog.Logger, run func(string) (shellResult, error)) error {
+	return runScripts(cfg, candidate, logger, func(script string, check func() error) (shellResult, error) {
+		if check != nil {
+			if err := check(); err != nil {
+				return shellResult{}, fmt.Errorf("before iosxe apply: %w", err)
+			}
+		}
+
+		return run(script)
+	})
+}
+
+type scriptRunner func(string, func() error) (shellResult, error)
+
+func runScripts(cfg Config, candidate string, logger *slog.Logger, run scriptRunner) error {
 	want, err := targetState(cfg, candidate)
 	if err != nil {
 		return err
 	}
-	before, err := run(showScript)
+	before, err := run(showScript, nil)
 	if err != nil {
 		return fmt.Errorf("iosxe ssh preflight: %w", err)
 	}
@@ -119,14 +144,14 @@ func applyScripts(cfg Config, candidate string, logger *slog.Logger, run func(st
 	if err != nil {
 		return fmt.Errorf("iosxe preflight: %w", err)
 	}
-	applied, err := run(buildApplyScript(cfg, candidate, current, want))
+	applied, err := run(buildApplyScript(cfg, candidate, current, want), cfg.BeforeApply)
 	if err != nil {
 		return fmt.Errorf("iosxe ssh apply: %w", err)
 	}
 	if cliRejected(applied.stdout) || cliRejected(applied.stderr) {
 		return ErrApplyRejected
 	}
-	out, err := run(showScript)
+	out, err := run(showScript, nil)
 	if err != nil {
 		return fmt.Errorf("iosxe ssh postcheck: %w", err)
 	}
@@ -145,7 +170,7 @@ func applyScripts(cfg Config, candidate string, logger *slog.Logger, run func(st
 		return nil
 	}
 
-	out, err = run("terminal length 0\nwrite memory\nexit\n")
+	out, err = run("terminal length 0\nwrite memory\nexit\n", nil)
 	if err != nil {
 		return fmt.Errorf("iosxe ssh save: %w", err)
 	}
@@ -157,7 +182,7 @@ func applyScripts(cfg Config, candidate string, logger *slog.Logger, run func(st
 	return VerifySaveOutput(out.stdout)
 }
 
-func runSSHScript(ctx context.Context, cfg Config, script string) (shellResult, error) {
+func runSSHScript(ctx context.Context, cfg Config, script string, check func() error) (shellResult, error) {
 	timeout := cfg.SSHTimeout
 	if timeout <= 0 {
 		timeout = DefaultSSHTimeout
@@ -170,10 +195,16 @@ func runSSHScript(ctx context.Context, cfg Config, script string) (shellResult, 
 		return shellResult{}, err
 	}
 
-	return runSession(runCtx, client, script, maxOutputBytes)
+	return runSession(runCtx, client, script, maxOutputBytes, check)
 }
 
-func runSession(ctx context.Context, client *ssh.Client, script string, limit int) (shellResult, error) {
+func runSession(
+	ctx context.Context,
+	client *ssh.Client,
+	script string,
+	limit int,
+	check func() error,
+) (shellResult, error) {
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
@@ -184,7 +215,7 @@ func runSession(ctx context.Context, client *ssh.Client, script string, limit in
 		close(closed)
 	})
 	out := newShellOutput(limit, cancel)
-	err := executeShell(client, script, out)
+	err := executeShell(client, script, out, check)
 	if stop() {
 		fsio.CloseQuietly(client)
 	} else {
@@ -200,18 +231,23 @@ func runSession(ctx context.Context, client *ssh.Client, script string, limit in
 	return out.result(), nil
 }
 
-func executeShell(client *ssh.Client, script string, out *shellOutput) error {
+func executeShell(client *ssh.Client, script string, out *shellOutput, check func() error) error {
 	session, err := client.NewSession()
 	if err != nil {
 		return fmt.Errorf("new ssh session: %w", err)
 	}
 	defer fsio.CloseQuietly(session)
 
-	session.Stdin = strings.NewReader(script)
 	out.attach(session)
 	if err = session.RequestPty("vt100", iosxePTYHeight, iosxePTYWidth, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
 		return fmt.Errorf("request pty: %w", err)
 	}
+	if check != nil {
+		if err = check(); err != nil {
+			return fmt.Errorf("before iosxe apply: %w", err)
+		}
+	}
+	session.Stdin = strings.NewReader(script)
 	if err = session.Shell(); err != nil {
 		return fmt.Errorf("start shell: %w", err)
 	}
