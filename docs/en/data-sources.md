@@ -15,7 +15,12 @@ Single-source feeds suffer from stale allocations, cross-border LIR sub-assignme
 1. **Authority rank (`Source.Rank()`):** smaller numeric rank wins at every address point.
 2. **Longest-prefix specificity (`SourceBits`):** when two observations share the same rank, the more specific original prefix wins.
 3. **Fail-closed hard blocks:** `PolicyBlock` observations (proxy feeds, anonymous/VPN flags, and `--exclude-provider-types` matches) are promoted to proxy-block authority (rank `15`), carving out RIR or BGP country blocks while remaining overridable by explicit operator extras (rank `10`).
-4. **Boundary-point oracle:** in both DFZ modes, `verifySweepOracle` checks `{start, end, start-1, end+1}` for each input interval, eligible DFZ prefix and output prefix. It finds the winning interval by direct comparison and checks the combined cover and policies `201`, `202` and `203`. A winning `block` excludes the address from every output.
+4. **Boundary-point oracle:** in both DFZ modes, `verifySweepOracle` splits the address space
+   at every input, eligible DFZ and output boundary.
+   A tournament tree selects the winning input independently for each span.
+   When required, a valid DFZ announcement must also cover the span.
+   The oracle checks the combined cover and policies `201`, `202`, `203` and `block`.
+   A winning `block` excludes the span from every output.
 
 ```mermaid
 flowchart LR

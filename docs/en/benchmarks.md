@@ -87,7 +87,6 @@ Use `phases.total.wall_ns` for the cycle deadline. The standard `ns/op` covers t
 
 Each phase reports elapsed `wall_ns` and process `cpu_ns` from user plus system time via `getrusage`.
 `cpu_ratio` divides total CPU time by elapsed time. Short phases can use less than one CPU timer tick.
-The [scaling benchmark](../../internal/provenance/bench_merge_test.go) times only the oracle with 1k, 5k, 10k and 25k disjoint intervals and equally many outputs.
 
 - `peak` holds per-field maxima at phase boundaries. `after_gc` samples after `runtime.GC()` with cycle inputs released. Compare retained bytes across cycles.
 - `memory.peak` and `memory.current` come from `/sys/fs/cgroup/`. They include all processes and charged file cache.
@@ -95,6 +94,31 @@ The [scaling benchmark](../../internal/provenance/bench_merge_test.go) times onl
 - The cgroup and process high-water marks include setup and earlier cycles. Sampling can miss transient Go heap peaks.
 - Go reports allocated heap bytes (`heap_alloc`), bytes in active spans (`heap_inuse`) and heap bytes obtained from the system (`heap_sys`).
 - `total_alloc`, `mallocs` and `num_gc` count cumulative allocated bytes, allocations and collections. `delta` includes instrumentation, validation and the final forced collection.
+
+### Oracle scaling
+
+[BenchmarkVerifySweepOracleScaling](../../internal/provenance/bench_merge_test.go) measures one oracle call,
+including index construction, for `dfz=false` and `dfz=true`.
+Each case uses 1k, 5k, 10k, 25k or 100k disjoint IPv6 intervals with one output prefix per interval.
+In DFZ mode the announcements cover every output. Compare `ns/op`, `B/op` and `allocs/op` within each mode.
+
+For `I` raw intervals, the oracle sorts two lists of endpoint indices and updates a tournament tree.
+The tree selects the winner independently of the merge heap.
+Before advancing the cursors, the oracle checks all `P` prefixes in the combined cover,
+the four policy covers and the DFZ cover when required. Each cover must contain valid,
+canonical prefixes of the expected family in strictly increasing order without overlap.
+This takes `O(I log I + P)` time and `O(I)` extra space.
+`TestOracleScanAllocations` checks for zero heap allocations during cover validation and the scan.
+
+The [property tests](../../internal/provenance/oracle_test.go) compare the oracle with a brute-force scan.
+For up to 64 intervals per family, the tests compare random binary merge trees with brute force
+and `Merge` across all four DFZ and VRP combinations. Each tree retains the winning observation
+per span until the root produces the combined and per-policy covers.
+Run the fuzz target inside the development container.
+
+```bash
+go test -p=1 -parallel=1 -run='^$' -fuzz=FuzzMergeAssociativityAndOrderIndependence -fuzztime=30s ./internal/provenance
+```
 
 ## Decision gates
 
@@ -153,7 +177,7 @@ Command (`--memory=4g --memory-swap=4g --cpus=0.5`, `GEOROUTE_BENCH_SCALE=system
 | `dfz=true`, cold | `71.4 ms` | `93.4 ms` | `806.2 ms` | `183.0 ms` | `0 ms` | `0.76 ms` | `1.16 s` / `0.55 s` | `968,467` |
 | `dfz=true`, warm | `12.7 ms` | `87.0 ms` | `719.7 ms` | `182.2 ms` | `0 ms` | `0.92 ms` | `1.00 s` / `0.50 s` | `968,149` |
 
-### 4. `BenchmarkVerifySweepOracleScaling` (`0.5 CPU`, `0 B/op`, `0 allocs/op`)
+### 4. `BenchmarkVerifySweepOracleScaling` before #32 (`0.5 CPU`, `0 B/op`, `0 allocs/op`)
 
 | Disjoint intervals | Wall time per call (`0.5 CPU`) | Empirical scaling vs `1,000` |
 |---:|---:|---:|

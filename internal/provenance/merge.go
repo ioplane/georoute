@@ -10,8 +10,6 @@ import (
 	"github.com/ioplane/georoute/internal/cover"
 )
 
-const boundaryProbeCount = 4
-
 // Merge resolves multi-source observations into minimal disjoint IPv4/IPv6 covers
 // and per-policy covers for opts.TargetCountry using an exact 128-bit sweep-line.
 func Merge(observations []Observation, opts MergeOptions) (MergeResult, error) {
@@ -476,91 +474,204 @@ type sweepOracle struct {
 	requireDFZ    bool
 }
 
-func verifySweepOracle(o sweepOracle) error {
-	// Each input and output can introduce a boundary hidden by aggregation in the others.
-	for _, iv := range o.intervals {
-		if err := o.checkOraclePoints(iv.start, iv.end); err != nil {
-			return err
-		}
-	}
-	for _, ps := range [][]netip.Prefix{
-		o.out, o.dfz, o.byPolicy[Policy201], o.byPolicy[Policy202], o.byPolicy[Policy203], o.byPolicy[PolicyBlock],
-	} {
-		for _, p := range ps {
-			if err := o.checkOraclePoints(prefixBounds(p)); err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+// The oracle orders raw endpoints independently of the sweep events. A tournament
+// tree keeps one leaf per input, so expiration removes exactly that observation.
+type oracleIndex struct {
+	starts []int
+	ends   []int
+	tree   []*sweepInterval
 }
 
-func (o *sweepOracle) checkOraclePoints(s, e u128) error {
-	probes := [boundaryProbeCount]u128{s, e}
-	n := 2
-	if s != (u128{}) {
-		probes[n] = s.subOne()
-		n++
+func newOracleIndex(intervals []sweepInterval) oracleIndex {
+	n := len(intervals)
+	starts := make([]int, n)
+	for i := range starts {
+		starts[i] = i
 	}
-	if !e.isMax(o.is4) {
-		probes[n] = e.addOne()
-		n++
+	ends := slices.Clone(starts)
+	slices.SortFunc(starts, func(i, j int) int {
+		return intervals[i].start.compare(intervals[j].start)
+	})
+	slices.SortFunc(ends, func(i, j int) int {
+		return intervals[i].end.compare(intervals[j].end)
+	})
+
+	// Keep a root even for empty input so the oracle still detects extra output.
+	return oracleIndex{starts: starts, ends: ends, tree: make([]*sweepInterval, max(1, n)*oracleFanout)}
+}
+
+const oracleFanout = 2
+
+func (idx *oracleIndex) update(i int, iv *sweepInterval) {
+	node := len(idx.tree)/oracleFanout + i
+	idx.tree[node] = iv
+	for node > 1 {
+		node /= oracleFanout
+		left := node * oracleFanout
+		winner := oracleWinner(idx.tree[left], idx.tree[left+1])
+		if idx.tree[node] == winner {
+			break
+		}
+		idx.tree[node] = winner
+	}
+}
+
+// Keep the tie breaks independent of betterInterval and the sweep heap.
+func oracleWinner(a, b *sweepInterval) *sweepInterval {
+	switch {
+	case a == nil:
+		return b
+	case b == nil:
+		return a
+	case a.rank != b.rank:
+		if a.rank < b.rank {
+			return a
+		}
+	case a.sourceBits != b.sourceBits:
+		if a.sourceBits > b.sourceBits {
+			return a
+		}
+	case (a.policy == PolicyBlock) != (b.policy == PolicyBlock):
+		if a.policy == PolicyBlock {
+			return a
+		}
+	case a.country != b.country:
+		if a.country < b.country {
+			return a
+		}
+	case a.policy < b.policy:
+		return a
 	}
 
-	for _, pt := range probes[:n] {
-		want := PolicyIgnore
-		if !o.requireDFZ || coverContainsU128(o.dfz, pt) {
-			want = bruteForcePolicyAt(o.intervals, pt, o.targetCountry)
+	return b
+}
+
+func (idx *oracleIndex) winnerAt(intervals []sweepInterval, pt u128, last *u128) *sweepInterval {
+	for len(idx.starts) > 0 {
+		i := idx.starts[0]
+		if pt.less(intervals[i].start) {
+			*last = intervals[i].start.subOne()
+
+			break
 		}
-		if got := coverContainsU128(o.out, pt); got != want.Routable() {
+		idx.update(i, &intervals[i])
+		idx.starts = idx.starts[1:]
+	}
+	for len(idx.ends) > 0 {
+		i := idx.ends[0]
+		if !intervals[i].end.less(pt) {
+			if intervals[i].end.less(*last) {
+				*last = intervals[i].end
+			}
+
+			break
+		}
+		idx.update(i, nil)
+		idx.ends = idx.ends[1:]
+	}
+
+	return idx.tree[1]
+}
+
+type oracleCover []netip.Prefix
+
+// ValidDisjoint requires strictly ordered closed intervals. Check the original
+// prefixes before prefixBounds masks them or the cursor discards any entries.
+func validOracleCover(prefixes []netip.Prefix, is4 bool) bool {
+	var prevEnd u128
+	for i, p := range prefixes {
+		if !p.IsValid() || p != p.Masked() || p.Addr().Is4() != is4 || p.Addr().Is4In6() {
+			return false
+		}
+		start, end := prefixBounds(p)
+		if i > 0 && !prevEnd.less(start) {
+			return false
+		}
+		prevEnd = end
+	}
+
+	return true
+}
+
+// Sorted disjoint prefixes let us discard expired entries permanently. Shorten
+// the span to the last address at which membership is guaranteed unchanged.
+func (c *oracleCover) contains(pt u128, last *u128) bool {
+	for len(*c) > 0 {
+		start, end := prefixBounds((*c)[0])
+		if end.less(pt) {
+			*c = (*c)[1:]
+
+			continue
+		}
+		inside := !pt.less(start)
+		if !inside {
+			end = start.subOne()
+		}
+		if end.less(*last) {
+			*last = end
+		}
+
+		return inside
+	}
+
+	return false
+}
+
+func (o *sweepOracle) validCovers() bool {
+	if !validOracleCover(o.out, o.is4) || (o.requireDFZ && !validOracleCover(o.dfz, o.is4)) {
+		return false
+	}
+	for _, prefixes := range o.byPolicy {
+		if !validOracleCover(prefixes, o.is4) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func verifySweepOracle(o sweepOracle) error {
+	if !o.validCovers() {
+		return ErrOracleMismatch
+	}
+
+	return o.scan(newOracleIndex(o.intervals))
+}
+
+// Each decision holds throughout [pt, last], including both sides of every
+// boundary. Sorting and tree updates cost O(I log I), the cover cursors O(P).
+func (o *sweepOracle) scan(idx oracleIndex) error {
+	out, dfz := oracleCover(o.out), oracleCover(o.dfz)
+	policies := [...]Policy{Policy201, Policy202, Policy203, PolicyBlock}
+	var covers [len(policies)]oracleCover
+	for i, pol := range policies {
+		covers[i] = o.byPolicy[pol]
+	}
+
+	var pt u128
+	for {
+		last := maxAddrU128(o.is4)
+		best := idx.winnerAt(o.intervals, pt, &last)
+		announced := !o.requireDFZ || dfz.contains(pt, &last)
+		want := PolicyIgnore
+		if best != nil && best.country == o.targetCountry && best.policy.Routable() && announced {
+			want = best.policy
+		}
+		if got := out.contains(pt, &last); got != want.Routable() {
 			return fmt.Errorf("%w: addr %s got=%t want=%t",
 				ErrOracleMismatch, u128ToAddr(pt, o.is4), got, want.Routable())
 		}
-		for _, pol := range []Policy{Policy201, Policy202, Policy203, PolicyBlock} {
-			if got := coverContainsU128(o.byPolicy[pol], pt); got != (pol == want) {
+		for i, pol := range policies {
+			if got := covers[i].contains(pt, &last); got != (pol == want) {
 				return fmt.Errorf("%w: addr %s policy=%s got=%t want=%t",
 					ErrOracleMismatch, u128ToAddr(pt, o.is4), pol, got, pol == want)
 			}
 		}
-	}
-
-	return nil
-}
-
-func coverContainsU128(ps []netip.Prefix, pt u128) bool {
-	idx := sort.Search(len(ps), func(i int) bool {
-		_, end := prefixBounds(ps[i])
-
-		return end.compare(pt) >= 0
-	})
-	if idx >= len(ps) {
-		return false
-	}
-	start, end := prefixBounds(ps[idx])
-
-	return start.compare(pt) <= 0 && pt.compare(end) <= 0
-}
-
-func bruteForcePolicyAt(intervals []sweepInterval, pt u128, targetCountry string) Policy {
-	var (
-		hasWinner bool
-		best      sweepInterval
-	)
-	for _, iv := range intervals {
-		if iv.start.compare(pt) <= 0 && pt.compare(iv.end) <= 0 {
-			if !hasWinner || betterInterval(iv, best) {
-				best = iv
-				hasWinner = true
-			}
+		if last.isMax(o.is4) {
+			return nil
 		}
+		pt = last.addOne()
 	}
-
-	if hasWinner && best.country == targetCountry && best.policy.Routable() {
-		return best.policy
-	}
-
-	return PolicyIgnore
 }
 
 // SpecialUsePrefixes returns RFC 6890 special-use / bogon address blocks that
