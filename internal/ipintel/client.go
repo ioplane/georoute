@@ -2,7 +2,9 @@
 package ipintel
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json/jsontext"
@@ -25,6 +27,7 @@ import (
 
 const (
 	defaultMaxBodyBytes   = 4 << 20
+	maxItemBytes          = 64 << 10
 	defaultMaxPages       = 1000
 	defaultPageLimit      = 1000
 	defaultTLSHandshake   = 5 * time.Second
@@ -276,16 +279,19 @@ func (c *Client) FetchPrefixRecords(ctx context.Context, country string) ([]Pref
 
 // FetchBlocklists reads the complete cover for a named list.
 func (c *Client) FetchBlocklists(ctx context.Context, list string) ([]netip.Prefix, error) {
-	if strings.TrimSpace(list) == "" {
-		return nil, errConfig
-	}
+	const (
+		batch  = 64 << 10
+		growth = 2
+	)
+	next := batch
 	var prefixes []netip.Prefix
-	err := c.paginate(ctx, "/v1/blocklists", url.Values{"list": {list}}, func(item jsontext.Value) error {
-		p, parseErr := parseBarePrefix(item)
-		if parseErr != nil {
-			return parseErr
-		}
+	err := c.VisitBlocklist(ctx, list, func(p netip.Prefix) error {
 		prefixes = append(prefixes, p)
+		if len(prefixes) == next {
+			// Compact duplicates without repeatedly sorting a large sparse cover.
+			prefixes = cover.Aggregate(prefixes)
+			next = max(batch, len(prefixes)*growth)
+		}
 
 		return nil
 	})
@@ -294,6 +300,22 @@ func (c *Client) FetchBlocklists(ctx context.Context, list string) ([]netip.Pref
 	}
 
 	return cover.Aggregate(prefixes), nil
+}
+
+// VisitBlocklist forwards validated prefixes without retaining earlier pages.
+func (c *Client) VisitBlocklist(ctx context.Context, list string, visit func(netip.Prefix) error) error {
+	if strings.TrimSpace(list) == "" {
+		return errConfig
+	}
+
+	return c.paginate(ctx, "/v1/blocklists", url.Values{"list": {list}}, func(item jsontext.Value) error {
+		p, err := parseBarePrefix(item)
+		if err != nil {
+			return err
+		}
+
+		return visit(p)
+	})
 }
 
 // FetchASNs reads the complete ASN catalog from /v1/asns.
@@ -359,8 +381,71 @@ func (c *Client) get(ctx context.Context, path string, q url.Values) ([]byte, er
 
 //nolint:tagliatelle // External IP intelligence API wire schema uses nextCursor.
 type page struct {
-	Items []jsontext.Value `json:"items"`
-	Next  jsontext.Value   `json:"nextCursor"`
+	Items jsontext.Value `json:"items"`
+	Next  jsontext.Value `json:"nextCursor"`
+}
+
+// Decode one item at a time even when a server ignores the requested page size.
+func (p *page) visitItems(visit func(jsontext.Value) error) error {
+	return VisitArray(bytes.NewReader(p.Items), visit)
+}
+
+type arrayReader struct {
+	window  io.LimitedReader
+	between bool
+}
+
+func (r *arrayReader) Read(p []byte) (int, error) {
+	for {
+		if r.between {
+			r.window.N = maxItemBytes
+		}
+		n, err := r.window.Read(p)
+		if errors.Is(err, io.EOF) {
+			return n, io.EOF
+		}
+		if err != nil {
+			return 0, fmt.Errorf("read JSON array: %w", err)
+		}
+		// PeekKind retains separators. Drop only complete whitespace chunks between values.
+		if !r.between || n == 0 || len(bytes.TrimLeft(p[:n], " \t\r\n")) != 0 {
+			return n, nil
+		}
+	}
+}
+
+// VisitArray reads one JSON array from a size-limited source. Each value may
+// occupy up to 64 KiB and is valid only during the call to visit.
+func VisitArray(src io.Reader, visit func(jsontext.Value) error) error {
+	input := &arrayReader{window: io.LimitedReader{R: src}, between: true}
+	dec := jsontext.NewDecoder(input)
+	if dec.PeekKind() != '[' {
+		return errPage
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return errPage
+	}
+	for dec.PeekKind() != ']' {
+		buffered := bytes.TrimLeft(dec.UnreadBuffer(), ", \t\r\n")
+		input.between = false
+		input.window.N = maxItemBytes - int64(len(buffered))
+		item, readErr := dec.ReadValue()
+		if readErr != nil || len(item) > maxItemBytes {
+			return errPage
+		}
+		if err := visit(item); err != nil {
+			return err
+		}
+		input.between = true
+	}
+	if _, err := dec.ReadToken(); err != nil || dec.PeekKind() != 0 {
+		return errPage
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return errPage
+	}
+
+	return nil
 }
 
 func (c *Client) paginate(
@@ -369,7 +454,7 @@ func (c *Client) paginate(
 	q url.Values,
 	visit func(jsontext.Value) error,
 ) error {
-	seen := make(map[string]struct{})
+	seen := make(map[[sha256.Size]byte]struct{})
 	q.Set("limit", strconv.Itoa(c.cfg.Limit))
 	for range c.cfg.MaxPages {
 		body, err := c.get(ctx, path, q)
@@ -381,11 +466,8 @@ func (c *Client) paginate(
 		if err != nil || p.Items == nil || len(p.Next) == 0 {
 			return errPage
 		}
-		for _, item := range p.Items {
-			visitErr := visit(item)
-			if visitErr != nil {
-				return visitErr
-			}
+		if err = p.visitItems(visit); err != nil {
+			return err
 		}
 		if string(p.Next) == "null" {
 			return nil
@@ -395,10 +477,11 @@ func (c *Client) paginate(
 		if err != nil || cursor == "" || strings.Contains(cursor, string(c.cfg.Token.secret)) {
 			return errPage
 		}
-		if _, ok := seen[cursor]; ok {
+		key := sha256.Sum256([]byte(cursor))
+		if _, ok := seen[key]; ok {
 			return ErrCursorCycle
 		}
-		seen[cursor] = struct{}{}
+		seen[key] = struct{}{}
 		q.Set("cursor", cursor)
 	}
 

@@ -749,7 +749,9 @@ func TestCacheRejectsCorruptionAndForbiddenOrigins(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			cleanup()
+			if cleanupErr := cleanup(); cleanupErr != nil {
+				t.Fatal(cleanupErr)
+			}
 			f.DryRun = true
 			f.AllowInsecureLoopback = false
 			requireOpenFailure(t, f, spec, ErrConfig)
@@ -940,7 +942,9 @@ func TestVerifiedFileSurvivesPathSwap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release()
+	if cleanupErr := release(); cleanupErr != nil {
+		t.Fatal(cleanupErr)
+	}
 	f.DryRun = true
 	local := filepath.Join(t.TempDir(), "feed")
 	if err := os.WriteFile(local, []byte(good), cacheFileMode); err != nil {
@@ -970,7 +974,9 @@ func TestVerifiedFileSurvivesPathSwap(t *testing.T) {
 		if openErr != nil || !called {
 			t.Fatalf("verified file was not parsed: %v", openErr)
 		}
-		cleanup()
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			t.Fatal(cleanupErr)
+		}
 	}
 }
 
@@ -1001,17 +1007,183 @@ func TestLocalFileGuards(t *testing.T) {
 	requireOpenFailure(t, f, RequestSpec{URLOrPath: path}, ErrFormat)
 }
 
+func TestCacheRejectsReplacedDownload(t *testing.T) {
+	t.Parallel()
+	checkRejectedDownload(t, false)
+}
+
+func TestCacheRejectsModifiedDownload(t *testing.T) {
+	t.Parallel()
+	checkRejectedDownload(t, true)
+}
+
+func checkRejectedDownload(t *testing.T, inPlace bool) {
+	t.Helper()
+	const (
+		refresh     = "198.51.100.0/24,UZ\n"
+		replacement = "198.51.100.0/24,DE\n"
+	)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		body := cachePayload
+		if hits.Add(1) > 1 {
+			body = refresh
+		}
+		if _, err := io.WriteString(w, body); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	f := NewFetcher(dir, "", time.Second, false, true)
+	t.Cleanup(f.Client.CloseIdleConnections)
+	spec := RequestSpec{URLOrPath: srv.URL, CacheKey: "geo", CacheTTL: time.Minute, Validate: validateFixture}
+	blob := openGeneration(t, f, spec)
+	ref := expireReference(t, dir)
+	before, err := os.ReadFile(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files := cacheFiles(t, dir)
+	var staged string
+	spec.Validate = func(r *io.SectionReader) error {
+		paths, globErr := filepath.Glob(filepath.Join(dir, ".staging-*", ".georoute-dl-*"))
+		if globErr != nil || len(paths) != 1 {
+			t.Fatalf("download paths: %v, %v", paths, globErr)
+		}
+		staged = paths[0]
+		if inPlace {
+			if parseErr := validateFixture(r); parseErr != nil {
+				t.Fatal(parseErr)
+			}
+			info, statErr := os.Lstat(staged)
+			if statErr != nil {
+				t.Fatal(statErr)
+			}
+			if writeErr := os.WriteFile(staged, []byte(replacement), cacheFileMode); writeErr != nil {
+				t.Fatal(writeErr)
+			}
+			// Keep size, inode and mtime unchanged so only the digest detects the mutation.
+			if timeErr := os.Chtimes(staged, info.ModTime(), info.ModTime()); timeErr != nil {
+				t.Fatal(timeErr)
+			}
+			after, inspectErr := os.Lstat(staged)
+			if inspectErr != nil || !os.SameFile(info, after) || after.Size() != info.Size() ||
+				!after.ModTime().Equal(info.ModTime()) {
+				t.Fatalf("mutation changed candidate metadata: %v", inspectErr)
+			}
+
+			return nil
+		}
+		if removeErr := os.Remove(staged); removeErr != nil {
+			t.Fatal(removeErr)
+		}
+		if writeErr := os.WriteFile(staged, []byte(replacement), cacheFileMode); writeErr != nil {
+			t.Fatal(writeErr)
+		}
+
+		return validateFixture(r)
+	}
+	expected := map[string]string{ref: string(before), blob: cachePayload}
+	if inPlace {
+		requireOpenFailure(t, f, spec, ErrFormat)
+		if staged == "" || hits.Load() != 2 {
+			t.Fatal("refresh candidate was not validated")
+		}
+		assertCacheUnchanged(t, dir, files)
+	} else {
+		requireOpenFailure(t, f, spec, fsio.ErrArtifact)
+		expected[staged] = replacement
+	}
+	for path, want := range expected {
+		if got, readErr := os.ReadFile(path); readErr != nil || string(got) != want {
+			t.Fatalf("changed %s: %q, %v", path, got, readErr)
+		}
+	}
+	for _, path := range []string{ref, blob} {
+		if info, statErr := os.Lstat(path); statErr != nil || !os.SameFile(files[path], info) ||
+			!files[path].ModTime().Equal(info.ModTime()) {
+			t.Fatalf("replaced cache entry %s: %v", path, statErr)
+		}
+	}
+	digest := sha256.Sum256([]byte(refresh))
+	if _, statErr := os.Lstat(blobPath(ref, digest[:])); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("published unverified blob: %v", statErr)
+	}
+}
+
+func stageCacheFixture(t *testing.T, dir string, body []byte) *stagedDownload {
+	t.Helper()
+	stage, err := newStagingFile(dir, os.CreateTemp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cleanupErr := stage.cleanup(); cleanupErr != nil {
+			t.Error(cleanupErr)
+		}
+	})
+	if _, err = stage.file.Write(body); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(body)
+	spec := RequestSpec{Validate: validateFixture}
+	if err = spec.finishDownload(stage, digest[:]); err != nil {
+		t.Fatal(err)
+	}
+
+	return stage
+}
+
+func TestReferenceRejectsReplacedBlob(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	ref := filepath.Join(dir, "feed.ref")
+	old := sha256.Sum256([]byte("previous"))
+	before := cacheRecord(ref, old[:])
+	if err := os.WriteFile(ref, before, cacheFileMode); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte(cachePayload)
+	digest := sha256.Sum256(body)
+	blob := blobPath(ref, digest[:])
+	stage := stageCacheFixture(t, dir, body)
+	if err := os.Link(stage.file.Name(), blob); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(blob); err != nil {
+		t.Fatal(err)
+	}
+	// Identical bytes must not conceal a different inode after linking.
+	if err := os.WriteFile(blob, body, cacheFileMode); err != nil {
+		t.Fatal(err)
+	}
+	root, name, err := fsio.OpenParent(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fsio.CloseQuietly(root)
+	pin := &pinnedFile{path: blob, info: stage.info}
+	err = replaceReference(t.Context(), root, stage, name, cacheRecord(ref, digest[:]), pin)
+	if !errors.Is(err, fsio.ErrArtifact) {
+		t.Fatalf("accepted replaced blob: %v", err)
+	}
+	if got, readErr := os.ReadFile(ref); readErr != nil || !bytes.Equal(got, before) {
+		t.Fatalf("changed reference: %x, %v", got, readErr)
+	}
+}
+
 func TestCachePublishLockCancellation(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
 		ref := filepath.Join(dir, "feed.ref")
-		tmp := filepath.Join(dir, "download")
 		old := sha256.Sum256([]byte("previous"))
 		before := cacheRecord(ref, old[:])
 		body := []byte("replacement")
 		digest := sha256.Sum256(body)
-		for path, data := range map[string][]byte{ref: before, blobPath(ref, old[:]): []byte("previous"), tmp: body} {
+		tmp := stageCacheFixture(t, dir, body)
+		for path, data := range map[string][]byte{ref: before, blobPath(ref, old[:]): []byte("previous")} {
 			if err := os.WriteFile(path, data, cacheFileMode); err != nil {
 				t.Fatal(err)
 			}
@@ -1064,10 +1236,7 @@ func TestCacheReferenceRollback(t *testing.T) {
 				t.Fatal(statErr)
 			}
 		}
-		tmp := filepath.Join(dir, "download")
-		if err := os.WriteFile(tmp, body, cacheFileMode); err != nil {
-			t.Fatal(err)
-		}
+		tmp := stageCacheFixture(t, dir, body)
 		got, cleanup, err := publishCache(t.Context(), tmp, ref, digest[:], sourcehttp.Validators{})
 		if !errors.Is(err, ErrDownload) || !strings.Contains(err.Error(), "publish cache reference") ||
 			cleanup != nil || got != "" {

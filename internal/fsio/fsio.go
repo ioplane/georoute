@@ -59,23 +59,125 @@ func atomicWriteInternal(
 	defaultMode os.FileMode,
 	chown func(*os.File, int, int) error,
 ) error {
+	return atomicStream(path, writeBytes(data), defaultMode, chown, nil)
+}
+
+func writeBytes(data []byte) func(*os.File) error {
+	return func(tmp *os.File) error {
+		if _, err := tmp.Write(data); err != nil {
+			return fmt.Errorf("write tmp: %w", err)
+		}
+
+		return nil
+	}
+}
+
+// AtomicStream checks both the directory and the staged file before publication.
+func AtomicStream(ctx context.Context, path string, write func(*os.File) error) error {
+	return atomicStream(path, write, DefaultConfigMode, (*os.File).Chown, ctx.Err)
+}
+
+func atomicStream(
+	path string,
+	write func(*os.File) error,
+	defaultMode os.FileMode,
+	chown func(*os.File, int, int) error,
+	beforeRename func() error,
+) error {
 	root, base, err := OpenParent(path)
 	if err != nil {
 		return err
 	}
-	tmpName, err := stageFile(root, base, data, defaultMode, chown, (*os.File).Sync)
+	tmpName, info, err := stageFile(root, base, write, defaultMode, chown, (*os.File).Sync)
 	if err != nil {
 		return errors.Join(err, root.Close())
 	}
-	if renameErr := root.Rename(tmpName, base); renameErr != nil {
-		return errors.Join(fmt.Errorf("rename: %w", renameErr), RemoveTemp(root.Remove, tmpName), root.Close())
+	if beforeRename != nil {
+		err = beforeRename()
+	}
+	if err == nil {
+		_, err = PinnedParent(root, root.Name())
+	}
+	if err == nil {
+		if checkErr := CheckStaged(root, tmpName, info); checkErr != nil {
+			return errors.Join(checkErr, root.Close())
+		}
+		err = root.Rename(tmpName, base)
+	}
+	if err != nil {
+		return errors.Join(fmt.Errorf("publish file: %w", err), RemoveStaged(root, tmpName, info), root.Close())
 	}
 
-	if err = root.Close(); err != nil {
-		return fmt.Errorf("close parent of %s: %w", path, err)
+	return errors.Join(CheckStaged(root, base, info), root.Close())
+}
+
+// CheckStaged verifies that name still identifies the original regular file.
+func CheckStaged(root *os.Root, name string, info os.FileInfo) error {
+	current, err := root.Lstat(name)
+	if err != nil {
+		return fmt.Errorf("inspect staged file %s: %w", name, err)
+	}
+	if !current.Mode().IsRegular() || !os.SameFile(info, current) {
+		return fmt.Errorf("%w: staged file changed: %s", ErrArtifact, name)
 	}
 
 	return nil
+}
+
+// RemoveStaged removes only the regular file originally opened in root.
+func RemoveStaged(root *os.Root, name string, info os.FileInfo) error {
+	if err := CheckStaged(root, name, info); err != nil {
+		return err
+	}
+
+	return RemoveTemp(root.Remove, name)
+}
+
+// CheckStagedDir verifies that root is still a direct child of parent.
+func CheckStagedDir(parent, root *os.Root) error {
+	pinned, err := root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("stat staging directory: %w", err)
+	}
+	current, err := parent.Lstat(filepath.Base(root.Name()))
+	if err != nil {
+		return fmt.Errorf("inspect staging directory: %w", err)
+	}
+	if !current.IsDir() || !os.SameFile(pinned, current) {
+		return fmt.Errorf("%w: staging directory replaced", ErrArtifact)
+	}
+
+	return nil
+}
+
+// RemoveStagedDir removes only the empty directory pinned by root.
+func RemoveStagedDir(root *os.Root) error {
+	parent, name, err := OpenParent(root.Name())
+	if err != nil {
+		return err
+	}
+	if err = CheckStagedDir(parent, root); err == nil {
+		err = RemoveTemp(parent.Remove, name)
+	}
+
+	return errors.Join(err, parent.Close())
+}
+
+// PinnedParent returns the directory identity only if path still resolves to root.
+func PinnedParent(root *os.Root, path string) (os.FileInfo, error) {
+	pinned, err := root.Stat(".")
+	if err != nil {
+		return nil, fmt.Errorf("stat pinned directory %s: %w", path, err)
+	}
+	current, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat directory %s: %w", path, err)
+	}
+	if !os.SameFile(pinned, current) {
+		return nil, fmt.Errorf("%w: directory changed: %s", ErrArtifact, path)
+	}
+
+	return pinned, nil
 }
 
 // OpenParent pins the destination directory and returns the final component separately.
@@ -189,54 +291,60 @@ func SplitParent(path string) (string, string, error) {
 // StageFile prepares a synced sibling with AtomicWrite's metadata policy.
 // The caller must rename or remove the returned name relative to root.
 func StageFile(root *os.Root, base string, data []byte, syncFile func(*os.File) error) (string, error) {
-	return stageFile(root, base, data, DefaultConfigMode, (*os.File).Chown, syncFile)
+	name, _, err := stageFile(root, base, writeBytes(data), DefaultConfigMode, (*os.File).Chown, syncFile)
+
+	return name, err
 }
 
 func stageFile(
 	root *os.Root,
 	base string,
-	data []byte,
+	write func(*os.File) error,
 	defaultMode os.FileMode,
 	chown func(*os.File, int, int) error,
 	syncFile func(*os.File) error,
-) (string, error) {
-	mode, owner, err := detectExistingFileMeta(root, base, defaultMode)
-	if err != nil {
-		return "", err
-	}
+) (string, os.FileInfo, error) {
 	name := ".georoute-tmp-" + rand.Text()
 	tmp, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, SecretFileMode)
 	if err != nil {
-		return "", fmt.Errorf("create temp: %w", err)
+		return "", nil, fmt.Errorf("create temp: %w", err)
 	}
-	writeErr := writeStaged(tmp, data, mode, owner, chown, syncFile)
+	info, err := tmp.Stat()
+	if err != nil {
+		return "", nil, errors.Join(fmt.Errorf("stat temp: %w", err), tmp.Close())
+	}
+	writeErr := write(tmp)
+	if writeErr == nil {
+		writeErr = finishStaged(tmp, root, base, defaultMode, chown, syncFile)
+	}
 	if err = errors.Join(writeErr, tmp.Close()); err != nil {
-		return "", errors.Join(err, RemoveTemp(root.Remove, name))
+		return "", nil, errors.Join(err, RemoveStaged(root, name, info))
 	}
 
-	return name, nil
+	return name, info, nil
 }
 
-func writeStaged(
+func finishStaged(
 	tmp *os.File,
-	data []byte,
-	mode os.FileMode,
-	owner *syscall.Stat_t,
+	root *os.Root,
+	base string,
+	defaultMode os.FileMode,
 	chown func(*os.File, int, int) error,
 	syncFile func(*os.File) error,
 ) error {
-	if _, err := tmp.Write(data); err != nil {
-		return fmt.Errorf("write tmp: %w", err)
+	mode, owner, err := detectExistingFileMeta(root, base, defaultMode)
+	if err != nil {
+		return err
 	}
-	if err := tmp.Chmod(mode); err != nil {
+	if err = tmp.Chmod(mode); err != nil {
 		return fmt.Errorf("chmod tmp: %w", err)
 	}
 	if owner != nil {
-		if err := chown(tmp, int(owner.Uid), int(owner.Gid)); err != nil {
+		if err = chown(tmp, int(owner.Uid), int(owner.Gid)); err != nil {
 			return fmt.Errorf("%w: chown %s: %w", ErrPreserveOwner, tmp.Name(), err)
 		}
 	}
-	if err := syncFile(tmp); err != nil {
+	if err = syncFile(tmp); err != nil {
 		return fmt.Errorf("sync tmp: %w", err)
 	}
 

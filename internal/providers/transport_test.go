@@ -34,7 +34,9 @@ func TestFetcherDryRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	release()
+	if cleanupErr := release(); cleanupErr != nil {
+		t.Fatal(cleanupErr)
+	}
 	fetcher.DryRun = true
 	srv.Close()
 	ref := cacheRef(t, cache)
@@ -47,7 +49,9 @@ func TestFetcherDryRun(t *testing.T) {
 		if openErr != nil || path != file {
 			t.Fatalf("read-only open = %q, err=%v", path, openErr)
 		}
-		cleanup()
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			t.Fatal(cleanupErr)
+		}
 	}
 	spec.CacheTTL = 0
 	requireOpenFailure(t, fetcher, spec, ErrDownload)
@@ -170,7 +174,9 @@ func TestFetcherManagedStaging(t *testing.T) {
 			if err != nil || string(got) != "feed" {
 				t.Fatalf("download = %q, err=%v", got, err)
 			}
-			cleanup()
+			if cleanupErr := cleanup(); cleanupErr != nil {
+				t.Fatal(cleanupErr)
+			}
 			if tc.key == "" {
 				requireEmptyDir(t, cache)
 
@@ -193,6 +199,32 @@ func TestFetcherManagedStaging(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCleanupPreservesReplacedStageDirectory(t *testing.T) {
+	t.Parallel()
+	stage, err := newStagingFile(t.TempDir(), os.CreateTemp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if closeErr := stage.cleanup(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	})
+	dir := stage.root.Name()
+	moved := dir + ".moved"
+	if err = os.Rename(dir, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err = stage.cleanup(); !errors.Is(err, ErrFormat) {
+		t.Fatalf("expected changed directory error: %v", err)
+	}
+	requireEmptyDir(t, dir)
+	requireEmptyDir(t, moved)
 }
 
 func TestFetcherRejectsUnmanagedStaging(t *testing.T) {

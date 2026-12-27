@@ -77,12 +77,13 @@ Use `phases.total.wall_ns` for the cycle deadline. The standard `ns/op` covers t
 
 | Phase | Work included |
 |---|---|
-| `ingest` | ASN catalog, RIR delegated records, IPinfo CSV and blocklist |
-| `dfz` | Binary MRT TABLE_DUMP_V2 parsing, origin selection and snapshot merge |
-| `rpki` | VRP JSON decoding and index construction |
-| `merge` | ASN enrichment, origin validation, sweep, policy aggregation and optional DFZ intersection, excluding the oracle |
-| `oracle` | Two [verifySweepOracle](../../internal/provenance/merge.go) calls per cycle in either DFZ mode, one per address family |
-| `render` | Cover selection and CIDR text for both families, without publication |
+| `ingest` | Initial VRP validation, ASN catalog, RIR delegated records, IPinfo CSV and blocklist |
+| `dfz` | MRT TABLE_DUMP_V2 validation and target envelope expansion by ASN |
+| `replay` | Second snapshot pass, overlap filtering, sorting and spill |
+| `rpki` | Streaming JSON validation and VRP selection |
+| `merge` | Shard merge, VRP indexing, origin validation, policies and DFZ, excluding oracle and render time |
+| `oracle` | Sum of [verifySweepOracle](../../internal/provenance/merge.go) calls for shards with target intervals |
+| `render` | Disk staging with a 32 KiB buffer, batch minimality checks, IPv4 and combined SHA-256 without publication |
 | `total` | Elapsed time from ingestion through rendering, including intermediate sampling |
 
 Each phase reports elapsed `wall_ns` and process `cpu_ns` from user plus system time via `getrusage`.
@@ -123,12 +124,43 @@ go test -p=1 -parallel=1 -run='^$' -fuzz=FuzzMergeAssociativityAndOrderIndepende
 ## Decision gates
 
 Use #15 before #16 as the baseline for #16, #32 and #33. Repeat after #38 and #16.
-Since #38, the profile requires two oracle calls in both modes. Two additional VRPs authorize AS64511 for the first IPv4 and IPv6 announcements within the same JSON size limit.
+The [streaming profile](architecture.md) requires at least two oracle calls in both modes. Two additional VRPs authorize AS64511 for the first IPv4 and IPv6 announcements within the same JSON size limit.
 Keep the same inputs and limits. Attach the SHA, JSON and exit status for each run.
 
 - **#16** requires both `memory.peak` and VmHWM ≤ 128 MiB and each cycle ≤ 300 seconds without an out-of-memory kill.
 - **#32** becomes a GA blocker for #22 if the oracle pushes a cycle over 300 seconds at 50% CPU. Check that `total - oracle` fits the deadline. Repeat #15 after #32 before releasing #22.
 - If the process dies, capture `memory.events` and the last phase marker before cgroup removal. Missing counters or an incomplete cycle cannot prove compliance. An out-of-memory kill alone cannot attribute a timeout to the oracle.
+
+## Streaming results for #16 (`systemd256m`)
+
+The measurements include streaming output to a temporary file.
+On Linux the profile fails if `memory.peak` or `memory.events` is unreadable or empty.
+It checks cgroup limits and requires zero `oom` and `oom_kill`.
+For the full corpus it checks the recorded digests, VRP count and exact number of invalid origins.
+The profile excludes publication, FRR and GoBGP rendering.
+
+Both DFZ modes passed `TestSystemdBudgetProfile` under Linux cgroup v2 (exit code `0` each).
+Each row shows wall time per cycle and the highest memory readings across both cycles.
+
+- Host: `Linux 6.12.0-208.112.5.4.el10uek.x86_64`, `AMD EPYC 9374F`, `Go 1.27.5`, `Podman 6.1.4`.
+- `Containerfile.dev` image: `fcbf70446b22d0d91532901d30436446b935a5ac29e655707072af2fb1a12335`.
+- Limits: `memory.max=268435456`, `memory.high=134217728`, `memory.swap.max=0`, `cpu.max=50000 100000`.
+- Corpus: `seed=21`, `geo_records=4194304`, `vrp_bytes=134217728`, `vrps=2235881`, `mrt_prefixes=1048576`.
+
+| `dfz` | Cold cache (s) | Warm cache (s) | `memory.peak` | `VmHWM` | `after_gc.heap_alloc` (B, cold / warm) |
+|---|---:|---:|---:|---:|---:|
+| `false` | 40.58 | 44.59 | 35303424 B (33.67 MiB) | 30932992 B (29.50 MiB) | 455160 / 509968 |
+| `true` | 40.51 | 39.80 | 36352000 B (34.67 MiB) | 40833024 B (38.94 MiB) | 456088 / 511344 |
+
+For each mode, both cycles produced identical counts and the same SHA-256 digest.
+
+| `dfz` | `ipv4` | `ipv6` | `dropped` | `oracle_calls` | `digest` |
+|---|---:|---:|---:|---:|---|
+| `false` | 1507046 | 1507048 | 1048576 | 1312 | `ae44f3f9ca8abf6ea3651759856abff2e69a7b0975ca23e6094d68feab3f6769` |
+| `true` | 65538 | 65538 | 1048576 | 1568 | `f930ac1ed4de5773fd603e3512f396771d6708a4aaa4aed8d7828b89c9ab10ea` |
+
+All `memory.events` counters were zero in both runs
+(`low`, `high`, `max`, `oom`, `oom_kill`, `oom_group_kill`).
 
 ## Recorded baseline (`d2ca4a6` + benchmark harness)
 

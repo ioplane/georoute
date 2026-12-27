@@ -209,7 +209,10 @@ func (a artifactFile) resolve() (artifactPath, error) {
 	var dir os.FileInfo
 	stat, name := os.Stat, a.path
 	if a.root != nil {
-		dir, err = pinnedParent(a.root, parent)
+		dir, err = fsio.PinnedParent(a.root, parent)
+		if errors.Is(err, fsio.ErrArtifact) {
+			return artifactPath{}, fmt.Errorf("%w: %w", ErrInvalidStartup, err)
+		}
 		stat, name = a.root.Lstat, base
 	} else {
 		dir, err = statOptional(os.Stat, parent)
@@ -484,22 +487,6 @@ func (f *Flags) checkPinnedPaths(feed, signed *os.Root, before []artifactPath) e
 	}
 
 	return nil
-}
-
-func pinnedParent(root *os.Root, path string) (os.FileInfo, error) {
-	pinned, err := root.Stat(".")
-	if err != nil {
-		return nil, fmt.Errorf("stat pinned directory %s: %w", path, err)
-	}
-	current, err := os.Stat(path)
-	if err != nil {
-		return nil, fmt.Errorf("stat directory %s: %w", path, err)
-	}
-	if !os.SameFile(pinned, current) {
-		return nil, fmt.Errorf("%w: directory changed before staging: %s", ErrInvalidStartup, path)
-	}
-
-	return pinned, nil
 }
 
 func (ops pairOps) stagePair(feed, signed *pairFile, data, signature []byte) error {

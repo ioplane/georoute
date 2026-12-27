@@ -116,6 +116,7 @@ func FeedURL(country string) string {
 // FetchOpts configures live RIPE Stat retrieval with optional gzip cache fallback.
 type FetchOpts struct {
 	RootCAs           *x509.CertPool
+	PinCache          func(string, os.FileInfo, []byte) error
 	OnStale           func(string)
 	Now               func() time.Time
 	Sleep             func(context.Context, time.Duration) error
@@ -206,7 +207,7 @@ func FetchWithCache(ctx context.Context, opts FetchOpts) (*Response, Source, tim
 		if cache.dir != nil {
 			defer fsio.CloseQuietly(cache.dir)
 		}
-		cached, _, cacheErr := cache.read(math.MaxInt64, identity)
+		cached, _, cacheErr := cache.read(math.MaxInt64, identity, nil)
 		if cacheErr == nil { // fail-silent-ok: an unusable cache forces an unconditional request
 			prior = cached.generation()
 		}
@@ -230,7 +231,7 @@ func (opts FetchOpts) fallback(
 	if ctx.Err() != nil || !sourcehttp.Transient(cause) || opts.CachePath == "" || opts.CacheMaxAge <= 0 {
 		return nil, 0, 0, cause
 	}
-	cached, age, err := cache.read(opts.CacheMaxAge, identity)
+	cached, age, err := cache.read(opts.CacheMaxAge, identity, opts.PinCache)
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("fetch failed and cache unusable: fetch=%w cache=%w", cause, err)
 	}
@@ -486,6 +487,7 @@ func (s *snapshot) generation() generation {
 
 type cacheFile struct {
 	dir  *os.File
+	path string
 	name string
 }
 
@@ -505,7 +507,7 @@ func openCache(path string, create bool) (cacheFile, error) {
 		return cacheFile{}, fmt.Errorf("%w: open cache directory: %w", ErrCacheCorrupt, err)
 	}
 
-	return cacheFile{dir: parent, name: base}, nil
+	return cacheFile{dir: parent, path: path, name: base}, nil
 }
 
 func (opts FetchOpts) commitResponse(
@@ -529,7 +531,7 @@ func (opts FetchOpts) commitResponse(
 		}
 	}
 	if live.notModified {
-		current, _, err := cache.read(math.MaxInt64, identity)
+		current, _, err := cache.read(math.MaxInt64, identity, nil)
 		if err != nil {
 			return err
 		}
@@ -649,26 +651,36 @@ func readCached(path string, maxAge time.Duration) (*snapshot, time.Duration, er
 	}
 	defer fsio.CloseQuietly(cache.dir)
 
-	return cache.read(maxAge, "")
+	return cache.read(maxAge, "", nil)
 }
 
-func (c cacheFile) read(maxAge time.Duration, identity string) (*snapshot, time.Duration, error) {
+func (c cacheFile) open() (*os.File, error) {
 	if c.dir == nil {
-		return nil, 0, ErrCacheMissing
+		return nil, ErrCacheMissing
 	}
-	path := c.name
 	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
-	fd, err := unix.Openat(int(c.dir.Fd()), path, flags, 0)
+	fd, err := unix.Openat(int(c.dir.Fd()), c.name, flags, 0)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return nil, 0, fmt.Errorf("%w: %s", ErrCacheMissing, path)
+			return nil, fmt.Errorf("%w: %s", ErrCacheMissing, c.name)
 		}
 
-		return nil, 0, fmt.Errorf("open cache %s: %w", path, err)
+		return nil, fmt.Errorf("open cache %s: %w", c.name, err)
 	}
-	f := os.NewFile(uintptr(fd), path)
+
+	return os.NewFile(uintptr(fd), c.name), nil
+}
+
+func (c cacheFile) read(
+	maxAge time.Duration, identity string, pin func(string, os.FileInfo, []byte) error,
+) (*snapshot, time.Duration, error) {
+	f, err := c.open()
+	if err != nil {
+		return nil, 0, err
+	}
 	defer fsio.CloseQuietly(f)
 
+	path := c.name
 	info, err := f.Stat()
 	if err != nil {
 		return nil, 0, fmt.Errorf("stat cache %s: %w", path, err)
@@ -684,7 +696,13 @@ func (c cacheFile) read(maxAge time.Duration, identity string) (*snapshot, time.
 		return nil, age, fmt.Errorf("%w: %s age=%s max=%s", ErrCacheStale, path, age, maxAge)
 	}
 
-	raw, err := readBoundedGzip(f, path, identity)
+	// Pin the compressed bytes consumed by this decoder, independently of the JSON generation.
+	var input io.Reader = f
+	digest := sha256.New()
+	if pin != nil {
+		input = io.TeeReader(f, digest)
+	}
+	raw, err := readBoundedGzip(input, path, identity)
 	if err != nil {
 		return nil, age, fmt.Errorf("%w: %w", ErrCacheCorrupt, err)
 	}
@@ -693,16 +711,28 @@ func (c cacheFile) read(maxAge time.Duration, identity string) (*snapshot, time.
 	if err != nil {
 		return nil, age, err
 	}
-	modified := info.ModTime()
-	if !resp.Updated.IsZero() && resp.Updated.Before(modified) {
-		modified = resp.Updated
+	if pin != nil {
+		if _, age, err = resp.checkAge(info.ModTime(), maxAge); err != nil {
+			return nil, age, err
+		}
+		if err = pin(c.path, info, digest.Sum(nil)); err != nil {
+			return nil, age, fmt.Errorf("pin RIPE cache: %w", err)
+		}
 	}
-	age = time.Since(modified)
+
+	return resp.checkAge(info.ModTime(), maxAge)
+}
+
+func (s *snapshot) checkAge(modified time.Time, maxAge time.Duration) (*snapshot, time.Duration, error) {
+	if !s.Updated.IsZero() && s.Updated.Before(modified) {
+		modified = s.Updated
+	}
+	age := time.Since(modified)
 	if age < 0 || age > maxAge {
 		return nil, age, ErrCacheStale
 	}
 
-	return resp, age, nil
+	return s, age, nil
 }
 
 func decodeCached(raw []byte) (*snapshot, error) {

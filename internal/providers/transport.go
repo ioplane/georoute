@@ -5,6 +5,7 @@
 package providers
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -67,18 +68,14 @@ type Policy struct {
 	AllowTLS12Sources bool
 }
 
-type fetcherConfig struct {
-	Client    *http.Client
-	CacheDir  string
-	UserAgent string
-}
-
 // Fetcher downloads and caches external provider artifacts with HTTPS enforcement,
 // bounded redirects, size caps, and credential redaction.
 type Fetcher struct {
-	fetcherConfig
-	Policy
-
+	Passes                *Passes
+	Client                *http.Client
+	CacheDir              string
+	UserAgent             string
+	Policy                Policy
 	MaxBytes              int64
 	AllowInsecureLoopback bool
 	DryRun                bool
@@ -88,6 +85,7 @@ type Fetcher struct {
 // CacheKey identifies the adapter and database. Validate must parse the entire
 // file and reject empty data. Open calls it once, before publishing or returning.
 type RequestSpec struct {
+	pinned     *pinnedFile
 	Headers    map[string]string
 	Token      *ipintel.Token
 	Validate   func(*io.SectionReader) error
@@ -95,6 +93,8 @@ type RequestSpec struct {
 	CacheKey   string
 	CacheTTL   time.Duration
 	BearerAuth bool
+	// LocalOnly restricts operator files to the filesystem and permits empty lists.
+	LocalOnly bool
 	// Check the same token's query-authenticated entry on a Bearer cache miss.
 	queryAuthFallback bool
 	probe             bool
@@ -177,18 +177,21 @@ func validateFetchURL(u *url.URL, allowLoopback bool) error {
 	return fmt.Errorf("%w: HTTPS required (got scheme %q)", ErrConfig, u.Scheme)
 }
 
+func keepSource() error { return nil }
+
 // Open resolves spec.URLOrPath from a local file or remote HTTPS origin (with
 // optional atomic disk caching). Parse in Validate, where the verified file
 // is still open. The returned path is for bookkeeping only.
+// On success, call the returned cleanup function once and check its error.
 // Dry runs accept only local files and fresh cache entries.
-func (f *Fetcher) Open(ctx context.Context, spec RequestSpec) (string, func(), error) {
+func (f *Fetcher) Open(ctx context.Context, spec RequestSpec) (string, func() error, error) {
 	if err := ctx.Err(); err != nil {
 		return "", nil, fmt.Errorf("%w: open source: %w", ErrDownload, err)
 	}
 	if strings.TrimSpace(spec.URLOrPath) == "" {
 		return "", nil, fmt.Errorf("%w: empty source URL or path", ErrConfig)
 	}
-	if !spec.probe && !isHTTPURL(spec.URLOrPath) {
+	if spec.LocalOnly || (!spec.probe && !isHTTPURL(spec.URLOrPath)) {
 		return f.openLocal(spec)
 	}
 
@@ -201,7 +204,7 @@ func localPath(path string) bool {
 	return err == nil && u.Scheme == "" && u.Host == "" && !strings.ContainsAny(path, "?#")
 }
 
-func (f *Fetcher) openLocal(spec RequestSpec) (string, func(), error) {
+func (f *Fetcher) openLocal(spec RequestSpec) (string, func() error, error) {
 	if !localPath(spec.URLOrPath) {
 		return "", nil, fmt.Errorf("%w: invalid source URL", ErrConfig)
 	}
@@ -210,23 +213,22 @@ func (f *Fetcher) openLocal(spec RequestSpec) (string, func(), error) {
 		return "", nil, err
 	}
 	defer closeQuietly(file)
+	defer fsio.DropPages(file)
 	info, err := file.Stat()
 	if err != nil {
 		return "", nil, fmt.Errorf("%w: stat local file: %w", ErrDownload, err)
 	}
-	if info.Size() <= 0 || info.Size() > f.effectiveMaxBytes() {
+	if (info.Size() <= 0 && !spec.LocalOnly) || info.Size() > f.effectiveMaxBytes() {
 		return "", nil, fmt.Errorf("%w: invalid local file size", ErrFormat)
 	}
-	if spec.Validate != nil {
-		if err := spec.Validate(io.NewSectionReader(file, 0, info.Size())); err != nil {
-			return "", nil, err
-		}
+	if err := spec.validateFile(file, info); err != nil {
+		return "", nil, err
 	}
 
-	return spec.URLOrPath, func() {}, nil
+	return spec.URLOrPath, keepSource, nil
 }
 
-func (f *Fetcher) openRemote(ctx context.Context, spec RequestSpec) (string, func(), error) {
+func (f *Fetcher) openRemote(ctx context.Context, spec RequestSpec) (string, func() error, error) {
 	u, err := url.Parse(spec.URLOrPath)
 	if err != nil {
 		return "", nil, fmt.Errorf("%w: invalid source URL", ErrConfig)
@@ -238,7 +240,7 @@ func (f *Fetcher) openRemote(ctx context.Context, spec RequestSpec) (string, fun
 	return f.resolveCache(ctx, spec, u)
 }
 
-func (f *Fetcher) resolveCache(ctx context.Context, spec RequestSpec, u *url.URL) (string, func(), error) {
+func (f *Fetcher) resolveCache(ctx context.Context, spec RequestSpec, u *url.URL) (string, func() error, error) {
 	cacheDir, err := ResolveCacheDir(f.CacheDir)
 	if err != nil {
 		return "", nil, err
@@ -258,7 +260,7 @@ func (f *Fetcher) resolveCache(ctx context.Context, spec RequestSpec, u *url.URL
 		return "", nil, err
 	}
 	if path != "" {
-		return path, func() {}, nil
+		return path, keepSource, nil
 	}
 	if f.DryRun && spec.probe {
 		if prior != nil {
@@ -277,7 +279,7 @@ func (f *Fetcher) resolveCache(ctx context.Context, spec RequestSpec, u *url.URL
 // ProbeHEAD checks whether an HTTPS URL returns 200 OK without downloading its body.
 func (f *Fetcher) ProbeHEAD(ctx context.Context, rawURL string) (bool, error) {
 	var exists bool
-	err := f.Retry.Do(ctx, func() error {
+	err := f.Policy.Retry.Do(ctx, func() error {
 		var probeErr error
 		exists, probeErr = f.probe(ctx, rawURL)
 
@@ -332,18 +334,51 @@ func (f *Fetcher) requireArchive(ctx context.Context, src string) error {
 	return nil
 }
 
-func newStagingFile(cacheDir string, createTemp func(string, string) (*os.File, error)) (*os.File, error) {
+type stagedDownload struct {
+	file *os.File
+	root *os.Root
+	info os.FileInfo
+}
+
+func newStagingFile(
+	cacheDir string, createTemp func(string, string) (*os.File, error),
+) (*stagedDownload, error) {
 	stage, err := os.MkdirTemp(cacheDir, ".staging-*")
 	if err != nil {
 		return nil, fmt.Errorf("%w: create staging directory: %w", ErrDownload, err)
 	}
+	root, err := os.OpenRoot(stage)
+	if err != nil {
+		return nil, fmt.Errorf("%w: pin staging directory: %w", ErrDownload, err)
+	}
 	tmp, err := createTemp(stage, ".georoute-dl-*")
 	if err != nil {
 		return nil, errors.Join(fmt.Errorf("%w: create staging file: %w", ErrDownload, err),
-			fsio.RemoveTemp(os.Remove, stage))
+			fsio.RemoveStagedDir(root), root.Close())
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		return nil, errors.Join(fmt.Errorf("%w: pin download: %w", ErrDownload, err), tmp.Close(), root.Close())
 	}
 
-	return tmp, nil
+	return &stagedDownload{file: tmp, root: root, info: info}, nil
+}
+
+func (s *stagedDownload) cleanup() error {
+	if s.root == nil {
+		return nil
+	}
+	err := fsio.RemoveStaged(s.root, filepath.Base(s.file.Name()), s.info)
+	if err == nil {
+		err = fsio.RemoveStagedDir(s.root)
+	}
+	if errors.Is(err, fsio.ErrArtifact) {
+		err = fmt.Errorf("%w: discard download: %w", ErrFormat, err)
+	}
+	err = errors.Join(err, s.file.Close(), s.root.Close())
+	s.root = nil
+
+	return err
 }
 
 type transfer struct {
@@ -354,7 +389,7 @@ type transfer struct {
 
 func (f *Fetcher) download(
 	ctx context.Context, spec RequestSpec, cacheDir, ref string, prior *cacheEntry,
-) (string, func(), error) {
+) (string, func() error, error) {
 	if f.DryRun {
 		return "", nil, fmt.Errorf("%w: dry-run requires a local file or fresh cache entry", ErrDownload)
 	}
@@ -369,25 +404,26 @@ func (f *Fetcher) download(
 	}
 	var (
 		path string
-		done func()
+		done func() error
 	)
 	state := transfer{prior: prior}
-	err := f.Retry.Do(ctx, func() error {
+	err := f.Policy.Retry.Do(ctx, func() error {
 		var attemptErr error
 		path, done, attemptErr = f.attempt(ctx, spec, cacheDir, ref, &state)
 
 		return attemptErr
 	})
-	if err != nil && done != nil {
-		done()
-	}
-	if ctx.Err() != nil {
-		return "", nil, fmt.Errorf("%w: download canceled: %w", ErrDownload, ctx.Err())
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		if done != nil {
+			err = errors.Join(err, done())
+		}
+
+		return "", nil, errors.Join(err, fmt.Errorf("%w: download canceled: %w", ErrDownload, cancelErr))
 	}
 	if err == nil {
 		return path, done, nil
 	}
-	if prior == nil || f.MaxStaleAge <= 0 || !sourcehttp.Transient(err) {
+	if prior == nil || f.Policy.MaxStaleAge <= 0 || !sourcehttp.Transient(err) {
 		return "", nil, fmt.Errorf("download: %w", err)
 	}
 	path, fallbackErr := f.useCached(ctx, spec, ref, prior, nil)
@@ -395,84 +431,86 @@ func (f *Fetcher) download(
 		return "", nil, errors.Join(err, fallbackErr)
 	}
 
-	return path, func() {}, nil
+	return path, keepSource, nil
 }
 
 func (f *Fetcher) attempt(
 	ctx context.Context, spec RequestSpec, cacheDir, ref string, state *transfer,
-) (string, func(), error) {
+) (string, func() error, error) {
 	if spec.probe {
 		if err := f.requireArchive(ctx, spec.URLOrPath); err != nil {
 			return "", nil, err
 		}
 	}
-	tmp, err := newStagingFile(cacheDir, os.CreateTemp)
+	stage, err := newStagingFile(cacheDir, os.CreateTemp)
 	if err != nil {
 		return "", nil, err
 	}
-	tmpName := tmp.Name()
-	stage := filepath.Dir(tmpName)
-	cleanup := func() error {
-		return errors.Join(fsio.RemoveTemp(os.Remove, tmpName), fsio.RemoveTemp(os.Remove, stage))
-	}
 	digest := sha256.New()
-	err = f.streamIntoFile(ctx, spec, io.MultiWriter(tmp, digest), state)
+	err = f.streamIntoFile(ctx, spec, io.MultiWriter(stage.file, digest), state)
 	if err != nil || state.notModified {
-		if cleanErr := errors.Join(tmp.Close(), cleanup()); cleanErr != nil {
+		if cleanErr := stage.cleanup(); cleanErr != nil {
 			return "", nil, fmt.Errorf("%w: discard download: %w", ErrDownload, cleanErr)
 		}
 		if err != nil {
 			return "", nil, err
 		}
+
 		path, cacheErr := f.useCached(ctx, spec, ref, state.prior, &state.validators)
 		if cacheErr != nil {
 			return "", nil, cacheErr
 		}
 
-		return path, func() {}, nil
+		return path, keepSource, nil
 	}
-	if err = spec.finishDownload(tmp); err != nil {
-		return "", nil, errors.Join(err, cleanup())
+	sum := digest.Sum(nil)
+	if err = spec.finishDownload(stage, sum); err != nil {
+		return "", nil, errors.Join(err, stage.cleanup())
 	}
 	if ref == "" {
-		return tmpName, func() {
-			removeQuietly(tmpName)
-			removeQuietly(stage)
-		}, nil
+		if spec.pinned != nil {
+			// The staged file itself must survive replay with its original identity.
+			spec.pinned.published = true
+		}
+
+		// Keep the inode allocated until cleanup even if the path is unlinked.
+		return stage.file.Name(), stage.cleanup, nil
 	}
 	if err = ctx.Err(); err != nil {
-		return "", nil, errors.Join(fmt.Errorf("%w: publish canceled: %w", ErrDownload, err), cleanup())
+		return "", nil, errors.Join(fmt.Errorf("%w: prepare cache publication: %w", ErrDownload, err), stage.cleanup())
 	}
-	path, done, err := publishCache(ctx, tmpName, ref, digest.Sum(nil), state.validators)
-	if err = errors.Join(err, cleanup()); err != nil {
+	path, done, err := publishCache(ctx, stage, ref, sum, state.validators)
+	if err = errors.Join(err, stage.cleanup()); err != nil {
 		return "", nil, err
 	}
 
 	return path, done, nil
 }
 
-func (spec RequestSpec) finishDownload(tmp *os.File) error {
-	info, err := tmp.Stat()
+func (spec RequestSpec) finishDownload(stage *stagedDownload, digest []byte) error {
+	info, err := stage.file.Stat()
 	if err != nil {
-		return errors.Join(fmt.Errorf("%w: stat staging: %w", ErrDownload, err), tmp.Close())
+		return fmt.Errorf("%w: stat staging: %w", ErrDownload, err)
 	}
-	if err := spec.validateRemote(io.NewSectionReader(tmp, 0, info.Size())); err != nil {
-		return errors.Join(err, tmp.Close())
+	stage.info = info
+	if err := spec.validateFile(stage.file, info); err != nil {
+		return remoteValidationError(err)
+	}
+	if spec.pinned != nil && !bytes.Equal(spec.pinned.digest, digest) {
+		return fmt.Errorf("%w: parsed snapshot SHA-256 mismatch", ErrFormat)
 	}
 
-	return syncAndClose(tmp)
+	return syncStaged(stage.file)
 }
 
-func syncAndClose(tmp *os.File) error {
+func syncStaged(tmp *os.File) error {
 	if err := tmp.Chmod(cacheFileMode); err != nil {
-		return errors.Join(fmt.Errorf("%w: chmod staging: %w", ErrDownload, err), tmp.Close())
+		return fmt.Errorf("%w: chmod staging: %w", ErrDownload, err)
 	}
 	if err := tmp.Sync(); err != nil {
-		return errors.Join(fmt.Errorf("%w: sync staging: %w", ErrDownload, err), tmp.Close())
+		return fmt.Errorf("%w: sync staging: %w", ErrDownload, err)
 	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("%w: close staging: %w", ErrDownload, err)
-	}
+	fsio.DropPages(tmp)
 
 	return nil
 }
@@ -802,14 +840,6 @@ func closeQuietly(c io.Closer) {
 	if c != nil {
 		if err := c.Close(); err != nil {
 			return // fail-silent-ok: best-effort cleanup on read-only or failed stream
-		}
-	}
-}
-
-func removeQuietly(path string) {
-	if path != "" {
-		if err := os.Remove(path); err != nil {
-			return // fail-silent-ok: best-effort temporary file removal
 		}
 	}
 }

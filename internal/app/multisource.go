@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/netip"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -40,8 +41,6 @@ const (
 var ErrMultiSource = errors.New("invalid multi-source configuration")
 
 // RegisterMultiSourceFlags binds all --sources, provider, RPKI, and provenance flags onto fs.
-//
-//nolint:funlen // Declarative CLI flag registration table for multi-source providers.
 func RegisterMultiSourceFlags(fs *flag.FlagSet, mf *MultiSourceFlags) {
 	fs.StringVar(&mf.Sources, "sources", "",
 		"comma-separated autonomous sources: rir,ripe,ipinfo,iplocate,dbip,ip2location,geofeed,mrt,bgptools,ipintel")
@@ -81,6 +80,10 @@ func RegisterMultiSourceFlags(fs *flag.FlagSet, mf *MultiSourceFlags) {
 		"IP2Location database code (e.g. DB1LITEIPV6) or local ZIP/CSV path")
 	fs.StringVar(&mf.IP2ProxyDB, "ip2proxy-db", "",
 		"optional IP2Proxy database code (e.g. PX1LITEIPV6, PX2LITEIPV6) or local ZIP/CSV path")
+	registerRoutingFlags(fs, mf)
+}
+
+func registerRoutingFlags(fs *flag.FlagSet, mf *MultiSourceFlags) {
 	fs.StringVar(&mf.GeofeedSources, "geofeed-sources", "",
 		"comma-separated RFC 8805 geofeed CSV file paths or HTTPS URLs")
 	fs.StringVar(&mf.MRTSources, "mrt-sources", "",
@@ -229,9 +232,6 @@ func validateProviderInputs(f Flags, hasSet map[string]bool) error {
 
 func parseExcludedProviders(raw string) (map[provenance.ProviderType]bool, error) {
 	items := splitCSVList(raw)
-	if len(items) == 0 {
-		return nil, nil //nolint:nilnil // Empty filter means zero excluded provider classes.
-	}
 	out := make(map[provenance.ProviderType]bool, len(items))
 	for _, item := range items {
 		if strings.EqualFold(item, "proxy") || strings.EqualFold(item, "tor") {
@@ -251,9 +251,6 @@ func parseExcludedProviders(raw string) (map[provenance.ProviderType]bool, error
 
 func parsePolicyFilter(raw string) (map[provenance.Policy]bool, error) {
 	items := splitCSVList(raw)
-	if len(items) == 0 {
-		return nil, nil //nolint:nilnil // Empty filter keeps all routable policies (201, 202, 203).
-	}
 	out := make(map[provenance.Policy]bool, len(items))
 	for _, item := range items {
 		pol := provenance.Policy(strings.TrimSpace(item))
@@ -295,7 +292,6 @@ func runMultiSource(
 	logger.Info("starting autonomous multi-source ingestion",
 		slog.String("sources", strings.Join(selected, ",")))
 
-	start := time.Now()
 	fetcher := f.sourcePolicy(m).NewFetcher(
 		f.Multi.SourcesCacheDir,
 		userAgentString(version),
@@ -305,96 +301,50 @@ func runMultiSource(
 	)
 	defer fetcher.Client.CloseIdleConnections()
 
-	combined, vrpTable, extraBlocks, err := collectAllSources(ctx, f, version, fetcher, selected, logger, m)
-	if err != nil {
-		return err
-	}
-
-	merged, err := mergeMultiSourceSnapshot(f, combined, vrpTable, extraBlocks)
-	if err != nil {
-		return err
-	}
-
-	v4Agg, v6Agg, err := selectPolicyFilteredCovers(f, merged)
-	if err != nil {
-		return err
-	}
-	logger.Info("multi-source merge completed",
-		slog.Int("v4_count", len(v4Agg)),
-		slog.Int("v6_count", len(v6Agg)),
-		slog.Int("rpki_dropped", merged.RPKIDropped),
-		slog.Duration("duration", time.Since(start)))
-
-	if m != nil {
-		m.SetPrefixCount("v4", "merged", len(v4Agg))
-		m.SetPrefixCount("v6", "merged", len(v6Agg))
-	}
-
-	return dispatchTarget(ctx, f, logger, m, v4Agg, v6Agg)
-}
-
-func collectAllSources(
-	ctx context.Context,
-	f Flags,
-	version string,
-	fetcher *providers.Fetcher,
-	selected []string,
-	logger *slog.Logger,
-	m *telemetry.Metrics,
-) (*providers.Snapshot, *provenance.VRPTable, []netip.Prefix, error) {
-	combined := providers.NewSnapshot()
-	if f.Multi.ASNCatalogSource != "" {
-		catSnap, err := providers.FetchASNCatalog(ctx, fetcher, f.Multi.ASNCatalogSource, f.CacheRefreshTTL)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("load ASN catalog: %w", err)
+	cycle := newMultiCycle(f, fetcher, logger, m)
+	out := multiOutput{target: f.Target}
+	cycle.output.emit = out.stage
+	if f.Target == TargetFile {
+		if err = validateFileTargetMode(f.TargetMode); err != nil {
+			return err
 		}
-		combined.Merge(catSnap)
-	}
 
-	var extraBlocks []netip.Prefix
-	if err := appendOperatorExtrasAndBlocklists(ctx, f, fetcher, logger, combined, &extraBlocks); err != nil {
-		return nil, nil, nil, err
-	}
-	var vrpTable *provenance.VRPTable
-	if f.Multi.RPKIVRPSource != "" {
-		var err error
-		vrpTable, err = providers.FetchVRPTable(ctx, fetcher, f.Multi.RPKIVRPSource, 0)
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("load RPKI VRPs: %w", err)
-		}
-		logger.Info("RPKI VRP table loaded", slog.Int("vrp_count", vrpTable.Len()))
-	}
-
-	for _, name := range orderProvidersForASNResolution(selected, f) {
-		pStart := time.Now()
-		sub, blocks, err := runSingleProvider(ctx, f, version, fetcher, name, combined, logger, m)
-		if m != nil {
-			res := telemetry.ResultSuccess
-			if err != nil {
-				res = telemetry.ResultError
+		return cycle.stageFile(ctx, func(file *os.File) error {
+			out.startFile(file)
+			if runErr := cycle.render(ctx, selected, version, &out); runErr != nil {
+				return runErr
 			}
-			m.ObserveFetch(name, res, time.Since(pStart))
-		}
-		if err != nil {
-			return nil, nil, nil, fmt.Errorf("source %s: %w", name, err)
-		}
-		combined.Merge(sub)
-		extraBlocks = append(extraBlocks, blocks...)
-		logger.Info("provider ingested",
-			slog.String("provider", name),
-			slog.Int("observations", countObservations(sub)),
-			slog.Duration("duration", time.Since(pStart)))
+
+			return out.finishFile(logger, f)
+		})
+	}
+	if err = cycle.render(ctx, selected, version, &out); err != nil {
+		return err
 	}
 
-	return combined, vrpTable, extraBlocks, nil
+	return dispatchTarget(ctx, f, logger, m, out.v4, out.v6)
 }
 
-func countObservations(s *providers.Snapshot) int {
-	if s == nil {
-		return 0
+func (c *multiCycle) render(ctx context.Context, selected []string, version string, out *multiOutput) error {
+	start := time.Now()
+	if err := c.run(ctx, selected, version); err != nil {
+		return err
+	}
+	target := c.flags.Target
+	if out.count4+out.count6 == 0 || (target != TargetFRR && target != TargetGoBGPFeed && out.count4 == 0) {
+		return cover.ErrEmptyCover
+	}
+	c.logger.Info("multi-source merge completed",
+		slog.Int("v4_count", out.count4),
+		slog.Int("v6_count", out.count6),
+		slog.Int("rpki_dropped", c.dropped),
+		slog.Duration("duration", time.Since(start)))
+	if c.metrics != nil {
+		c.metrics.SetPrefixCount("v4", "merged", out.count4)
+		c.metrics.SetPrefixCount("v6", "merged", out.count6)
 	}
 
-	return len(s.Observations)
+	return nil
 }
 
 func orderProvidersForASNResolution(selected []string, f Flags) []string {
@@ -436,7 +386,7 @@ func runSingleProvider(
 	cc := strings.ToUpper(f.Country)
 	switch name {
 	case providerRIPE:
-		return ingestRIPEProvider(ctx, f, version, cc, m)
+		return ingestRIPEProvider(ctx, f, fetcher.Passes, version, cc, m)
 	case providerRIR:
 		return ingestRIRProvider(ctx, f, fetcher, cc)
 	case providerIPInfo, providerIPInfoBatch:
@@ -452,7 +402,9 @@ func runSingleProvider(
 	case providerMRT:
 		return ingestMRTProvider(ctx, f, fetcher, cc, accumulated)
 	case providerBGPTools:
-		snap, err := bgptools.CollectMultiSource(ctx, f.BGPToolsConfig(m), cc, accumulated)
+		cfg := f.BGPToolsConfig(m)
+		cfg.Passes = fetcher.Passes
+		snap, err := bgptools.CollectMultiSource(ctx, cfg, cc, accumulated)
 
 		return wrapProviderResult("bgptools", snap, err)
 	case providerIPIntel:
@@ -532,10 +484,13 @@ func ingestMRTProvider(
 func ingestRIPEProvider(
 	ctx context.Context,
 	f Flags,
+	passes *providers.Passes,
 	version, cc string,
 	m *telemetry.Metrics,
 ) (*providers.Snapshot, []netip.Prefix, error) {
-	raw, _, _, err := ripe.FetchWithCache(ctx, f.ripeOptions(version, m))
+	opts := f.ripeOptions(version, m)
+	opts.PinCache = passes.PinCache
+	raw, _, _, err := ripe.FetchWithCache(ctx, opts)
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetch ripe: %w", err)
 	}
@@ -824,16 +779,9 @@ func fetchIPIntelRecords(
 	if len(records) == 0 {
 		return nil, nil, nil, cover.ErrEmptyCover
 	}
-	var blocks []netip.Prefix
-	for _, name := range blockNames {
-		bl, blErr := client.FetchBlocklists(ctx, name)
-		if blErr != nil {
-			return nil, nil, nil, fmt.Errorf("fetch ipintel blocklist %q: %w", name, blErr)
-		}
-		if len(bl) == 0 {
-			return nil, nil, nil, fmt.Errorf("%w: %q", ipintel.ErrEmptyBlocklist, name)
-		}
-		blocks = append(blocks, bl...)
+	blocks, err := fetchIntelBlocks(ctx, client, blockNames, IsMultiSourceMode(f))
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	asns, err := fetchIPIntelASNs(ctx, client, f, logger, m)
 	if err != nil {
@@ -841,6 +789,60 @@ func fetchIPIntelRecords(
 	}
 
 	return records, blocks, asns, nil
+}
+
+func fetchIntelBlocks(
+	ctx context.Context,
+	client *ipintel.Client,
+	names []string,
+	multi bool,
+) ([]netip.Prefix, error) {
+	var blocks []netip.Prefix
+	for _, name := range names {
+		var (
+			list []netip.Prefix
+			err  error
+		)
+		if multi {
+			list, err = fetchReplayBlocklist(ctx, client, name)
+		} else {
+			list, err = client.FetchBlocklists(ctx, name)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("fetch ipintel blocklist %q: %w", name, err)
+		}
+		if len(list) == 0 {
+			return nil, fmt.Errorf("%w: %q", ipintel.ErrEmptyBlocklist, name)
+		}
+		if multi && len(list) > runRows-len(blocks) {
+			return nil, fmt.Errorf("%w: ipintel blocklist limit exceeded", providers.ErrFormat)
+		}
+		blocks = append(blocks, list...)
+	}
+
+	return blocks, nil
+}
+
+func fetchReplayBlocklist(ctx context.Context, client *ipintel.Client, name string) ([]netip.Prefix, error) {
+	// Leave one extra run for a later supernet before requiring compaction.
+	const workingLimit = 2 * runRows
+	var prefixes []netip.Prefix
+	err := client.VisitBlocklist(ctx, name, func(p netip.Prefix) error {
+		prefixes = append(prefixes, p)
+		if len(prefixes) == workingLimit {
+			prefixes = cover.Aggregate(prefixes)
+			if len(prefixes) > runRows {
+				return fmt.Errorf("%w: ipintel blocklist working limit exceeded", providers.ErrFormat)
+			}
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read replay blocklist: %w", err)
+	}
+
+	return cover.Aggregate(prefixes), nil
 }
 
 func fetchIPIntelASNs(
@@ -913,16 +915,39 @@ func validateProviderCatalog(f Flags, snap *providers.Snapshot) error {
 	return nil
 }
 
-func appendOperatorExtrasAndBlocklists(
+func appendOperatorExtras(
 	ctx context.Context,
 	f Flags,
 	fetcher *providers.Fetcher,
 	logger *slog.Logger,
 	combined *providers.Snapshot,
-	extraBlocks *[]netip.Prefix,
 ) error {
 	cc := strings.ToUpper(f.Country)
-	extrasV4, extrasV6, err := loadAndLogExtras(f, logger)
+	load := func(path string, family int) ([]netip.Prefix, error) {
+		if path == "" {
+			return nil, nil
+		}
+		var prefixes []netip.Prefix
+		dst := &prefixes
+		spec := providers.RequestSpec{URLOrPath: path, LocalOnly: true, Validate: func(r *io.SectionReader) error {
+			parsed, parseErr := extras.Parse(r, path, family)
+			if parseErr != nil {
+				return fmt.Errorf("parse prefix list: %w", parseErr)
+			}
+			if dst != nil {
+				*dst = parsed
+				dst = nil
+			}
+
+			return nil
+		}}
+		if err := fetcher.Parse(ctx, spec); err != nil {
+			return nil, fmt.Errorf("parse local extras: %w", err)
+		}
+
+		return prefixes, nil
+	}
+	extrasV4, extrasV6, err := loadAndLogExtras(f, logger, load)
 	if err != nil {
 		return err
 	}
@@ -938,141 +963,54 @@ func appendOperatorExtrasAndBlocklists(
 		})
 	}
 
-	for _, src := range splitCSVList(f.Multi.BlocklistSources) {
-		cidrs, loadErr := fetchBlocklist(ctx, fetcher, src, f.CacheRefreshTTL)
-		if loadErr != nil {
-			return fmt.Errorf("load blocklist: %w", loadErr)
+	return nil
+}
+
+func (c *multiCycle) loadBlocklists(ctx context.Context) error {
+	ttl := c.flags.CacheRefreshTTL
+	if ttl == 0 {
+		const defaultBlocklistTTL = 24 * time.Hour
+		ttl = defaultBlocklistTTL
+	}
+	for _, src := range splitCSVList(c.flags.Multi.BlocklistSources) {
+		spec := providers.RequestSpec{URLOrPath: src, CacheKey: "blocklist", CacheTTL: ttl}
+		spec.Validate = func(r *io.SectionReader) error {
+			return c.parseBlocklist(ctx, r)
 		}
-		*extraBlocks = append(*extraBlocks, cidrs...)
+		if err := c.fetcher.Parse(ctx, spec); err != nil {
+			return fmt.Errorf("load blocklist: %w", err)
+		}
 	}
 
 	return nil
 }
 
-func fetchBlocklist(
-	ctx context.Context,
-	fetcher *providers.Fetcher,
-	src string,
-	ttl time.Duration,
-) ([]netip.Prefix, error) {
-	const defaultBlocklistTTL = 24 * time.Hour
-	if ttl == 0 {
-		ttl = defaultBlocklistTTL
+func (c *multiCycle) parseBlocklist(ctx context.Context, r *io.SectionReader) error {
+	if r.Size() > extras.MaxFileBytes {
+		return fmt.Errorf("blocklist: %w", extras.ErrTooLarge)
 	}
-	var cidrs []netip.Prefix
-	spec := providers.RequestSpec{URLOrPath: src, CacheKey: "blocklist", CacheTTL: ttl}
-	spec.Validate = func(r *io.SectionReader) error {
-		if r.Size() > extras.MaxFileBytes {
-			return extras.ErrTooLarge
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return fmt.Errorf("read blocklist: %w", err)
+	}
+	seen := false
+	err = extras.VisitCanonicalCIDRs(data, "blocklist", func(p netip.Prefix) error {
+		if p.Bits() == 0 {
+			return fmt.Errorf("%w: default route forbidden in blocklist", cover.ErrInvalidPrefix)
 		}
-		data, err := io.ReadAll(r)
-		if err != nil {
-			return fmt.Errorf("read blocklist: %w", err)
+		seen = true
+		if c.staging {
+			return c.block(ctx, p)
 		}
-		parsed, err := extras.ParseCanonicalCIDRs(data, "blocklist")
-		if err != nil {
-			return fmt.Errorf("parse blocklist: %w", err)
-		}
-		if len(parsed) == 0 {
-			return ipintel.ErrEmptyBlocklist
-		}
-		for _, p := range parsed {
-			if p.Bits() == 0 {
-				return fmt.Errorf("%w: default route forbidden in blocklist", cover.ErrInvalidPrefix)
-			}
-		}
-		cidrs = parsed
 
 		return nil
-	}
-	_, cleanup, err := fetcher.Open(ctx, spec)
-	if err != nil {
-		return nil, fmt.Errorf("open blocklist: %w", err)
-	}
-	cleanup()
-
-	return cidrs, nil
-}
-
-func mergeMultiSourceSnapshot(
-	f Flags,
-	combined *providers.Snapshot,
-	vrpTable *provenance.VRPTable,
-	extraBlocks []netip.Prefix,
-) (provenance.MergeResult, error) {
-	if err := validateProviderCatalog(f, combined); err != nil {
-		return provenance.MergeResult{}, err
-	}
-	exclProviders, err := parseExcludedProviders(f.Multi.ExcludeProviderTypes)
-	if err != nil {
-		return provenance.MergeResult{}, err
-	}
-	enrichObservationsFromASNCatalog(combined.Observations, combined.ASNs)
-
-	res, err := provenance.Merge(combined.Observations, provenance.MergeOptions{
-		TargetCountry:          strings.ToUpper(f.Country),
-		VRPs:                   vrpTable,
-		RejectRPKIInvalid:      vrpTable != nil,
-		ExcludedProviderTypes:  exclProviders,
-		AdditionalExclusions:   extraBlocks,
-		DFZAnnounced:           combined.DFZRoutes,
-		RequireDFZAnnounced:    f.Multi.RequireDFZAnnounced,
-		ExcludeSpecialUse:      f.Multi.ExcludeSpecialUse,
-		ExcludeDocumentation:   f.Multi.ExcludeDocumentation,
-		StrictIPv6Global:       f.Multi.StrictIPv6Global,
-		AssignPolicyByProvider: f.Multi.PolicyByProvider,
 	})
 	if err != nil {
-		return provenance.MergeResult{}, fmt.Errorf("merge observations: %w", err)
+		return fmt.Errorf("parse blocklist: %w", err)
+	}
+	if !seen {
+		return fmt.Errorf("blocklist: %w", ipintel.ErrEmptyBlocklist)
 	}
 
-	return res, nil
-}
-
-func enrichObservationsFromASNCatalog(obs []provenance.Observation, catalog map[uint32]providers.ASNMeta) {
-	if len(catalog) == 0 {
-		return
-	}
-	for i := range obs {
-		if obs[i].OriginASN == 0 || (obs[i].Provider != "" && obs[i].Provider != provenance.ProviderUnknown) {
-			continue
-		}
-		if meta, ok := catalog[obs[i].OriginASN]; ok && meta.Provider != "" {
-			obs[i].Provider = meta.Provider
-		}
-	}
-}
-
-func selectPolicyFilteredCovers(f Flags, merged provenance.MergeResult) ([]netip.Prefix, []netip.Prefix, error) {
-	filter, err := parsePolicyFilter(f.Multi.GoBGPPolicyFilter)
-	if err != nil {
-		return nil, nil, err
-	}
-	v4Agg := merged.IPv4
-	v6Agg := merged.IPv6
-	if len(filter) > 0 {
-		var selV4, selV6 []netip.Prefix
-		for _, pol := range []provenance.Policy{provenance.Policy201, provenance.Policy202, provenance.Policy203} {
-			if filter[pol] {
-				selV4 = append(selV4, merged.ByPolicyV4[pol]...)
-				selV6 = append(selV6, merged.ByPolicyV6[pol]...)
-			}
-		}
-		v4Agg = cover.Aggregate(selV4)
-		v6Agg = cover.Aggregate(selV6)
-	}
-	if err := cover.RejectZeroLength(v4Agg, "multi-source v4"); err != nil {
-		return nil, nil, fmt.Errorf("validate multi-source v4: %w", err)
-	}
-	if err := cover.RejectZeroLength(v6Agg, "multi-source v6"); err != nil {
-		return nil, nil, fmt.Errorf("validate multi-source v6: %w", err)
-	}
-	if len(v4Agg)+len(v6Agg) == 0 {
-		return nil, nil, cover.ErrEmptyCover
-	}
-	if f.Target != TargetFRR && f.Target != TargetGoBGPFeed && len(v4Agg) == 0 {
-		return nil, nil, cover.ErrEmptyCover
-	}
-
-	return v4Agg, v6Agg, nil
+	return nil
 }

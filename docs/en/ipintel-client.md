@@ -74,6 +74,9 @@ Without either provider flag, single-source mode skips the catalog request. Mult
 
 Blocklist items are canonical CIDR strings. Every response page must contain a non-null `items` array and either a non-empty string `nextCursor` or explicit `nextCursor: null`.
 
+The client rejects a page if any JSON value in `items` exceeds 64 KiB (65,536 bytes).
+The limit includes quotes and braces. It excludes commas and whitespace between items.
+
 | Limit | Default | Sentinel error |
 |---|---:|---|
 | `Limit` | `1000` items/page | HTTP error from server |

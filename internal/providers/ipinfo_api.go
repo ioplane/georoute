@@ -25,7 +25,7 @@ const (
 	DefaultIPInfoAPIBaseURL = "https://ipinfo.io"
 	ipinfoBatchMaxSize      = 1000
 	ipinfoMaxAPIBodyBytes   = 32 << 20
-	ipinfoJSONScannerMaxBuf = 4 << 20
+	ipinfoJSONScannerMaxBuf = maxCSVRecordBytes + 2 // Allow a trailing CRLF.
 )
 
 // IPInfoASNBatchConfig configures IPinfo REST ASN prefix lookups (/AS{asn} and /batch).
@@ -255,7 +255,7 @@ func doIPInfoJSONRequest(
 	tok *ipintel.Token,
 ) ([]byte, error) {
 	var body []byte
-	err := fetcher.Retry.Do(ctx, func() error {
+	err := fetcher.Policy.Retry.Do(ctx, func() error {
 		var requestErr error
 		body, requestErr = requestIPInfoJSON(ctx, fetcher, method, endpoint, payload, tok)
 
@@ -375,8 +375,8 @@ func consumeIPInfoASNDetails(
 		return err
 	}
 	pt := classifyIPInfoTypeAndOrg(d.Type, d.Name, d.Domain)
-	pending := NewSnapshot()
-	recordIPInfoASN(pending, asn, ASNMeta{
+	pending := NewStreamSnapshot(snap.passes)
+	pending.RecordASNInfo(asn, ASNMeta{
 		Country:  asnCC,
 		Org:      strings.TrimSpace(d.Name),
 		Domain:   strings.TrimSpace(d.Domain),
@@ -387,6 +387,9 @@ func consumeIPInfoASNDetails(
 		if err := appendIPInfoASNPrefix(item, asn, asnCC, pt, targetCountry, rejectRPKIInvalid, pending); err != nil {
 			return err
 		}
+	}
+	if snap.passes != nil {
+		return snap.recordStreamASN(asn, pending.ASNs[asn])
 	}
 	snap.Merge(pending)
 
@@ -429,7 +432,8 @@ func appendIPInfoASNPrefix(
 	if !ok {
 		return nil
 	}
-	snap.Observations = append(snap.Observations, provenance.Observation{
+
+	return snap.Observe(provenance.Observation{
 		Prefix:    p,
 		Source:    provenance.SourceIPInfo,
 		Country:   effCC,
@@ -437,8 +441,6 @@ func appendIPInfoASNPrefix(
 		Provider:  pt,
 		OriginASN: asn,
 	})
-
-	return nil
 }
 
 func classifyIPInfoTypeAndOrg(asType, asName, asDomain string) provenance.ProviderType {
@@ -479,13 +481,20 @@ func ParseIPInfoJSONL(r io.Reader, targetCountry string) (*Snapshot, error) {
 }
 
 func parseIPInfoJSONLWithLimit(r io.Reader, targetCountry string, maxBytes int64) (*Snapshot, error) {
+	return streamIPInfoJSONL(r, targetCountry, maxBytes, nil)
+}
+
+func streamIPInfoJSONL(r io.Reader, targetCountry string, maxBytes int64, passes *Passes) (*Snapshot, error) {
 	limited := &boundedReadVerifier{r: r, limit: maxBytes}
 	sc := bufio.NewScanner(limited)
-	sc.Buffer(make([]byte, 64<<10), ipinfoJSONScannerMaxBuf)
+	sc.Buffer(make([]byte, ipinfoJSONScannerMaxBuf), ipinfoJSONScannerMaxBuf)
 
-	snap := NewSnapshot()
+	snap := NewStreamSnapshot(passes)
 	rows := 0
 	for sc.Scan() {
+		if len(sc.Bytes()) > maxCSVRecordBytes {
+			return nil, fmt.Errorf("%w: oversized ipinfo JSONL record", ErrFormat)
+		}
 		line := bytes.TrimSpace(sc.Bytes())
 		if len(line) == 0 {
 			continue
@@ -502,7 +511,7 @@ func parseIPInfoJSONLWithLimit(r io.Reader, targetCountry string, maxBytes int64
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("%w: scan ipinfo JSONL: %w", ErrFormat, err)
 	}
-	if len(snap.Observations) == 0 && len(snap.ASNs) == 0 {
+	if snap.observationCount() == 0 && len(snap.ASNs) == 0 && !snap.seenASN {
 		return nil, fmt.Errorf("%w: empty ipinfo JSONL", ErrFormat)
 	}
 
@@ -546,10 +555,12 @@ func consumeIPInfoJSONLRow(row *ipinfoJSONLRow, targetCountry string, snap *Snap
 	anon := isIPInfoRowAnonymous(row)
 	pt := classifyIPInfoJSONLProvider(row, asType, asName, asDomain, anon)
 
-	recordIPInfoASN(snap, asn, ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt})
-	appendIPInfoObservations(prefixes, rawCC, targetCountry, pt, asn, anon, snap)
+	meta := ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt}
+	if err = snap.recordStreamASN(asn, meta); err != nil {
+		return err
+	}
 
-	return nil
+	return appendIPInfoObservations(prefixes, rawCC, targetCountry, pt, asn, anon, snap)
 }
 
 func appendIPInfoObservations(
@@ -559,34 +570,40 @@ func appendIPInfoObservations(
 	asn uint32,
 	anon bool,
 	snap *Snapshot,
-) {
+) error {
 	if anon {
 		for _, p := range prefixes {
-			snap.Observations = append(snap.Observations, provenance.Observation{
+			if emitErr := snap.Observe(provenance.Observation{
 				Prefix:    p,
 				Source:    provenance.SourceIPInfo,
 				Policy:    provenance.PolicyBlock,
 				Provider:  provenance.ProviderVPN,
 				OriginASN: asn,
-			})
+			}); emitErr != nil {
+				return emitErr
+			}
 		}
 
-		return
+		return nil
 	}
 	effCC, ok := EffectiveCountry(rawCC, targetCountry)
 	if !ok {
-		return
+		return nil
 	}
 	for _, p := range prefixes {
-		snap.Observations = append(snap.Observations, provenance.Observation{
+		if emitErr := snap.Observe(provenance.Observation{
 			Prefix:    p,
 			Source:    provenance.SourceIPInfo,
 			Country:   effCC,
 			Policy:    provenance.Policy201,
 			Provider:  pt,
 			OriginASN: asn,
-		})
+		}); emitErr != nil {
+			return emitErr
+		}
 	}
+
+	return nil
 }
 
 func isIPInfoRowAnonymous(row *ipinfoJSONLRow) bool {

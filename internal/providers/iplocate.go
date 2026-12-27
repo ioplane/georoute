@@ -48,7 +48,7 @@ func FetchIPLocate(ctx context.Context, fetcher *Fetcher, cfg IPLocateConfig) (*
 	}
 	countryURL, asnURL, useAuth := resolveIPLocateSources(cfg)
 
-	snap := NewSnapshot()
+	snap := NewStreamSnapshot(fetcher.Passes)
 	if asnURL != "" {
 		err := loadIPLocateASNArchive(ctx, fetcher, asnURL, cfg.Token, useAuth, ttl, cfg.AllowOpen, snap)
 		if err != nil {
@@ -129,9 +129,7 @@ func loadIPLocateASNArchive(
 		spec.Token = tok
 	}
 
-	return fetchIPLocateArchive(ctx, fetcher, spec, fallback, func(r io.Reader) error {
-		return ParseIPLocateASNCSV(r, snap)
-	})
+	return fetchIPLocateArchive(ctx, fetcher, spec, fallback, snapshotParser(snap, ParseIPLocateASNCSV))
 }
 
 func loadIPLocateCountryArchive(
@@ -151,9 +149,11 @@ func loadIPLocateCountryArchive(
 	}
 	spec := RequestSpec{URLOrPath: src, Token: tok, CacheKey: "iplocate-country", CacheTTL: ttl}
 
-	return fetchIPLocateArchive(ctx, fetcher, spec, fallback, func(r io.Reader) error {
-		return ParseIPLocateCountryCSV(r, targetCountry, snap)
+	parse := snapshotParser(snap, func(r io.Reader, dst *Snapshot) error {
+		return ParseIPLocateCountryCSV(r, targetCountry, dst)
 	})
+
+	return fetchIPLocateArchive(ctx, fetcher, spec, fallback, parse)
 }
 
 // ParseIPLocateASNCSV populates snap.ASNs from IPLocate's ip-to-asn CSV stream
@@ -181,7 +181,7 @@ func ParseIPLocateASNCSV(r io.Reader, snap *Snapshot) error {
 			return fmt.Errorf("iplocate asn row %d: %w", rows, err)
 		}
 	}
-	if len(snap.ASNs) == 0 {
+	if len(snap.ASNs) == 0 && !snap.seenASN {
 		return fmt.Errorf("%w: empty iplocate ASN CSV", ErrFormat)
 	}
 
@@ -210,9 +210,8 @@ func consumeIPLocateASNRow(rec []string, snap *Snapshot) error {
 		domain = strings.TrimSpace(rec[5])
 	}
 	pt := provenance.ClassifyProvider(org, name, domain)
-	snap.RecordASNInfo(asn, ASNMeta{Country: cc, Org: org, Domain: domain, Provider: pt})
 
-	return nil
+	return snap.recordStreamASN(asn, ASNMeta{Country: cc, Org: org, Domain: domain, Provider: pt})
 }
 
 func ipLocateCountry(raw, target string) (string, error) {
@@ -257,7 +256,7 @@ func ParseIPLocateCountryCSV(r io.Reader, targetCountry string, snap *Snapshot) 
 			return rowErr
 		}
 	}
-	if len(snap.Observations) == 0 {
+	if snap.observationCount() == 0 {
 		return fmt.Errorf("%w: empty iplocate country CSV", ErrFormat)
 	}
 
@@ -279,14 +278,13 @@ func consumeIPLocateCountryRow(rec []string, ccIdx, row int, targetCountry strin
 	if effCC == "" {
 		return nil
 	}
-	snap.Observations = append(snap.Observations, provenance.Observation{
+
+	return snap.Observe(provenance.Observation{
 		Prefix:  ps[0],
 		Source:  provenance.SourceIPLocate,
 		Country: effCC,
 		Policy:  provenance.Policy201,
 	})
-
-	return nil
 }
 
 func detectCountryCodeIndex(header []string, fallback int) int {

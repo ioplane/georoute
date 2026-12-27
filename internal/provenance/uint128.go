@@ -120,6 +120,22 @@ func RangeToCIDRs(start, end netip.Addr) []netip.Prefix {
 	return u128RangeToCIDRs(addrToU128(start), addrToU128(end), is4)
 }
 
+// ClipShard intersects a validated prefix with internal inclusive sweep coordinates.
+// A computed endpoint may fall inside the IPv4-mapped region of IPv6.
+func ClipShard(p netip.Prefix, lo, hi netip.Addr) []netip.Prefix {
+	start, end := prefixBounds(p)
+	if lower := addrToU128(lo); start.less(lower) {
+		start = lower
+	}
+	if hi.IsValid() {
+		if upper := addrToU128(hi); upper.less(end) {
+			end = upper
+		}
+	}
+
+	return u128RangeToCIDRs(start, end, p.Addr().Is4())
+}
+
 func u128RangeToCIDRs(cur, end u128, is4 bool) []netip.Prefix {
 	totalBits := ipv6BitLen
 	if is4 {

@@ -2,18 +2,21 @@ package app
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -23,6 +26,7 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/ioplane/georoute/internal/cover"
+	"github.com/ioplane/georoute/internal/extras"
 	"github.com/ioplane/georoute/internal/fsio"
 	"github.com/ioplane/georoute/internal/provenance"
 	"github.com/ioplane/georoute/internal/providers"
@@ -121,12 +125,14 @@ func splitMix64(state *uint64) uint64 {
 	return z ^ (z >> 31)
 }
 
-// Even rows use IPv4 /24s. Odd rows use IPv6 /56s with the same child layout.
+// Only synthetic #15 benchmark coordinates extend beyond the documentation
+// blocks. Keep the arithmetic sequence stable for comparison with the baseline.
 func corpusPrefix(row, offset, depth int) netip.Prefix {
 	index := row / 2
 	if row%2 == 0 {
 		var addr [4]byte
-		binary.BigEndian.PutUint32(addr[:], 0xc0000200+uint32(index)<<8+uint32(offset))
+		base := netip.MustParseAddr("192.0.2.0").As4()
+		binary.BigEndian.PutUint32(addr[:], binary.BigEndian.Uint32(base[:])+uint32(index)<<8+uint32(offset))
 
 		return netip.PrefixFrom(netip.AddrFrom4(addr), 24+depth)
 	}
@@ -232,6 +238,8 @@ func writeRIB(w io.Writer, count int) error {
 	return nil
 }
 
+const profileBlocks = "192.0.2.64/27\n2001:db8:0:40::/59\n"
+
 // Keep fixture generation and full uncompressed payloads out of the measured heap.
 func writeCorpus(tb testing.TB, scale cycleScale) string {
 	tb.Helper()
@@ -251,14 +259,18 @@ func writeCorpus(tb testing.TB, scale cycleScale) string {
 		}
 		zipper := gzip.NewWriter(file)
 		buf := bufio.NewWriterSize(zipper, 64<<10)
-		if err = errors.Join(feed.write(buf, feed.size), buf.Flush(), zipper.Close(), file.Close()); err != nil {
+		if err = errors.Join(feed.write(buf, feed.size), buf.Flush(), zipper.Close(), file.Sync()); err != nil {
+			tb.Fatal(err)
+		}
+		fsio.DropPages(file)
+		if err = file.Close(); err != nil {
 			tb.Fatal(err)
 		}
 	}
 	for name, data := range map[string]string{
 		"rir":       "ripencc|UZ|asn|64496|1|20200101|allocated\nripencc|UZ|ipv4|198.51.100.0|256|20200101|allocated\n",
 		"asns.json": `[{"asn":64496,"country":"UZ","provider_type":"isp"}]`,
-		"block":     "192.0.2.64/27\n2001:db8:0:40::/59\n",
+		"block":     profileBlocks,
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o600); err != nil {
 			tb.Fatal(err)
@@ -274,6 +286,16 @@ type corpusTransport struct {
 	reads int
 }
 
+type corpusBody struct {
+	*os.File
+}
+
+func (b corpusBody) Close() error {
+	fsio.DropPages(b.File)
+
+	return b.File.Close()
+}
+
 func (c *corpusTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	file, err := providers.OpenReadNoFollow(filepath.Join(c.dir, filepath.Base(req.URL.Path)))
 	if err != nil {
@@ -281,7 +303,7 @@ func (c *corpusTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 	c.reads++
 
-	return &http.Response{StatusCode: http.StatusOK, Body: file, ContentLength: -1, Request: req}, nil
+	return &http.Response{StatusCode: http.StatusOK, Body: corpusBody{file}, ContentLength: -1, Request: req}, nil
 }
 
 func kernelFile(tb testing.TB, path string) string {
@@ -291,7 +313,12 @@ func kernelFile(tb testing.TB, path string) string {
 	}
 	f, err := providers.OpenReadNoFollow(path)
 	if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
-		return "" // fail-silent-ok: procfs and cgroup v2 may be unavailable.
+		if os.Getenv(scaleEnv) == "systemd256m" &&
+			(path == "/sys/fs/cgroup/memory.events" || path == "/sys/fs/cgroup/memory.peak") {
+			tb.Fatalf("required counter %s: %v", path, err)
+		}
+
+		return "" // fail-silent-ok: optional counters may be unavailable.
 	}
 	if err != nil {
 		tb.Fatal(err)
@@ -426,100 +453,204 @@ func (p *cycleProfile) run(tb testing.TB, fetcher *providers.Fetcher) {
 	f.Multi.IPInfoURL = feedBase + "geo.gz"
 	f.Multi.BlocklistSources = feedBase + "block"
 	f.Multi.MRTSources = feedBase + "rib.gz"
-	ctx := tb.Context()
+	f.Multi.RPKIVRPSource = feedBase + "vrps.gz"
+	f.Multi.RequireDFZAnnounced = p.DFZ
+	f.Multi.PolicyByProvider = true
+	cycle := newMultiCycle(f, fetcher, discardLogger(), nil)
+	blocks, err := extras.ParseCanonicalCIDRs([]byte(profileBlocks), "profile")
+	if err != nil {
+		tb.Fatal(err)
+	}
+	render := profileRenderer{digest: sha256.New(), profile: p, file: multiOutput{target: TargetFile}}
+	render.open(tb, fetcher.CacheDir)
+	defer func() {
+		if render.file.file != nil {
+			fsio.CloseQuietly(render.file.file)
+		}
+	}()
+	cycle.output.emit = func(pol provenance.Policy, prefix netip.Prefix) error {
+		if pol != "" {
+			return nil
+		}
+		if len(render.batch) == shardRows ||
+			(len(render.batch) > 0 && render.batch[0].Addr().Is4() != prefix.Addr().Is4()) {
+			render.flush(tb, blocks)
+		}
+		render.batch = append(render.batch, prefix)
 
+		return nil
+	}
+	var oracleStart phaseStart
+	cycle.trace = func(enter bool) {
+		if enter {
+			p.Calls++
+			if p.Calls == 1 {
+				p.sample(tb, "oracle_entry")
+			}
+			oracleStart = startPhase(tb)
+
+			return
+		}
+		p.accumulate("oracle", oracleStart.elapsed(tb))
+	}
 	total := startPhase(tb)
 	start := startPhase(tb)
-	snap, _, blocks, err := collectAllSources(ctx, f, "bench", fetcher, []string{providerRIR, providerIPInfo}, discardLogger(), nil)
-	if err != nil {
+	cycle.phase = func(name string) {
+		p.finish(tb, name, start)
+		start = startPhase(tb)
+	}
+	if err = cycle.run(tb.Context(), []string{providerRIR, providerIPInfo, providerMRT}, "bench"); err != nil {
 		tb.Fatal(err)
 	}
-	p.finish(tb, "ingest", start)
-	if len(snap.Observations) != p.Scale.GeoRecords+1 || len(blocks) != 2 {
-		tb.Fatalf("ingested %d observations, %d blocks", len(snap.Observations), len(blocks))
-	}
-
-	start = startPhase(tb)
-	rib, _, err := ingestMRTProvider(ctx, f, fetcher, f.Country, snap)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	snap.Merge(rib)
-	p.finish(tb, "dfz", start)
-	if len(snap.DFZRoutes) != p.Scale.MRTPrefixes {
-		tb.Fatalf("unexpected DFZ count %d", len(snap.DFZRoutes))
-	}
-
-	start = startPhase(tb)
-	vrps, err := providers.FetchVRPTable(ctx, fetcher, feedBase+"vrps.gz", 0)
-	if err != nil {
-		tb.Fatal(err)
-	}
-	p.finish(tb, "rpki", start)
-	p.VRPs = vrps.Len()
-
-	start = startPhase(tb)
-	var oracleStart phaseStart
-	var oracle phaseTime
-	enrichObservationsFromASNCatalog(snap.Observations, snap.ASNs)
-	result, err := provenance.Merge(snap.Observations, provenance.MergeOptions{
-		TargetCountry: f.Country, VRPs: vrps, RejectRPKIInvalid: true, AssignPolicyByProvider: true,
-		AdditionalExclusions: blocks, DFZAnnounced: snap.DFZRoutes, RequireDFZAnnounced: p.DFZ,
-		TraceOracle: func(enter bool) {
-			if enter {
-				p.Calls++
-				p.sample(tb, "oracle_entry")
-				oracleStart = startPhase(tb)
-
-				return
-			}
-			elapsed := oracleStart.elapsed(tb)
-			oracle.WallNS += elapsed.WallNS
-			oracle.CPUNS += elapsed.CPUNS
-		},
-	})
-	if err != nil {
-		tb.Fatal(err)
-	}
+	render.flush(tb, blocks)
+	render.finish(tb)
+	p.Phases["total"] = total.elapsed(tb)
 	p.finish(tb, "merge", start)
 	inclusive := p.Phases["merge"]
-	p.Phases["oracle"] = oracle
-	p.Phases["merge"] = phaseTime{WallNS: inclusive.WallNS - oracle.WallNS, CPUNS: inclusive.CPUNS - oracle.CPUNS}
+	for _, name := range []string{"oracle", "render"} {
+		inclusive.WallNS -= p.Phases[name].WallNS
+		inclusive.CPUNS -= p.Phases[name].CPUNS
+	}
+	p.Phases["merge"] = inclusive
+	p.VRPs, p.Dropped = cycle.vrps, cycle.dropped
+	p.Digest = hex.EncodeToString(render.digest.Sum(nil))
+	if cycle.geo != p.Scale.GeoRecords+1 || cycle.blockCount != 2 || cycle.routes != p.Scale.MRTPrefixes {
+		tb.Fatalf("ingested %d observations, %d blocks, %d routes", cycle.geo, cycle.blockCount, cycle.routes)
+	}
+	if render.file.count4 != p.IPv4 || render.file.count6 != p.IPv6 || len(render.file.sample) == 0 {
+		tb.Fatal("file target disagrees with the verified cover")
+	}
+	p.validate(tb, render.members)
+}
 
-	start = startPhase(tb)
-	v4, v6, err := selectPolicyFilteredCovers(f, result)
+func (p *cycleProfile) accumulate(name string, elapsed phaseTime) {
+	prev := p.Phases[name]
+	p.Phases[name] = phaseTime{WallNS: prev.WallNS + elapsed.WallNS, CPUNS: prev.CPUNS + elapsed.CPUNS}
+}
+
+type profileRenderer struct {
+	digest  hash.Hash
+	profile *cycleProfile
+	prev    netip.Prefix
+	batch   []netip.Prefix
+	file    multiOutput
+	members [2][4]bool
+}
+
+func (r *profileRenderer) open(tb testing.TB, dir string) {
+	tb.Helper()
+	if err := fsio.CheckSpillDir(dir); err != nil {
+		tb.Fatal(err)
+	}
+	file, err := os.CreateTemp(dir, "profile-*")
 	if err != nil {
 		tb.Fatal(err)
 	}
-	output := cover.RenderLines(slices.Concat(v4, v6))
-	p.Phases["render"] = start.elapsed(tb)
-	p.Phases["total"] = total.elapsed(tb)
-	p.sample(tb, "render")
-	p.IPv4, p.IPv6, p.Dropped = len(v4), len(v6), result.RPKIDropped
-	p.Digest = fsio.HashSHA256Hex(output)
-	p.validate(tb, result, blocks)
+	if err = fsio.RemoveTemp(os.Remove, file.Name()); err != nil {
+		tb.Fatal(errors.Join(err, file.Close()))
+	}
+	r.file.startFile(file)
 }
 
-func (p *cycleProfile) validate(tb testing.TB, result provenance.MergeResult, blocks []netip.Prefix) {
+func (r *profileRenderer) finish(tb testing.TB) {
 	tb.Helper()
-	for _, name := range []string{"ingest", "dfz", "rpki", "merge", "oracle", "render", "total"} {
+	start := startPhase(tb)
+	if err := r.file.flushFile(true); err != nil {
+		tb.Fatal(err)
+	}
+	if err := r.file.file.Close(); err != nil {
+		tb.Fatal(err)
+	}
+	r.file.file = nil
+	r.profile.accumulate("render", start.elapsed(tb))
+}
+
+func (r *profileRenderer) flush(tb testing.TB, blocks []netip.Prefix) {
+	tb.Helper()
+	if len(r.batch) == 0 {
+		return
+	}
+	start := startPhase(tb)
+	family := 0
+	if r.batch[0].Addr().Is6() {
+		if r.prev.Addr().Is4() {
+			if err := r.file.flushFile(false); err != nil {
+				tb.Fatal(err)
+			}
+			if !bytes.Equal(r.file.digest.Sum(nil), r.digest.Sum(nil)) {
+				tb.Fatal("staged IPv4 digest disagrees with the verified cover")
+			}
+		}
+		family = 1
+		r.profile.IPv6 += len(r.batch)
+	} else {
+		r.profile.IPv4 += len(r.batch)
+	}
+	if err := cover.VerifyMinimalCover(r.batch, blocks); err != nil {
+		tb.Fatal(err)
+	}
+	if err := cover.RejectZeroLength(r.batch, "profile"); err != nil {
+		tb.Fatal(err)
+	}
+	if r.prev.IsValid() {
+		if err := cover.VerifyMinimalCover([]netip.Prefix{r.prev, r.batch[0]}, blocks); err != nil {
+			tb.Fatal(err)
+		}
+	}
+	for j, offset := range [...]int{0, 32, 64, 128} {
+		addr := corpusPrefix(family, offset, 8).Addr()
+		r.members[family][j] = r.members[family][j] || cover.ContainsAddrSorted(r.batch, addr)
+	}
+	var buf [64]byte
+	for _, prefix := range r.batch {
+		if err := r.file.stage("", prefix); err != nil {
+			tb.Fatal(err)
+		}
+		line := buf[:0]
+		if r.prev.IsValid() {
+			line = append(line, '\n')
+		}
+		if _, err := r.digest.Write(prefix.AppendTo(line)); err != nil {
+			tb.Fatal(err)
+		}
+		r.prev = prefix
+	}
+	r.batch = r.batch[:0]
+	r.profile.accumulate("render", start.elapsed(tb))
+}
+
+func (p *cycleProfile) validate(tb testing.TB, members [2][4]bool) {
+	tb.Helper()
+	for _, name := range []string{"ingest", "dfz", "replay", "rpki", "merge", "oracle", "render", "total"} {
 		phase, ok := p.Phases[name]
 		if !ok || phase.CPUNS < 0 || phase.WallNS <= 0 {
 			tb.Fatalf("invalid %s timing %+v", name, phase)
 		}
 	}
-	if p.Calls != 2 || p.Dropped < 2 || p.VRPs < 2 {
-		tb.Fatalf("oracle calls=%d, invalid origins=%d, VRPs=%d", p.Calls, p.Dropped, p.VRPs)
+	// Rows 6 and 7 of each group are invalid if the parent has a VRP.
+	// Two additional VRPs authorize the first two non-target MRT origins.
+	geo := p.Scale.GeoRecords
+	wantDrops := min(geo/8*2+max(0, geo%8-6), p.VRPs-2)
+	if p.Dropped != wantDrops {
+		tb.Fatalf("RPKIDropped=%d, want %d", p.Dropped, wantDrops)
 	}
-	for i, prefixes := range [][]netip.Prefix{result.IPv4, result.IPv6} {
-		if err := cover.VerifyMinimalCover(prefixes, blocks[i:i+1]); err != nil {
-			tb.Fatal(err)
+	if p.Calls < 2 || p.VRPs < 2 || p.IPv4 == 0 || p.IPv6 == 0 {
+		tb.Fatalf("oracle calls=%d, invalid origins=%d, VRPs=%d, IPv4=%d, IPv6=%d",
+			p.Calls, p.Dropped, p.VRPs, p.IPv4, p.IPv6)
+	}
+	if p.Scale == (cycleScale{Name: "systemd256m", GeoRecords: 4_194_304, VRPBytes: 128 << 20, MRTPrefixes: 1_048_576}) {
+		want := "ae44f3f9ca8abf6ea3651759856abff2e69a7b0975ca23e6094d68feab3f6769"
+		if p.DFZ {
+			want = "f930ac1ed4de5773fd603e3512f396771d6708a4aaa4aed8d7828b89c9ab10ea"
 		}
-		for offset, expected := range map[int]bool{0: false, 32: true, 64: false, 128: !p.DFZ} {
-			addr := corpusPrefix(i, offset, 8).Addr()
-			if slices.ContainsFunc(prefixes, func(prefix netip.Prefix) bool { return prefix.Contains(addr) }) != expected {
-				tb.Fatalf("unexpected membership at %s, want %t", addr, expected)
-			}
+		if p.Digest != want || p.Dropped != 1_048_576 || p.VRPs != 2_235_881 {
+			tb.Fatalf("full corpus: digest %s, dropped %d, VRPs %d", p.Digest, p.Dropped, p.VRPs)
+		}
+	}
+	for i, got := range members {
+		want := [4]bool{false, true, false, !p.DFZ}
+		if got != want {
+			tb.Fatalf("unexpected membership for family %d: got %v want %v", i, got, want)
 		}
 	}
 }
@@ -571,6 +702,58 @@ func TestMultiSourceCycleProfileSmoke(t *testing.T) {
 	}
 }
 
+func checkMemoryEvents(raw string) error {
+	seen := make(map[string]bool)
+	for line := range strings.SplitSeq(strings.TrimSpace(raw), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || seen[fields[0]] {
+			return fmt.Errorf("invalid memory.events line %q", line)
+		}
+		key := fields[0]
+		seen[key] = true
+		if (key == "oom" || key == "oom_kill") && fields[1] != "0" {
+			return fmt.Errorf("nonzero memory.events: %s", line)
+		}
+	}
+	if !seen["oom"] || !seen["oom_kill"] {
+		return errors.New("missing OOM counters in memory.events")
+	}
+
+	return nil
+}
+
+func TestMemoryEvents(t *testing.T) {
+	t.Parallel()
+	if err := checkMemoryEvents("high 12\noom 0\noom_kill 0\n"); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range []string{"", "   ", "oom 0", "oom 1\noom_kill 0", "oom 0\noom_kill 1", "oom 0\noom_kill bad"} {
+		if err := checkMemoryEvents(raw); err == nil {
+			t.Fatalf("accepted %q", raw)
+		}
+	}
+}
+
+func checkBudgetLimits(t *testing.T) {
+	t.Helper()
+	for name, want := range map[string]string{
+		"memory.max": "268435456", "memory.high": "134217728", "memory.swap.max": "0",
+	} {
+		got := strings.TrimSpace(kernelFile(t, "/sys/fs/cgroup/"+name))
+		if got != want {
+			t.Fatalf("%s=%q, want %s", name, got, want)
+		}
+	}
+	cpu := strings.Fields(kernelFile(t, "/sys/fs/cgroup/cpu.max"))
+	if len(cpu) != 2 {
+		t.Fatalf("invalid cpu.max %q", cpu)
+	}
+	quota, period := memoryBytes(t, cpu[0], 1), memoryBytes(t, cpu[1], 1)
+	if quota == 0 || period%2 != 0 || period/2 != quota {
+		t.Fatalf("cpu.max=%q, want 0.5 CPU", cpu)
+	}
+}
+
 func TestSystemdBudgetProfile(t *testing.T) {
 	if os.Getenv(scaleEnv) == "" {
 		t.Skip("set GEOROUTE_BENCH_SCALE to run the resource profile")
@@ -583,11 +766,30 @@ func TestSystemdBudgetProfile(t *testing.T) {
 	for _, name := range []string{"memory.max", "memory.high", "memory.swap.max", "cpu.max"} {
 		t.Logf("%s=%q", name, strings.TrimSpace(kernelFile(t, "/sys/fs/cgroup/"+name)))
 	}
+	if scale.Name == "systemd256m" && runtime.GOOS == "linux" {
+		checkBudgetLimits(t)
+	}
 	dir := writeCorpus(t, scale)
 	for _, dfz := range []bool{false, true} {
 		t.Run(fmt.Sprintf("dfz=%t", dfz), func(t *testing.T) {
 			t.Logf("before ingest: %v", sampleMemory(t))
-			profilePair(t, dir, scale, dfz, true)
+			pair := profilePair(t, dir, scale, dfz, true)
+			if scale.Name == "systemd256m" && runtime.GOOS == "linux" {
+				if eventsErr := checkMemoryEvents(kernelFile(t, "/sys/fs/cgroup/memory.events")); eventsErr != nil {
+					t.Fatal(eventsErr)
+				}
+				for i := range pair {
+					p := &pair[i]
+					for _, key := range []string{"memory.peak", "vm_hwm", "vm_rss"} {
+						if value := max(p.Peak[key], p.AfterGC[key]); value == 0 || value > 128<<20 {
+							t.Errorf("%s %s=%d, require a positive sample <= 128 MiB", p.Cache, key, value)
+						}
+					}
+					if elapsed := time.Duration(p.Phases["total"].WallNS); elapsed > 5*time.Minute {
+						t.Errorf("%s cycle took %s, limit 5m", p.Cache, elapsed)
+					}
+				}
+			}
 		})
 	}
 }

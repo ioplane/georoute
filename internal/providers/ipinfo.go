@@ -55,10 +55,10 @@ func FetchIPInfo(ctx context.Context, fetcher *Fetcher, cfg IPInfoConfig) (*Snap
 	parse := func(r io.Reader) (*Snapshot, error) {
 		br := bufio.NewReader(r)
 		if isJSONLStream(src, br) {
-			return ParseIPInfoJSONL(br, cfg.TargetCountry)
+			return streamIPInfoJSONL(br, cfg.TargetCountry, maxDecompressedCSVBytes, fetcher.Passes)
 		}
 
-		return ParseIPInfoCSV(br, cfg.TargetCountry)
+		return parseIPInfoCSV(br, cfg.TargetCountry, fetcher.Passes)
 	}
 	snap, err := fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, parse)
 	if spec.queryAuthFallback && isUnauthorizedDownloadErr(err) {
@@ -146,6 +146,10 @@ type ipinfoColumnMap struct {
 // ParseIPInfoCSV parses IPinfo Lite (CIDR network) and Country+ASN / Core / Plus
 // (start_ip..end_ip + AS type + privacy/carrier flags) CSV streams.
 func ParseIPInfoCSV(r io.Reader, targetCountry string) (*Snapshot, error) {
+	return parseIPInfoCSV(r, targetCountry, nil)
+}
+
+func parseIPInfoCSV(r io.Reader, targetCountry string, passes *Passes) (*Snapshot, error) {
 	cr := NewStreamingCSVReader(r)
 	header, err := cr.Read()
 	if err != nil {
@@ -156,9 +160,9 @@ func ParseIPInfoCSV(r io.Reader, targetCountry string) (*Snapshot, error) {
 	if err != nil {
 		return nil, err
 	}
-	cr.FieldsPerRecord = headerCols
+	cr.reader.FieldsPerRecord = headerCols
 
-	snap := NewSnapshot()
+	snap := NewStreamSnapshot(passes)
 	rows := 0
 	for {
 		rec, readErr := cr.Read()
@@ -176,7 +180,7 @@ func ParseIPInfoCSV(r io.Reader, targetCountry string) (*Snapshot, error) {
 			return nil, fmt.Errorf("ipinfo row %d: %w", rows+1, err)
 		}
 	}
-	if len(snap.Observations) == 0 && len(snap.ASNs) == 0 {
+	if snap.observationCount() == 0 && len(snap.ASNs) == 0 && !snap.seenASN {
 		return nil, fmt.Errorf("%w: empty ipinfo CSV", ErrFormat)
 	}
 
@@ -316,16 +320,12 @@ func consumeIPInfoRow(
 		pt = classifyIPInfoTypeAndOrg(colAt(rec, cols.asType), asName, asDomain)
 	}
 
-	recordIPInfoASN(snap, asn, ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt})
-	appendIPInfoObservations(prefixes, rawCC, targetCountry, pt, asn, anon, snap)
-
-	return nil
-}
-
-func recordIPInfoASN(snap *Snapshot, asn uint32, meta ASNMeta) {
-	if asn != 0 {
-		snap.RecordASNInfo(asn, meta)
+	meta := ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt}
+	if err = snap.recordStreamASN(asn, meta); err != nil {
+		return err
 	}
+
+	return appendIPInfoObservations(prefixes, rawCC, targetCountry, pt, asn, anon, snap)
 }
 
 func parseIPInfoCSVFlags(rec []string, cols ipinfoColumnMap) (provenance.ProviderType, error) {

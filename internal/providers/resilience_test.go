@@ -31,7 +31,9 @@ func openGeneration(t *testing.T, f *Fetcher, spec RequestSpec) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cleanup()
+	if cleanupErr := cleanup(); cleanupErr != nil {
+		t.Fatal(cleanupErr)
+	}
 
 	return path
 }
@@ -185,8 +187,8 @@ func TestCacheRejectsUnavailableETagCredential(t *testing.T) {
 	f := NewFetcher(t.TempDir(), "", time.Second, false, true)
 	spec := RequestSpec{URLOrPath: srv.URL, CacheKey: "ipinfo", CacheTTL: time.Hour, Validate: validateFixture}
 	spec.Token = mustToken(t, "fixture-credential")
-	f.Retry.Attempts = 2
-	f.Retry.Sleep = func(context.Context, time.Duration) error {
+	f.Policy.Retry.Attempts = 2
+	f.Policy.Retry.Sleep = func(context.Context, time.Duration) error {
 		spec.Token.Zero()
 
 		return nil
@@ -199,7 +201,7 @@ func TestConditionalCache(t *testing.T) {
 	t.Parallel()
 	for _, damage := range []string{
 		"none", "missing", "corrupt", "reference", "changed", "invalid validator", "parser", "etag", "same inode",
-		"empty 304", "weak etag",
+		"empty 304", "weak etag", "replaced during validation", "same inode after read",
 	} {
 		t.Run(damage, func(t *testing.T) {
 			t.Parallel()
@@ -237,21 +239,55 @@ func TestConditionalCache(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			f := NewFetcher(dir, "", time.Second, false, true)
-			f.MaxStaleAge = 2 * time.Hour
-			f.OnStale = func(string) { t.Error("304 counted as stale") }
+			f.Policy.MaxStaleAge = 2 * time.Hour
+			f.Policy.OnStale = func(string) { t.Error("304 counted as stale") }
 			spec := RequestSpec{URLOrPath: srv.URL, CacheKey: "geofeed", CacheTTL: time.Minute, Validate: validateFixture}
 			blob := openGeneration(t, f, spec)
 			ref := expireReference(t, dir)
 			before := cacheFiles(t, dir)
+			record, readErr := os.ReadFile(ref)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
 			validations := 0
 			spec.Validate = func(r *io.SectionReader) error {
 				validations++
-				if damage == "same inode" {
+				switch damage {
+				case "same inode":
 					if err := os.WriteFile(blob, []byte("192.0.2.0/24,DE\n"), cacheFileMode); err != nil {
 						t.Fatal(err)
 					}
-				}
-				if damage == "parser" {
+				case "same inode after read":
+					if err := validateFixture(r); err != nil {
+						t.Fatal(err)
+					}
+					info := before[blob]
+					if err := os.WriteFile(blob, []byte("192.0.2.0/24,DE\n"), cacheFileMode); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Chtimes(blob, info.ModTime(), info.ModTime()); err != nil {
+						t.Fatal(err)
+					}
+					after, statErr := os.Lstat(blob)
+					if statErr != nil || !os.SameFile(info, after) || after.Size() != info.Size() ||
+						!after.ModTime().Equal(info.ModTime()) {
+						t.Fatalf("mutation changed blob metadata: %v", statErr)
+					}
+
+					return nil
+				case "replaced during validation":
+					if err := validateFixture(r); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(blob+".new", []byte(cachePayload), cacheFileMode); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.Rename(blob+".new", blob); err != nil {
+						t.Fatal(err)
+					}
+
+					return nil
+				case "parser":
 					return ErrFormat
 				}
 
@@ -259,8 +295,13 @@ func TestConditionalCache(t *testing.T) {
 			}
 			if damage != "none" {
 				path, cleanup, err := f.Open(t.Context(), spec)
-				if damage == "same inode" && (validations != 1 || !errors.Is(err, ErrFormat)) {
-					t.Fatalf("mutation: validations=%d err=%v", validations, err)
+				if damage == "same inode" || damage == "same inode after read" || damage == "replaced during validation" {
+					if validations != 1 || !errors.Is(err, ErrFormat) {
+						t.Fatalf("mutation: validations=%d err=%v", validations, err)
+					}
+					if got, loadErr := os.ReadFile(ref); loadErr != nil || !bytes.Equal(got, record) {
+						t.Fatalf("changed reference: %x, %v", got, loadErr)
+					}
 				}
 				if err == nil || path != "" || cleanup != nil || calls.Load() != 2 {
 					t.Fatalf("unsafe 304: path=%q err=%v requests=%d", path, err, calls.Load())
@@ -290,6 +331,160 @@ func TestConditionalCache(t *testing.T) {
 				t.Fatal("renewal did not reset TTL")
 			}
 			assertCacheUnchanged(t, dir, after)
+		})
+	}
+}
+
+func TestReplayUncachedDownload(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		key    string
+		ttl    time.Duration
+		cancel bool
+	}{
+		{"empty key", "", time.Hour, false},
+		{"zero TTL", "geofeed", 0, false},
+		{"negative TTL", "geofeed", -time.Second, false},
+		{"cancel during validation", "", 0, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var requests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				if _, err := io.WriteString(w, cachePayload); err != nil {
+					t.Error(err)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			f := NewFetcher(t.TempDir(), "", time.Second, false, true)
+			t.Cleanup(f.Client.CloseIdleConnections)
+			f.Passes = &Passes{}
+			t.Cleanup(func() { closePasses(t, f.Passes) })
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			parses := 0
+			spec := RequestSpec{URLOrPath: srv.URL, CacheKey: tc.key, CacheTTL: tc.ttl}
+			spec.Validate = func(r *io.SectionReader) error {
+				parses++
+				if tc.cancel {
+					cancel()
+				}
+
+				return validateFixture(r)
+			}
+			err := f.Parse(ctx, spec)
+			if tc.cancel {
+				if !errors.Is(err, context.Canceled) || parses != 1 || len(f.Passes.files) != 0 {
+					t.Fatalf("canceled parse: parses=%d pins=%d err=%v", parses, len(f.Passes.files), err)
+				}
+				requireEmptyDir(t, f.CacheDir)
+
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = f.Passes.Replay(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err = f.Passes.Verify(ctx); err != nil || parses != 2 || requests.Load() != 1 {
+				t.Fatalf("parses=%d requests=%d err=%v", parses, requests.Load(), err)
+			}
+			closePasses(t, f.Passes)
+			requireEmptyDir(t, f.CacheDir)
+		})
+	}
+}
+
+func TestReplayReplacedUncachedDownload(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := io.WriteString(w, cachePayload); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	f := NewFetcher(t.TempDir(), "", time.Second, false, true)
+	t.Cleanup(f.Client.CloseIdleConnections)
+	f.Passes = &Passes{}
+	t.Cleanup(func() { closePasses(t, f.Passes) })
+	if err := f.Parse(t.Context(), RequestSpec{URLOrPath: srv.URL, Validate: validateFixture}); err != nil {
+		t.Fatal(err)
+	}
+	path := f.Passes.files[0].path
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(cachePayload), cacheFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Passes.Replay(t.Context()); !errors.Is(err, ErrFormat) {
+		t.Fatalf("replayed replacement: %v", err)
+	}
+	if err := f.Passes.Close(); err == nil {
+		t.Fatal("missing cleanup error")
+	}
+	closePasses(t, f.Passes)
+	if got, err := os.ReadFile(path); err != nil || string(got) != cachePayload {
+		t.Fatalf("replacement changed: %q, %v", got, err)
+	}
+}
+
+func TestReplayRevalidatedAndStaleBlobs(t *testing.T) {
+	t.Parallel()
+	for _, status := range []int{http.StatusNotModified, http.StatusServiceUnavailable} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			t.Parallel()
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("ETag", `"one"`)
+				if calls.Add(1) == 1 {
+					if _, err := io.WriteString(w, cachePayload); err != nil {
+						t.Error(err)
+					}
+
+					return
+				}
+				if r.Header.Get("If-None-Match") != `"one"` {
+					t.Error("missing validator")
+				}
+				w.WriteHeader(status)
+			}))
+			t.Cleanup(srv.Close)
+			f := NewFetcher(t.TempDir(), "", time.Second, false, true)
+			f.Policy.MaxStaleAge = 2 * time.Hour
+			spec := RequestSpec{URLOrPath: srv.URL, CacheKey: "geofeed", CacheTTL: time.Minute, Validate: validateFixture}
+			blob := openGeneration(t, f, spec)
+			expireReference(t, f.CacheDir)
+			f.Passes = &Passes{}
+			t.Cleanup(func() { closePasses(t, f.Passes) })
+			parses := 0
+			spec.Validate = func(r *io.SectionReader) error {
+				parses++
+
+				return validateFixture(r)
+			}
+			if err := f.Parse(t.Context(), spec); err != nil || parses != 1 {
+				t.Fatalf("discovery: parses=%d err=%v", parses, err)
+			}
+			if err := f.Passes.Replay(t.Context()); err != nil || parses != 2 || calls.Load() != 2 {
+				t.Fatalf("replay: parses=%d requests=%d err=%v", parses, calls.Load(), err)
+			}
+			info, err := os.Stat(blob)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(blob, []byte("192.0.2.0/24,DE\n"), cacheFileMode); err != nil {
+				t.Fatal(err)
+			}
+			if err = os.Chtimes(blob, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if err = f.Passes.Verify(t.Context()); !errors.Is(err, ErrFormat) {
+				t.Fatalf("accepted changed blob: %v", err)
+			}
 		})
 	}
 }
@@ -376,15 +571,15 @@ func TestProviderStalePolicy(t *testing.T) {
 			}))
 			t.Cleanup(srv.Close)
 			f := NewFetcher(t.TempDir(), "", time.Second, false, true)
-			f.MaxStaleAge = tc.maxAge
-			f.Retry.Attempts = 3
-			f.Retry.Sleep = func(context.Context, time.Duration) error {
+			f.Policy.MaxStaleAge = tc.maxAge
+			f.Policy.Retry.Attempts = 3
+			f.Policy.Retry.Sleep = func(context.Context, time.Duration) error {
 				t.Error("unexpected retry")
 
 				return context.Canceled
 			}
 			count := 0
-			f.OnStale = func(provider string) {
+			f.Policy.OnStale = func(provider string) {
 				if provider != "geofeed" {
 					t.Errorf("unexpected provider %q", provider)
 				}
@@ -419,7 +614,9 @@ func TestProviderStalePolicy(t *testing.T) {
 				if err != nil || path != blob || count != 1 {
 					t.Fatalf("stale result: %q count=%d err=%v", path, count, err)
 				}
-				done()
+				if cleanupErr := done(); cleanupErr != nil {
+					t.Fatal(cleanupErr)
+				}
 			} else if err == nil || path != "" || done != nil || count != 0 {
 				t.Fatalf("invalid fallback: %q count=%d err=%v", path, count, err)
 			}
@@ -489,9 +686,9 @@ func TestVRPRequestTimeout(t *testing.T) {
 	expireReference(t, f.CacheDir)
 	before := cacheFiles(t, f.CacheDir)
 	f.Client.Transport = timeoutTransport{}
-	f.MaxStaleAge = 2 * time.Hour
+	f.Policy.MaxStaleAge = 2 * time.Hour
 	var wait time.Duration
-	f.Retry = sourcehttp.Retry{Attempts: 2, Sleep: func(_ context.Context, delay time.Duration) error {
+	f.Policy.Retry = sourcehttp.Retry{Attempts: 2, Sleep: func(_ context.Context, delay time.Duration) error {
 		wait = delay
 
 		return nil
@@ -500,7 +697,7 @@ func TestVRPRequestTimeout(t *testing.T) {
 	if err != nil || table.Len() != 1 || wait <= 0 {
 		t.Fatalf("VRP fallback: wait=%s err=%v", wait, err)
 	}
-	f.MaxStaleAge = time.Minute
+	f.Policy.MaxStaleAge = time.Minute
 	if _, err := FetchVRPTable(t.Context(), f, srv.URL, 0); !errors.Is(err, ErrDownload) {
 		t.Fatalf("VRP age limit: %v", err)
 	}
@@ -526,8 +723,8 @@ func TestMonthlyProbeRespectsRetryBudget(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	f := NewFetcher(t.TempDir(), "", time.Second, false, true)
-	f.MaxStaleAge = 2 * time.Hour
-	f.Retry.Attempts = 2
+	f.Policy.MaxStaleAge = 2 * time.Hour
+	f.Policy.Retry.Attempts = 2
 	spec := RequestSpec{URLOrPath: srv.URL, CacheKey: "dbip-country", CacheTTL: time.Minute, Validate: validateFixture}
 	spec.probe = true
 	blob := openGeneration(t, f, spec)
@@ -539,7 +736,9 @@ func TestMonthlyProbeRespectsRetryBudget(t *testing.T) {
 	if err != nil || got != blob || probes.Load() != 2 || downloads.Load() != 1 {
 		t.Fatalf("result=%q probes=%d downloads=%d err=%v", got, probes.Load(), downloads.Load(), err)
 	}
-	done()
+	if cleanupErr := done(); cleanupErr != nil {
+		t.Fatal(cleanupErr)
+	}
 	assertCacheUnchanged(t, f.CacheDir, before)
 }
 
@@ -748,8 +947,8 @@ func TestProviderRedirectRejects304(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	f := NewFetcher(t.TempDir(), "", time.Second, false, true)
-	f.MaxStaleAge = 2 * time.Hour
-	f.Retry.Attempts = 2
+	f.Policy.MaxStaleAge = 2 * time.Hour
+	f.Policy.Retry.Attempts = 2
 	spec := RequestSpec{URLOrPath: srv.URL, CacheKey: "geofeed", CacheTTL: time.Minute, Validate: validateFixture}
 	openGeneration(t, f, spec)
 	expireReference(t, f.CacheDir)
@@ -815,8 +1014,8 @@ func checkIPInfoSizeFailure(t *testing.T, length int64) {
 	tr := &oversizedIPInfoTransport{length: length}
 	f := NewFetcher(t.TempDir(), "", time.Second, false, false)
 	f.Client.Transport = tr
-	f.Retry.Attempts = 2
-	f.Retry.Sleep = func(context.Context, time.Duration) error {
+	f.Policy.Retry.Attempts = 2
+	f.Policy.Retry.Sleep = func(context.Context, time.Duration) error {
 		t.Error("unexpected retry after oversized body")
 
 		return context.Canceled

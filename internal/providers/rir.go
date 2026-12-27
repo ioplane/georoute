@@ -54,12 +54,17 @@ func FetchRIR(ctx context.Context, fetcher *Fetcher, cfg RIRConfig) (*Snapshot, 
 	for _, src := range sources {
 		spec := RequestSpec{URLOrPath: src, CacheKey: "rir", CacheTTL: ttl}
 		sub, parseErr := fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, func(r io.Reader) (*Snapshot, error) {
-			return ParseRIRDelegated(r, cfg.TargetCountry)
+			return parseRIRDelegated(r, cfg.TargetCountry, fetcher.Passes)
 		})
 		if parseErr != nil {
 			return nil, parseErr
 		}
 		snap.Merge(sub)
+		if fetcher.Passes != nil {
+			if err = snap.CheckSelection(); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	return snap, nil
@@ -100,7 +105,11 @@ func resolveRIRSourceList(cfg RIRConfig) ([]string, error) {
 
 // ParseRIRDelegated parses an NRO Extended Delegated Statistics stream.
 func ParseRIRDelegated(r io.Reader, targetCountry string) (*Snapshot, error) {
-	snap := NewSnapshot()
+	return parseRIRDelegated(r, targetCountry, nil)
+}
+
+func parseRIRDelegated(r io.Reader, targetCountry string, passes *Passes) (*Snapshot, error) {
+	snap := NewStreamSnapshot(passes)
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, maxRIRLineLen+2), maxRIRLineLen+2)
 
@@ -292,7 +301,9 @@ func consumeRIRASN(cc, startStr, countStr string, snap *Snapshot) error {
 	for n := range count {
 		//nolint:gosec // Bounded to <= ^uint32(0) above.
 		asn := uint32(start + n)
-		snap.RecordASNInfo(asn, ASNMeta{Country: cc, Provider: provenance.ProviderUnknown})
+		if err := snap.recordStreamASN(asn, ASNMeta{Country: cc, Provider: provenance.ProviderUnknown}); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -321,12 +332,14 @@ func consumeRIRIPv4(effCC, startStr, countStr string, snap *Snapshot) error {
 		return nil
 	}
 	for _, p := range prefixes {
-		snap.Observations = append(snap.Observations, provenance.Observation{
+		if emitErr := snap.Observe(provenance.Observation{
 			Prefix:  p,
 			Source:  provenance.SourceRIR,
 			Country: effCC,
 			Policy:  provenance.Policy201,
-		})
+		}); emitErr != nil {
+			return emitErr
+		}
 	}
 
 	return nil
@@ -348,12 +361,11 @@ func consumeRIRIPv6(effCC, startStr, prefixLenStr string, snap *Snapshot) error 
 	if effCC == "" {
 		return nil
 	}
-	snap.Observations = append(snap.Observations, provenance.Observation{
+
+	return snap.Observe(provenance.Observation{
 		Prefix:  p,
 		Source:  provenance.SourceRIR,
 		Country: effCC,
 		Policy:  provenance.Policy201,
 	})
-
-	return nil
 }

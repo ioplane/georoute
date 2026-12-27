@@ -42,7 +42,7 @@ func FetchGeofeeds(ctx context.Context, fetcher *Fetcher, cfg GeofeedConfig) (*S
 		}
 		spec := RequestSpec{URLOrPath: src, CacheKey: "geofeed", CacheTTL: ttl}
 		sub, parseErr := fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, func(r io.Reader) (*Snapshot, error) {
-			return ParseGeofeedCSV(r, cfg.TargetCountry)
+			return parseGeofeedCSV(r, cfg.TargetCountry, fetcher.Passes)
 		})
 		if parseErr != nil {
 			return nil, parseErr
@@ -61,7 +61,11 @@ func FetchGeofeeds(ctx context.Context, fetcher *Fetcher, cfg GeofeedConfig) (*S
 // (ip_prefix,alpha2code,region,city,postal_code). Blank alpha2code rows emit
 // PolicyIgnore so they suppress lower-authority GeoIP claims per RFC 8805 §2.1.1.
 func ParseGeofeedCSV(r io.Reader, targetCountry string) (*Snapshot, error) {
-	snap := NewSnapshot()
+	return parseGeofeedCSV(r, targetCountry, nil)
+}
+
+func parseGeofeedCSV(r io.Reader, targetCountry string, passes *Passes) (*Snapshot, error) {
+	snap := NewStreamSnapshot(passes)
 	seen := make(map[netip.Prefix]struct{})
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, maxGeofeedRowLen+2), maxGeofeedRowLen+2)
@@ -81,7 +85,9 @@ func ParseGeofeedCSV(r io.Reader, targetCountry string) (*Snapshot, error) {
 		if err != nil {
 			return nil, fmt.Errorf("geofeed line %d: %w", lineNo, err)
 		}
-		snap.Observations = append(snap.Observations, obs)
+		if err = snap.Observe(obs); err != nil {
+			return nil, err
+		}
 		entries++
 	}
 	if err := scanner.Err(); err != nil {

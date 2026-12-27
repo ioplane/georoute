@@ -86,11 +86,11 @@ func FetchMRT(ctx context.Context, fetcher *Fetcher, cfg MRTConfig) (*Snapshot, 
 		}
 		spec := RequestSpec{URLOrPath: src, CacheKey: "mrt", CacheTTL: ttl}
 		sub, parseErr := fetchParsed(ctx, fetcher, spec, openMRTDecompressed, func(r io.Reader) (*Snapshot, error) {
-			rib, err := ParseMRTTableDumpV2(r, cfg.TargetCountry, cfg.TargetASNs)
+			rib, err := parseMRT(r, cfg.TargetCountry, cfg.TargetASNs, fetcher.Passes)
 			if err != nil {
 				return nil, err
 			}
-			if len(rib.DFZRoutes) == 0 {
+			if len(rib.DFZRoutes)+rib.routes == 0 {
 				return nil, fmt.Errorf("%w: MRT contains no usable routes", ErrFormat)
 			}
 
@@ -148,7 +148,9 @@ func DiscoverBGPKITRIBs(
 	if err != nil {
 		return nil, err
 	}
-	cleanup()
+	if err = cleanup(); err != nil {
+		return nil, fmt.Errorf("release broker response: %w", err)
+	}
 
 	return sources, nil
 }
@@ -225,7 +227,16 @@ func ParseMRTTableDumpV2(
 	targetCountry string,
 	targetASNs map[uint32]provenance.ProviderType,
 ) (*Snapshot, error) {
-	snap := NewSnapshot()
+	return parseMRT(r, targetCountry, targetASNs, nil)
+}
+
+func parseMRT(
+	r io.Reader,
+	targetCountry string,
+	targetASNs map[uint32]provenance.ProviderType,
+	passes *Passes,
+) (*Snapshot, error) {
+	snap := NewStreamSnapshot(passes)
 	cc := strings.ToUpper(strings.TrimSpace(targetCountry))
 	var (
 		hdr       [mrtHeaderLen]byte
@@ -403,16 +414,8 @@ func extractRIBOrigins(
 			continue
 		}
 		emitted[originASN] = true
-		snap.DFZRoutes = append(snap.DFZRoutes, provenance.DFZRoute{Prefix: prefix, OriginASN: originASN})
-		if pt, match := targetASNs[originASN]; match && targetCC != "" {
-			snap.Observations = append(snap.Observations, provenance.Observation{
-				Prefix:    prefix,
-				Source:    provenance.SourceBGPRPKI,
-				Country:   targetCC,
-				Policy:    provenance.Policy201,
-				Provider:  pt,
-				OriginASN: originASN,
-			})
+		if err = emitOrigin(snap, prefix, originASN, targetCC, targetASNs); err != nil {
+			return err
 		}
 	}
 	if offset != len(rest) {
@@ -420,6 +423,31 @@ func extractRIBOrigins(
 	}
 
 	return nil
+}
+
+func emitOrigin(
+	snap *Snapshot,
+	prefix netip.Prefix,
+	asn uint32,
+	cc string,
+	targets map[uint32]provenance.ProviderType,
+) error {
+	if err := snap.Route(provenance.DFZRoute{Prefix: prefix, OriginASN: asn}); err != nil {
+		return err
+	}
+	pt, match := targets[asn]
+	if !match || cc == "" {
+		return nil
+	}
+
+	return snap.Observe(provenance.Observation{
+		Prefix:    prefix,
+		Source:    provenance.SourceBGPRPKI,
+		Country:   cc,
+		Policy:    provenance.Policy201,
+		Provider:  pt,
+		OriginASN: asn,
+	})
 }
 
 // Validate the complete attribute list before accepting even a well-formed AS_PATH.

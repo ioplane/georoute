@@ -56,7 +56,7 @@ func FetchIP2Location(ctx context.Context, fetcher *Fetcher, cfg IP2LocationConf
 		baseURL = DefaultIP2LocationDownloadURL
 	}
 
-	snap := NewSnapshot()
+	snap := NewStreamSnapshot(fetcher.Passes)
 	dbSpec := strings.TrimSpace(cfg.DBFileOrCode)
 	pxSpec := strings.TrimSpace(cfg.PXFileOrCode)
 	pxSchema, schemaErr := ip2ProxySchema(pxSpec)
@@ -82,9 +82,10 @@ func FetchIP2Location(ctx context.Context, fetcher *Fetcher, cfg IP2LocationConf
 			return nil, redactProviderError(err, cfg.Token)
 		}
 		spec := RequestSpec{URLOrPath: src, Token: cfg.Token, CacheKey: source.key, CacheTTL: ttl}
-		err = fetchStream(ctx, fetcher, spec, csvOpener(src), func(r io.Reader) error {
-			return parseIP2LocationCSV(r, cfg.TargetCountry, source.schema, snap)
+		parse := snapshotParser(snap, func(r io.Reader, dst *Snapshot) error {
+			return parseIP2LocationCSV(r, cfg.TargetCountry, source.schema, dst)
 		})
+		err = fetchStream(ctx, fetcher, spec, csvOpener(src), parse)
 		if err != nil {
 			return nil, redactProviderError(err, cfg.Token)
 		}
@@ -101,7 +102,7 @@ type ip2Schema struct {
 }
 
 func ip2ProxySchema(fileOrCode string) (ip2Schema, error) {
-	if fileOrCode == "" || isHTTPURL(fileOrCode) || looksLikeFilePath(fileOrCode) {
+	if fileOrCode == "" || isHTTPURL(fileOrCode) || IsDatabasePath(fileOrCode) {
 		return ip2Schema{proxy: true}, nil
 	}
 	code, ipv6 := strings.CutSuffix(strings.ToUpper(fileOrCode), "IPV6")
@@ -141,7 +142,7 @@ func (s ip2Schema) allowsProxyType(kind string, columns int) bool {
 }
 
 func ip2LocationSource(baseURL, fileOrCode string, tok *ipintel.Token) (string, error) {
-	if isHTTPURL(fileOrCode) || looksLikeFilePath(fileOrCode) {
+	if isHTTPURL(fileOrCode) || IsDatabasePath(fileOrCode) {
 		return fileOrCode, nil
 	}
 	if tok == nil {
@@ -161,7 +162,8 @@ func ip2LocationSource(baseURL, fileOrCode string, tok *ipintel.Token) (string, 
 	return attachQueryToken(u.String(), tokenQueryParam, tok)
 }
 
-func looksLikeFilePath(s string) bool {
+// IsDatabasePath distinguishes local IP2Location files from download codes.
+func IsDatabasePath(s string) bool {
 	return strings.ContainsAny(s, "/\\") ||
 		strings.HasSuffix(strings.ToLower(s), ".zip") ||
 		strings.HasSuffix(strings.ToLower(s), ".csv") ||
@@ -177,8 +179,8 @@ func ParseIP2LocationCSV(r io.Reader, targetCountry string, isProxyFeed bool, sn
 
 func parseIP2LocationCSV(r io.Reader, targetCountry string, schema ip2Schema, snap *Snapshot) error {
 	cr := NewStreamingCSVReader(r)
-	cr.FieldsPerRecord = schema.columns
-	candidate := &Snapshot{Observations: snap.Observations}
+	cr.reader.FieldsPerRecord = schema.columns
+	candidate := *snap
 	var family int
 	rows := 0
 	for {
@@ -197,15 +199,15 @@ func parseIP2LocationCSV(r io.Reader, targetCountry string, schema ip2Schema, sn
 		if schemaErr != nil {
 			return fmt.Errorf("ip2location row %d: %w", rows, schemaErr)
 		}
-		rowErr := appendIP2LocationRow(rec[0], rec[1], ccCol, targetCountry, schema.proxy, &family, candidate)
+		rowErr := appendIP2LocationRow(rec[0], rec[1], ccCol, targetCountry, schema.proxy, &family, &candidate)
 		if rowErr != nil {
 			return fmt.Errorf("ip2location row %d: %w", rows, rowErr)
 		}
 	}
-	if len(candidate.Observations) == len(snap.Observations) {
+	if candidate.observationCount() == snap.observationCount() {
 		return fmt.Errorf("%w: empty ip2location CSV", ErrFormat)
 	}
-	snap.Observations = candidate.Observations
+	*snap = candidate
 
 	return nil
 }
@@ -255,21 +257,25 @@ func appendIP2LocationRow(
 	}
 	for _, p := range ps {
 		if isProxyFeed {
-			snap.Observations = append(snap.Observations, provenance.Observation{
+			if emitErr := snap.Observe(provenance.Observation{
 				Prefix:   p,
 				Source:   provenance.SourceIP2Proxy,
 				Policy:   provenance.PolicyBlock,
 				Provider: provenance.ProviderVPN,
-			})
+			}); emitErr != nil {
+				return emitErr
+			}
 
 			continue
 		}
-		snap.Observations = append(snap.Observations, provenance.Observation{
+		if emitErr := snap.Observe(provenance.Observation{
 			Prefix:  p,
 			Source:  provenance.SourceIP2Location,
 			Country: effCC,
 			Policy:  provenance.Policy201,
-		})
+		}); emitErr != nil {
+			return emitErr
+		}
 	}
 
 	return nil

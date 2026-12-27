@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -73,6 +74,83 @@ func TestPrefixes(t *testing.T) {
 	}
 }
 
+func TestPageItemLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 64 << 10
+	for _, tc := range []struct {
+		name  string
+		start string
+		end   string
+	}{
+		{"asn", `{"asn":64496,"org":"`, `"}`},
+		{"blocklist", `"`, `"`},
+	} {
+		for _, size := range []int{limit - 1, limit, limit + 1} {
+			item := tc.start + strings.Repeat("a", size-len(tc.start)-len(tc.end)) + tc.end
+			p := page{Items: jsontext.Value("[\n  " + item + ",\n  " + item + "\n]")}
+			visits := 0
+			err := p.visitItems(func(raw jsontext.Value) error {
+				visits++
+				if string(raw) != item {
+					t.Fatalf("%s size=%d: received %d bytes", tc.name, size, len(raw))
+				}
+				if tc.name == "asn" {
+					_, parseErr := parseASNRecord(raw)
+
+					return parseErr
+				}
+
+				return nil
+			})
+			if size > limit {
+				if !errors.Is(err, errPage) || visits != 0 {
+					t.Fatalf("%s size=%d: visits=%d err=%v", tc.name, size, visits, err)
+				}
+
+				continue
+			}
+			if err != nil || visits != 2 {
+				t.Fatalf("%s size=%d: visits=%d err=%v", tc.name, size, visits, err)
+			}
+		}
+	}
+}
+
+func TestPageItemSeparators(t *testing.T) {
+	t.Parallel()
+	const (
+		first = `{"asn":64496}`
+		start = `{"asn":64497,"org":"`
+		end   = `"}`
+	)
+	space := strings.Repeat(" ", maxItemBytes+1)
+	oversized := start + strings.Repeat("x", maxItemBytes+1-len(start)-len(end)) + end
+	for _, tc := range []struct {
+		wantErr error
+		space   string
+		second  string
+		visits  int
+	}{
+		{nil, space, `{"asn":64497}`, 2},
+		{errPage, space, oversized, 1},
+		{errPage, "", oversized, 1},
+	} {
+		p := page{Items: jsontext.Value("[" + tc.space + first + "," + tc.space + tc.second + "]")}
+		visits := 0
+		err := p.visitItems(func(raw jsontext.Value) error {
+			if visits == 0 && string(raw) != first {
+				t.Fatalf("unexpected first element: %s", raw)
+			}
+			visits++
+
+			return nil
+		})
+		if !errors.Is(err, tc.wantErr) || visits != tc.visits {
+			t.Fatalf("second size=%d: visits=%d err=%v", len(tc.second), visits, err)
+		}
+	}
+}
+
 func TestBlocks(t *testing.T) {
 	for _, tc := range []struct {
 		want  error
@@ -86,6 +164,8 @@ func TestBlocks(t *testing.T) {
 		{errPage, "missing", `{"items":[]}`, 1},
 		{errPage, "empty", `{"items":[],"nextCursor":""}`, 1},
 		{errPage, "null", `{"items":null,"nextCursor":null}`, 1},
+		{errPage, "object", `{"items":{},"nextCursor":null}`, 1},
+		{errPage, "partial", `{"items":["192.0.2.0/24",false],"nextCursor":null}`, 1},
 		{errPage, "duplicate", `{"items":[],"items":[],"nextCursor":null}`, 1},
 		{errPage, "host", `{"items":["192.0.2.1/24"],"nextCursor":null}`, 1},
 		{errPage, "invalid", `{"items":["bad"],"nextCursor":null}`, 1},

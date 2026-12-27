@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ioplane/georoute/internal/ipintel"
 	"github.com/ioplane/georoute/internal/provenance"
 )
 
@@ -44,6 +45,19 @@ func FetchVRPTable(
 	return table, nil
 }
 
+// StreamVRPs validates a complete export before publishing its cache reference.
+func StreamVRPs(ctx context.Context, f *Fetcher, source string, visit func(provenance.VRP) error) error {
+	spec := RequestSpec{URLOrPath: source, CacheKey: "rpki-vrps", CacheTTL: vrpCacheTTL}
+
+	return fetchStream(ctx, f, spec, OpenMaybeGzipFile, func(r io.Reader) error {
+		if err := provenance.StreamVRPJSON(r, visit); err != nil {
+			return fmt.Errorf("parse RPKI VRPs: %w", err)
+		}
+
+		return nil
+	})
+}
+
 // FetchASNCatalog loads an external ASN classification catalog (JSON array or CSV
 // compatible with allvps.io, search_hostings, Stanford ASdb, or bgp.tools).
 func FetchASNCatalog(
@@ -52,68 +66,155 @@ func FetchASNCatalog(
 	urlOrPath string,
 	cacheTTL time.Duration,
 ) (*Snapshot, error) {
+	return FetchCatalogSubset(ctx, fetcher, urlOrPath, cacheTTL, nil)
+}
+
+// FetchCatalogSubset retains selected ASNs after validating every catalog row.
+func FetchCatalogSubset(
+	ctx context.Context,
+	fetcher *Fetcher,
+	urlOrPath string,
+	cacheTTL time.Duration,
+	keep func(uint32, string) bool,
+) (*Snapshot, error) {
 	ttl := cacheTTL
 	if ttl <= 0 {
 		ttl = catalogCacheTTL
 	}
 	spec := RequestSpec{URLOrPath: urlOrPath, CacheKey: "asn-catalog", CacheTTL: ttl}
-	parse := ParseASNCatalogCSV
+	parse := parseCatalogCSV
 	if strings.HasSuffix(strings.TrimSuffix(strings.ToLower(stripQuery(urlOrPath)), ".gz"), ".json") {
-		parse = ParseASNCatalogJSON
+		parse = parseCatalogJSON
 	}
 
-	return fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, parse)
+	if keep == nil {
+		return fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, func(r io.Reader) (*Snapshot, error) {
+			return parse(r, nil, nil)
+		})
+	}
+	// A late country row can select an earlier classification. Rebuild full
+	// metadata only for those IDs, keeping the strict class index intact.
+	f := *fetcher
+	if f.Passes == nil {
+		f.Passes = &Passes{}
+	}
+	var result *Snapshot
+	err := fetchStream(ctx, &f, spec, OpenMaybeGzipFile, func(r io.Reader) error {
+		var parseErr error
+		result, parseErr = parse(r, keep, f.Passes)
+
+		return parseErr
+	})
+	if err == nil {
+		selected := result.ASNs
+		keep = func(asn uint32, _ string) bool {
+			_, ok := selected[asn]
+
+			return ok
+		}
+		pin := &f.Passes.files[len(f.Passes.files)-1]
+		err = pin.check(true)
+		pin.parse = nil
+	}
+	if fetcher.Passes == nil {
+		err = errors.Join(err, f.Passes.Close())
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return result, nil
 }
 
 // ParseASNCatalogJSON parses a JSON array of {"asn", "country", "provider_type", "org", "domain"}.
 func ParseASNCatalogJSON(r io.Reader) (*Snapshot, error) {
-	raw, err := io.ReadAll(io.LimitReader(r, catalogMaxBytes+1))
+	return parseCatalogJSON(r, nil, nil)
+}
+
+type catalogSelection struct {
+	snap  *Snapshot
+	keep  func(uint32, string) bool
+	valid bool
+}
+
+func (c *catalogSelection) record(asn uint32, meta ASNMeta) error {
+	if asn == 0 {
+		return nil
+	}
+	c.valid = true
+	if c.keep == nil {
+		c.snap.RecordASNInfo(asn, meta)
+
+		return nil
+	}
+	if err := c.snap.passes.recordClass(asn, meta); err != nil {
+		return err
+	}
+	if !c.keep(asn, meta.Country) {
+		return nil
+	}
+
+	return c.snap.recordCompactASN(asn, meta)
+}
+
+func parseCatalogJSON(
+	r io.Reader,
+	keep func(uint32, string) bool,
+	passes *Passes,
+) (*Snapshot, error) {
+	input := &io.LimitedReader{R: r, N: catalogMaxBytes + 1}
+	catalog := catalogSelection{snap: NewStreamSnapshot(passes), keep: keep}
+	idx := 0
+	err := ipintel.VisitArray(input, func(raw jsontext.Value) error {
+		if err := catalog.jsonRow(raw); err != nil {
+			return err
+		}
+		idx++
+
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("%w: read ASN catalog JSON: %w", ErrFormat, err)
+		return nil, fmt.Errorf("%w: ASN catalog JSON item %d: %w", ErrFormat, idx, err)
 	}
-	if len(raw) > catalogMaxBytes {
-		return nil, fmt.Errorf("%w: ASN catalog exceeds %d bytes", ErrFormat, catalogMaxBytes)
+	if input.N == 0 {
+		return nil, fmt.Errorf("%w: oversized ASN catalog", ErrFormat)
 	}
-	var rows []struct {
+	if !catalog.valid {
+		return nil, fmt.Errorf("%w: zero valid ASNs in catalog JSON", ErrFormat)
+	}
+
+	return catalog.snap, nil
+}
+
+func (c *catalogSelection) jsonRow(raw jsontext.Value) error {
+	if raw.Kind() != '{' {
+		return fmt.Errorf("%w: expected ASN catalog object", ErrFormat)
+	}
+	var item struct {
 		Country      string         `json:"country"`
 		ProviderType string         `json:"provider_type"`
 		Org          string         `json:"org"`
 		Domain       string         `json:"domain"`
 		ASN          jsontext.Value `json:"asn"`
 	}
-	if err := json.Unmarshal(raw, &rows); err != nil {
-		return nil, fmt.Errorf("%w: decode ASN catalog JSON: %w", ErrFormat, err)
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return fmt.Errorf("%w: decode ASN catalog JSON: %w", ErrFormat, err)
 	}
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("%w: empty ASN catalog JSON", ErrFormat)
+	asn, err := parseAnyASN(item.ASN)
+	if err != nil {
+		return err
 	}
-
-	snap := NewSnapshot()
-	for idx, item := range rows {
-		asn, asnErr := parseAnyASN(item.ASN)
-		if asnErr != nil {
-			return nil, fmt.Errorf("ASN catalog JSON item %d: %w", idx, asnErr)
-		}
-		cc, countryErr := parseOptionalCountry(item.Country)
-		if countryErr != nil {
-			return nil, fmt.Errorf("ASN catalog JSON item %d: %w", idx, countryErr)
-		}
-		if asn == 0 {
-			continue
-		}
-		pt := resolveCatalogProvider(item.ProviderType, item.Org, item.Domain)
-		snap.RecordASNInfo(asn, ASNMeta{
-			Country:  cc,
-			Org:      strings.TrimSpace(item.Org),
-			Domain:   strings.TrimSpace(item.Domain),
-			Provider: pt,
-		})
-	}
-	if len(snap.ASNs) == 0 {
-		return nil, fmt.Errorf("%w: zero valid ASNs in catalog JSON", ErrFormat)
+	cc, err := parseOptionalCountry(item.Country)
+	if err != nil {
+		return err
 	}
 
-	return snap, nil
+	return c.record(asn, ASNMeta{
+		Country:  cc,
+		Org:      strings.TrimSpace(item.Org),
+		Domain:   strings.TrimSpace(item.Domain),
+		Provider: resolveCatalogProvider(item.ProviderType, item.Org, item.Domain),
+	})
 }
 
 func parseAnyASN(raw jsontext.Value) (uint32, error) {
@@ -156,7 +257,8 @@ func resolveCatalogProvider(explicit, org, domain string) provenance.ProviderTyp
 	default:
 		pt, err := provenance.ParseProviderType(trimmed)
 		if err == nil {
-			return pt
+			// A short class token must not retain the entire CSV record.
+			return provenance.ProviderType(strings.Clone(string(pt)))
 		}
 
 		return provenance.ClassifyProvider(org+" "+trimmed, org, domain)
@@ -174,10 +276,18 @@ const (
 // ParseASNCatalogCSV parses CSV ASN catalogs (asn,country,provider_type,org,domain
 // or Stanford ASdb / bgp.tools 3-column AS1234,Name,Category).
 func ParseASNCatalogCSV(r io.Reader) (*Snapshot, error) {
+	return parseCatalogCSV(r, nil, nil)
+}
+
+func parseCatalogCSV(
+	r io.Reader,
+	keep func(uint32, string) bool,
+	passes *Passes,
+) (*Snapshot, error) {
+	catalog := catalogSelection{snap: NewStreamSnapshot(passes), keep: keep}
 	cr := NewStreamingCSVReader(r)
-	snap := NewSnapshot()
 	var headerMode catalogCSVHeaderMode
-	cr.FieldsPerRecord = 0
+	cr.reader.FieldsPerRecord = 0
 	lineNo := 0
 	for {
 		rec, err := cr.Read()
@@ -188,33 +298,38 @@ func ParseASNCatalogCSV(r io.Reader) (*Snapshot, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: ASN catalog CSV row %d: %w", ErrFormat, lineNo, err)
 		}
-		if len(rec) < catMinCols {
-			return nil, fmt.Errorf("%w: ASN catalog CSV row %d has %d columns", ErrFormat, lineNo, len(rec))
-		}
-		if lineNo == 1 {
-			var isHeader bool
-			headerMode, isHeader = detectCatalogHeaderMode(rec)
-			if isHeader {
-				continue
-			}
-		}
-		asn, asnErr := ParseASNCatalogOptional(rec[0])
-		if asnErr != nil {
-			return nil, fmt.Errorf("ASN catalog CSV row %d: %w", lineNo, asnErr)
-		}
-		meta, metaErr := parseCatalogCSVColumns(rec, headerMode)
-		if metaErr != nil {
-			return nil, fmt.Errorf("ASN catalog CSV row %d: %w", lineNo, metaErr)
-		}
-		if asn != 0 {
-			snap.RecordASNInfo(asn, meta)
+		if err = catalog.csvRow(rec, lineNo, &headerMode); err != nil {
+			return nil, fmt.Errorf("ASN catalog CSV row %d: %w", lineNo, err)
 		}
 	}
-	if len(snap.ASNs) == 0 {
+	if !catalog.valid {
 		return nil, fmt.Errorf("%w: zero valid ASNs in catalog CSV", ErrFormat)
 	}
 
-	return snap, nil
+	return catalog.snap, nil
+}
+
+func (c *catalogSelection) csvRow(rec []string, line int, mode *catalogCSVHeaderMode) error {
+	if len(rec) < catMinCols {
+		return fmt.Errorf("%w: expected at least %d columns", ErrFormat, catMinCols)
+	}
+	if line == 1 {
+		var header bool
+		*mode, header = detectCatalogHeaderMode(rec)
+		if header {
+			return nil
+		}
+	}
+	asn, err := ParseASNCatalogOptional(rec[0])
+	if err != nil {
+		return err
+	}
+	meta, err := parseCatalogCSVColumns(rec, *mode)
+	if err != nil {
+		return err
+	}
+
+	return c.record(asn, meta)
 }
 
 func detectCatalogHeaderMode(rec []string) (catalogCSVHeaderMode, bool) {

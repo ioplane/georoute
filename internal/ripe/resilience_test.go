@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/ioplane/georoute/internal/sourcehttp"
@@ -394,6 +395,51 @@ func TestRIPEBudgetFallback(t *testing.T) {
 	if err != nil || src != SourceCache || resp == nil || count != 1 || calls.Load() != 2 {
 		t.Fatalf("source=%v count=%d calls=%d err=%v", src, count, calls.Load(), err)
 	}
+	opts.PinCache = func(string, os.FileInfo, []byte) error { return io.ErrUnexpectedEOF }
+	resp, src, _, err = FetchWithCache(ctx, opts)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || src != 0 || resp != nil || count != 1 {
+		t.Fatalf("failed pin: source=%v count=%d err=%v", src, count, err)
+	}
+}
+
+func TestRIPECacheExpiresDuringPin(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "feed.gz")
+		data := gzipCacheMember(t, "https://example.org/feed", minimalRipeBody)
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		if err := os.Chtimes(path, now, now); err != nil {
+			t.Fatal(err)
+		}
+		cache, err := openCache(path, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if closeErr := cache.dir.Close(); closeErr != nil {
+				t.Error(closeErr)
+			}
+		})
+		pins, stale := 0, 0
+		opts := FetchOpts{
+			CachePath: path, CacheMaxAge: time.Hour,
+			PinCache: func(string, os.FileInfo, []byte) error {
+				pins++
+				time.Sleep(time.Hour + time.Nanosecond)
+
+				return nil
+			},
+			OnStale: func(string) { stale++ },
+		}
+		cause := sourcehttp.Transport(context.DeadlineExceeded, ErrHTTP)
+		resp, src, _, err := opts.fallback(t.Context(), cache, "", cause)
+		if !errors.Is(err, ErrCacheStale) || resp != nil || src != 0 || pins != 1 || stale != 0 {
+			t.Fatalf("result=%v source=%v pins=%d stale=%d err=%v", resp, src, pins, stale, err)
+		}
+	})
 }
 
 func TestRIPETLSFloor(t *testing.T) {

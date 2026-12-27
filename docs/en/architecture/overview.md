@@ -8,6 +8,8 @@ status: "active"
 
 This document explains how `georoute` keeps BGP route origination and Linux policy-based routing consistent from one country prefix snapshot. Target readers are network engineers and contributors modifying the apply pipeline.
 
+[Multi-source streaming](../architecture.md) produces the verified cover before the transaction starts.
+
 ## Problem statement
 
 Country-split exit nodes require two synchronized prefix views:

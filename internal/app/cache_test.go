@@ -178,7 +178,9 @@ func seedBGPFiles(t *testing.T, dir string, files map[string]string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		cleanup()
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			t.Fatal(cleanupErr)
+		}
 	}
 }
 
@@ -229,6 +231,19 @@ func TestMRTRefreshTTL(t *testing.T) {
 	}
 }
 
+func testBlocklist(t *testing.T, fetcher *providers.Fetcher, src string, ttl time.Duration) ([]shardRow, error) {
+	t.Helper()
+	c := newMultiCycle(Flags{CacheRefreshTTL: ttl}, fetcher, discardLogger(), nil)
+	c.flags.Multi.BlocklistSources = src
+	c.target.full = true
+	c.staging = true
+	if err := c.loadBlocklists(t.Context()); err != nil {
+		return nil, err
+	}
+
+	return c.store.rows, nil
+}
+
 func TestBlocklistPrevalidation(t *testing.T) {
 	t.Parallel()
 	defaultRoute := netip.PrefixFrom(netip.MustParseAddr("192.0.2.1"), 0).Masked()
@@ -247,20 +262,20 @@ func TestBlocklistPrevalidation(t *testing.T) {
 		dir := t.TempDir()
 		f := providers.NewFetcher(dir, "", time.Second, false, true)
 		src := srv.URL + "/list?key=confidential"
-		initial, err := fetchBlocklist(t.Context(), f, src, 0)
+		initial, err := testBlocklist(t, f, src, 0)
 		if err != nil || len(initial) != 1 {
 			t.Fatalf("initial: %v, %v", initial, err)
 		}
-		got, err := fetchBlocklist(t.Context(), f, src, time.Nanosecond)
+		got, err := testBlocklist(t, f, src, time.Nanosecond)
 		if err == nil || got != nil || strings.Contains(err.Error(), "confidential") {
 			t.Fatalf("invalid blocklist: %v, %v", got, err)
 		}
 		f.DryRun = true
-		got, err = fetchBlocklist(t.Context(), f, src, 0)
+		got, err = testBlocklist(t, f, src, 0)
 		if err != nil || len(got) != 1 || got[0] != initial[0] || hits.Load() != 2 {
 			t.Fatalf("lost previous blocklist: %v, %v", got, err)
 		}
-		if _, missErr := fetchBlocklist(t.Context(), f, srv.URL+"/other?key=confidential", 0); missErr == nil {
+		if _, missErr := testBlocklist(t, f, srv.URL+"/other?key=confidential", 0); missErr == nil {
 			t.Fatal("unexpected hit for different source")
 		}
 		files, err := os.ReadDir(dir)

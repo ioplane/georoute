@@ -51,6 +51,7 @@ var (
 // Config holds --bgptools-* runtime parameters.
 type Config struct {
 	transport   http.RoundTripper
+	Passes      *providers.Passes
 	ASNs        string
 	UserAgent   string
 	CacheDir    string
@@ -124,10 +125,16 @@ func CollectMultiSource(
 	if err != nil {
 		return nil, err
 	}
-	snap := providers.NewSnapshot()
+	snap := providers.NewStreamSnapshot(cfg.Passes)
+	dst, catalog := snap, accumulated.ASNs
 	err = cachedFetch(ctx, cfg, "table.jsonl", tableCacheTTL, func(r io.Reader) error {
-		return collectTableObservations(r, country, wantASNs, accumulated.ASNs, snap)
+		if dst == nil {
+			return collectTableObservations(r, country, wantASNs, catalog, providers.NewStreamSnapshot(cfg.Passes))
+		}
+
+		return collectTableObservations(r, country, wantASNs, catalog, dst)
 	})
+	dst = nil
 	if err != nil {
 		return nil, err
 	}
@@ -219,14 +226,15 @@ func CheckASNsSubset(r io.Reader, want map[uint32]bool, requireAll bool) error {
 	return nil
 }
 
+// Field names match the case-sensitive bgp.tools JSONL keys.
+type bgpTableRow struct {
+	CIDR string
+	ASN  uint32
+	Hits uint32
+}
+
 // ParseTable extracts canonical non-default prefixes announced by want ASNs from table.jsonl.
 func ParseTable(r io.Reader, want map[uint32]bool) ([]netip.Prefix, error) {
-	//nolint:tagliatelle // External bgp.tools JSONL schema uses PascalCase keys.
-	type bgpTableRow struct {
-		CIDR string `json:"CIDR"`
-		ASN  uint32 `json:"ASN"`
-		Hits uint32 `json:"Hits"`
-	}
 	var prefixes []netip.Prefix
 	err := scanBGP(r, maxTable, func(line []byte) error {
 		var row bgpTableRow
@@ -263,12 +271,6 @@ func collectTableObservations(
 	catalog map[uint32]providers.ASNMeta,
 	snap *providers.Snapshot,
 ) error {
-	//nolint:tagliatelle // External bgp.tools JSONL schema uses PascalCase keys.
-	type bgpTableRow struct {
-		CIDR string `json:"CIDR"`
-		ASN  uint32 `json:"ASN"`
-		Hits uint32 `json:"Hits"`
-	}
 	matched := 0
 	err := scanBGP(r, maxTable, func(line []byte) error {
 		var row bgpTableRow
@@ -282,20 +284,24 @@ func collectTableObservations(
 		if p.Bits() == 0 {
 			return nil
 		}
-		snap.DFZRoutes = append(snap.DFZRoutes, provenance.DFZRoute{Prefix: p, OriginASN: row.ASN})
+		if routeErr := snap.Route(provenance.DFZRoute{Prefix: p, OriginASN: row.ASN}); routeErr != nil {
+			return fmt.Errorf("stage route: %w", routeErr)
+		}
 		if want[row.ASN] {
 			if matched >= maxBGPPrefixes {
 				return ErrData
 			}
 			matched++
-			snap.Observations = append(snap.Observations, provenance.Observation{
+			if emitErr := snap.Observe(provenance.Observation{
 				Prefix:    p,
 				Source:    provenance.SourceBGPRPKI,
 				Country:   cc,
 				Policy:    provenance.Policy201,
 				Provider:  catalog[row.ASN].Provider,
 				OriginASN: row.ASN,
-			})
+			}); emitErr != nil {
+				return fmt.Errorf("stage observation: %w", emitErr)
+			}
 		}
 
 		return nil
@@ -344,6 +350,7 @@ func cachedFetch(ctx context.Context, cfg Config, name string, ttl time.Duration
 		return http.ErrUseLastResponse
 	}
 	defer fetcher.Client.CloseIdleConnections()
+	fetcher.Passes = cfg.Passes
 	fetcher.MaxBytes = maxTable
 	if name == "asns.csv" {
 		fetcher.MaxBytes = maxASNs
@@ -356,11 +363,9 @@ func cachedFetch(ctx context.Context, cfg Config, name string, ttl time.Duration
 			return parse(r)
 		},
 	}
-	_, cleanup, err := fetcher.Open(ctx, spec)
-	if err != nil {
+	if err := fetcher.Parse(ctx, spec); err != nil {
 		return fmt.Errorf("%w: %s: %w", ErrData, name, err)
 	}
-	cleanup()
 
 	return nil
 }

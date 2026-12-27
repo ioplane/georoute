@@ -200,12 +200,19 @@ georoute \
 
 GeoRoute runs the selected sources in four phases, regardless of their order in `--sources`.
 
-1. Load `--asn-catalog`, operator extras, blocklists and RPKI VRPs. Read independent sources in order — `dbip`, `geofeed`, the `ip2location` and `ipinfo` databases, `iplocate`, `ripe` and `rir`.
+1. Load extras and blocklists. Read `dbip`, `geofeed`, the `ip2location` and `ipinfo` databases, `iplocate`, `ripe` and `rir`. Then validate `--asn-catalog` and select ASN metadata.
 2. If `ipinfo` is selected, query the IPinfo ASN API for `--ipinfo-asns`. With `--ipinfo-batch-asns`, include all ASNs from phase 1, even those with a foreign or missing country. Query each ASN once.
 3. Run `bgptools` and `mrt` using the enriched catalog. Automatic selection includes an ASN if any recorded country matches `--country`.
 4. Fetch `ipintel` last. With `--exclude-provider-types` or `--policy-by-provider`, check the entire `/v1/asns` catalog against local classifications, including ASNs without a remote prefix.
 
-With either provider flag, a conflict between known provider types stops the cycle before BGP selection for local conflicts or before publication for remote conflicts.
+After source selection the [second pass](architecture.md) verifies snapshots, selects overlaps and streams VRPs into the sharded merge.
+
+DB-IP, IPinfo, IPLocate, IP2Location, IP2Proxy and the ASN catalog accept CSV records up to 64 KiB.
+The limit includes separators and line breaks inside quoted fields.
+The same limit applies to each ASN catalog JSON object and each IPinfo JSONL record, excluding its line ending.
+With either provider flag, GeoRoute checks every ASN for conflicts, including unselected foreign origins.
+It applies the classification to every observation that overlaps the final target envelope.
+A conflict between known provider types stops the cycle before BGP selection for local conflicts or before publication for remote conflicts.
 
 ## Upstream data attributions
 

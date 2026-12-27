@@ -17,6 +17,59 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
 
+func TestAtomicStreamPreservesModeChangedDuringWrite(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "feed")
+	if err := os.WriteFile(path, []byte("old"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err := AtomicStream(t.Context(), path, func(tmp *os.File) error {
+		if _, writeErr := tmp.WriteString("new"); writeErr != nil {
+			return writeErr
+		}
+
+		return os.Chmod(path, SecretFileMode)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, readErr := ReadRegularBounded(path, 3, true); readErr != nil || string(got) != "new" {
+		t.Fatalf("expected replacement with mode 0600, got %q, %v", got, readErr)
+	}
+}
+
+func TestAtomicStreamRejectsReplacedSibling(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "feed")
+	if err := os.WriteFile(path, []byte("old"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	var staged string
+	err := AtomicStream(t.Context(), path, func(tmp *os.File) error {
+		if _, writeErr := tmp.WriteString("candidate"); writeErr != nil {
+			return writeErr
+		}
+		staged = filepath.Join(dir, filepath.Base(tmp.Name()))
+		if removeErr := os.Remove(staged); removeErr != nil {
+			return removeErr
+		}
+
+		return os.WriteFile(staged, []byte("replacement"), SecretFileMode)
+	})
+	if !errors.Is(err, ErrArtifact) {
+		t.Fatalf("expected changed sibling error, got %v", err)
+	}
+	for name, want := range map[string]string{path: "old", staged: "replacement"} {
+		if got, readErr := os.ReadFile(name); readErr != nil || string(got) != want {
+			t.Fatalf("%s: got %q, want %q, err=%v", name, got, want, readErr)
+		}
+	}
+}
+
 func TestStageFileUsesDestinationDirectory(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -83,23 +136,24 @@ func TestAtomicWriteJoinsCleanupFailure(t *testing.T) {
 	if err := os.WriteFile(target, []byte("original"), SecretFileMode); err != nil {
 		t.Fatal(err)
 	}
+	var replacement string
 	deny := func(tmp *os.File, _, _ int) error {
-		name := filepath.Join(dir, filepath.Base(tmp.Name()))
-		if err := os.Remove(name); err != nil {
+		replacement = filepath.Join(dir, filepath.Base(tmp.Name()))
+		if err := os.Remove(replacement); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Mkdir(name, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(name, "child"), nil, SecretFileMode); err != nil {
+		if err := os.Mkdir(replacement, 0o700); err != nil {
 			t.Fatal(err)
 		}
 
 		return syscall.EPERM
 	}
 	err := atomicWriteInternal(target, []byte("replacement"), DefaultConfigMode, deny)
-	if !errors.Is(err, ErrPreserveOwner) || !errors.Is(err, syscall.EPERM) || !errors.Is(err, syscall.ENOTEMPTY) {
+	if !errors.Is(err, ErrPreserveOwner) || !errors.Is(err, syscall.EPERM) || !errors.Is(err, ErrArtifact) {
 		t.Fatalf("missing metadata or cleanup failure: %v", err)
+	}
+	if got, statErr := os.Lstat(replacement); statErr != nil || !got.IsDir() {
+		t.Fatalf("replacement directory changed: %v, %v", got, statErr)
 	}
 	if got, readErr := os.ReadFile(target); readErr != nil || string(got) != "original" {
 		t.Fatalf("target = %q, err=%v", got, readErr)

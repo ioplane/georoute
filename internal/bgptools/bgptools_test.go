@@ -240,3 +240,51 @@ func TestBGPCachedCandidates(t *testing.T) {
 		t.Fatalf("published candidates during collection: %v", err)
 	}
 }
+
+func TestBGPReplayRejectsBlobReplacement(t *testing.T) {
+	files := map[string]string{
+		"asns.csv":    "asn,name,class\nAS64496,Test,Unknown",
+		"table.jsonl": `{"CIDR":"192.0.2.0/24","ASN":64496}`,
+	}
+	for name, body := range files {
+		t.Run(name, func(t *testing.T) {
+			cfg := Config{
+				CacheDir: t.TempDir(), ASNs: "64496", UserAgent: "test ops@example.org",
+				Passes: &providers.Passes{
+					Observe: func(provenance.Observation) error { return nil },
+					Route:   func(provenance.DFZRoute) error { return nil },
+				},
+			}
+			t.Cleanup(func() {
+				if closeErr := cfg.Passes.Close(); closeErr != nil {
+					t.Error(closeErr)
+				}
+			})
+			cfg.transport = mockBGP(t, files)
+			if _, err := CollectMultiSource(t.Context(), cfg, "UZ", providers.NewSnapshot()); err != nil {
+				t.Fatal(err)
+			}
+			blobs, err := filepath.Glob(filepath.Join(cfg.CacheDir, "*.blob"))
+			if err != nil || len(blobs) != 2 {
+				t.Fatalf("cache entries: %v %v", blobs, err)
+			}
+			for _, path := range blobs {
+				data, readErr := os.ReadFile(path)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if string(data) == body {
+					if err = os.Rename(path, path+".old"); err != nil {
+						t.Fatal(err)
+					}
+					if err = os.WriteFile(path, data, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if err = cfg.Passes.Replay(t.Context()); !errors.Is(err, providers.ErrFormat) {
+				t.Fatalf("accepted replaced %s: %v", name, err)
+			}
+		})
+	}
+}

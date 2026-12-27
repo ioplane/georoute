@@ -22,6 +22,7 @@ import (
 
 const (
 	maxDecompressedCSVBytes = 1024 << 20 // 1 GiB upper bound against decompression bombs
+	maxCSVRecordBytes       = 64 << 10
 	gzipMagic0              = 0x1f
 	gzipMagic1              = 0x8b
 	asnDecBase              = 10
@@ -55,10 +56,14 @@ type asnCountry struct {
 // Snapshot collects normalized observations, discovered national ASNs, and DFZ
 // routes emitted by one or more provider adapters.
 type Snapshot struct {
+	passes              *Passes
 	ASNs                map[uint32]ASNMeta
 	additionalCountries map[asnCountry]struct{}
 	Observations        []provenance.Observation
 	DFZRoutes           []provenance.DFZRoute
+	observed            int
+	routes              int
+	seenASN             bool
 }
 
 // NewSnapshot initializes an empty provider Snapshot.
@@ -331,15 +336,70 @@ func (b *boundedReadVerifier) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-// NewStreamingCSVReader returns a configured RFC 4180 CSV reader that reuses
-// record slices to avoid per-row allocations on million-row dumps.
-func NewStreamingCSVReader(r io.Reader) *csv.Reader {
-	cr := csv.NewReader(r)
-	cr.ReuseRecord = true
-	cr.FieldsPerRecord = -1
-	cr.LazyQuotes = false
+// StreamingCSVReader bounds the decompressed input and each logical CSV record.
+type StreamingCSVReader struct {
+	reader *csv.Reader
+	buffer *bufio.Reader
+	input  io.LimitedReader
+	window io.LimitedReader
+}
+
+// NewStreamingCSVReader reuses record slices on million-row dumps.
+func NewStreamingCSVReader(r io.Reader) *StreamingCSVReader {
+	cr := &StreamingCSVReader{input: io.LimitedReader{R: r, N: maxDecompressedCSVBytes + 1}}
+	cr.window.R = &cr.input
+	cr.buffer = bufio.NewReader(&cr.window)
+	cr.reader = csv.NewReader(cr.buffer)
+	cr.reader.ReuseRecord = true
+	cr.reader.FieldsPerRecord = -1
 
 	return cr
+}
+
+// Skip only between records. The CSV parser owns all newlines inside quoted fields.
+func (cr *StreamingCSVReader) skipBlankLines() error {
+	cr.window.N = cr.input.N
+	for {
+		head, err := cr.buffer.Peek(len("\r\n"))
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("peek CSV record: %w", err)
+		}
+		switch {
+		case head[0] == '\n':
+			_, err = cr.buffer.Discard(1)
+		case head[0] == '\r' && head[1] == '\n':
+			_, err = cr.buffer.Discard(len("\r\n"))
+		default:
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("skip blank CSV line: %w", err)
+		}
+	}
+}
+
+// Read counts quoted newlines and bytes buffered ahead of the current record.
+func (cr *StreamingCSVReader) Read() ([]string, error) {
+	if err := cr.skipBlankLines(); err != nil {
+		return nil, err
+	}
+	start := cr.reader.InputOffset()
+	cr.window.N = maxCSVRecordBytes + 1 - int64(cr.buffer.Buffered())
+	record, err := cr.reader.Read()
+	if cr.reader.InputOffset()-start > maxCSVRecordBytes || cr.input.N == 0 {
+		return nil, fmt.Errorf("%w: oversized CSV input or record", ErrFormat)
+	}
+	if errors.Is(err, io.EOF) {
+		return nil, io.EOF
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read CSV record: %w", err)
+	}
+
+	return record, nil
 }
 
 // ParseNetworkOrRange parses a canonical CIDR ("192.0.2.0/24"), a single host

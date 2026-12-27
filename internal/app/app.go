@@ -350,7 +350,7 @@ func runSingleSource(
 	m *telemetry.Metrics,
 	snap sourceSnapshot,
 ) error {
-	extrasV4, extrasV6, err := loadAndLogExtras(f, logger)
+	extrasV4, extrasV6, err := loadAndLogExtras(f, logger, extras.Load)
 	if err != nil {
 		return err
 	}
@@ -432,12 +432,14 @@ func appendCandidates(v4, v6, candidates []netip.Prefix) ([]netip.Prefix, []neti
 	return v4, v6
 }
 
-func loadAndLogExtras(f Flags, logger *slog.Logger) ([]netip.Prefix, []netip.Prefix, error) {
-	extrasV4, err := extras.Load(f.ExtrasV4File, extras.FamilyV4)
+func loadAndLogExtras(
+	f Flags, logger *slog.Logger, load func(string, int) ([]netip.Prefix, error),
+) ([]netip.Prefix, []netip.Prefix, error) {
+	extrasV4, err := load(f.ExtrasV4File, extras.FamilyV4)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load extras v4: %w", err)
 	}
-	extrasV6, err := extras.Load(f.ExtrasV6File, extras.FamilyV6)
+	extrasV6, err := load(f.ExtrasV6File, extras.FamilyV6)
 	if err != nil {
 		return nil, nil, fmt.Errorf("load extras v6: %w", err)
 	}
@@ -492,11 +494,18 @@ func runTarget(ctx context.Context, f Flags, logger *slog.Logger, prefixes []net
 		return err
 	}
 
+	return publishTargetCandidate(ctx, f, logger, candidate, len(prefixes))
+}
+
+func publishTargetCandidate(ctx context.Context, f Flags, logger *slog.Logger, candidate string, count int) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("target context: %w", err)
+	}
 	telemetry.PrintSample(logger, "target-"+f.Target, candidate, f.DryRun)
 	logger.Info("target render summary",
 		slog.String("target", f.Target),
 		slog.String("mode", f.TargetMode),
-		slog.Int("input_count", len(prefixes)),
+		slog.Int("input_count", count),
 		slog.String("candidate_hash", fsio.HashSHA256Hex(candidate)))
 
 	if f.DryRun {
@@ -504,16 +513,16 @@ func runTarget(ctx context.Context, f Flags, logger *slog.Logger, prefixes []net
 	}
 	if f.TargetMode == TargetModeApply {
 		iosCfg := f.IOSXEConfig()
-		if err = iosxe.ValidateApplyGuard(iosCfg, len(prefixes)); err != nil {
+		if err := iosxe.ValidateApplyGuard(iosCfg, count); err != nil {
 			return fmt.Errorf("iosxe apply guard: %w", err)
 		}
-		if err = iosxe.ApplyOverSSH(ctx, iosCfg, candidate, logger); err != nil {
+		if err := iosxe.ApplyOverSSH(ctx, iosCfg, candidate, logger); err != nil {
 			return fmt.Errorf("iosxe apply: %w", err)
 		}
 
 		return nil
 	}
-	if err = ctx.Err(); err != nil {
+	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("publish target: %w", err)
 	}
 	if f.ManifestOut != "" {

@@ -3,6 +3,7 @@ package providers
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -263,7 +264,13 @@ func (f *Fetcher) useCached(
 	if validators == nil {
 		return f.serveStale(ctx, spec, ref, current)
 	}
-	path, err := current.parse(ref, spec, f.effectiveMaxBytes())
+	path := blobPath(ref, current.digest[:])
+	file, err := OpenReadNoFollow(path)
+	if err != nil {
+		return "", err
+	}
+	defer closeQuietly(file)
+	info, err := verifyBlob(file, current.digest[:], f.effectiveMaxBytes(), spec)
 	if err != nil {
 		return "", err
 	}
@@ -271,18 +278,44 @@ func (f *Fetcher) useCached(
 	if err != nil {
 		return "", err
 	}
-	if err := ctx.Err(); err != nil {
+	if err = recheckBlob(file, path, info, current.digest[:]); err != nil {
+		return "", err
+	}
+	if err = ctx.Err(); err != nil {
 		return "", fmt.Errorf("%w: revalidation canceled: %w", ErrDownload, err)
 	}
-	if err := fsio.AtomicWriteMode(ref, record, cacheFileMode); err != nil {
+	if err = fsio.AtomicWriteMode(ref, record, cacheFileMode); err != nil {
 		return "", fmt.Errorf("%w: renew reference: %w", ErrDownload, err)
 	}
 
 	return path, nil
 }
 
+func recheckBlob(file *os.File, path string, info os.FileInfo, digest []byte) error {
+	// Validation may have buffered bytes that have since changed in place.
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("%w: rewind revalidated blob: %w", ErrDownload, err)
+	}
+	sum, err := snapshotHash(file, info.Size())
+	if err != nil {
+		return err
+	}
+	linked, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("%w: inspect revalidated blob: %w", ErrDownload, err)
+	}
+	if !linked.Mode().IsRegular() || !os.SameFile(info, linked) {
+		return fmt.Errorf("%w: cache blob replaced during revalidation", ErrFormat)
+	}
+	if linked.Size() != info.Size() || !bytes.Equal(sum, digest) {
+		return fmt.Errorf("%w: cache blob changed during revalidation", ErrFormat)
+	}
+
+	return nil
+}
+
 func (f *Fetcher) serveStale(ctx context.Context, spec RequestSpec, ref string, entry *cacheEntry) (string, error) {
-	if time.Since(entry.updated) > f.MaxStaleAge {
+	if time.Since(entry.updated) > f.Policy.MaxStaleAge {
 		return "", fmt.Errorf("%w: cache exceeds maximum stale age", ErrDownload)
 	}
 	path, err := entry.parse(ref, spec, f.effectiveMaxBytes())
@@ -293,13 +326,13 @@ func (f *Fetcher) serveStale(ctx context.Context, spec RequestSpec, ref string, 
 		return "", fmt.Errorf("%w: fallback canceled: %w", ErrDownload, err)
 	}
 	age := time.Since(entry.updated)
-	if age < 0 || age > f.MaxStaleAge {
+	if age < 0 || age > f.Policy.MaxStaleAge {
 		return "", fmt.Errorf("%w: invalid fallback age", ErrDownload)
 	}
 	slog.WarnContext(ctx, "serving stale provider cache",
 		slog.String("provider", spec.CacheKey), slog.Duration("age", age))
-	if f.OnStale != nil {
-		f.OnStale(spec.CacheKey)
+	if f.Policy.OnStale != nil {
+		f.Policy.OnStale(spec.CacheKey)
 	}
 
 	return path, nil
@@ -311,35 +344,42 @@ func parseBlob(path string, digest []byte, limit int64, spec RequestSpec) error 
 		return err
 	}
 	defer closeQuietly(file)
+	_, err = verifyBlob(file, digest, limit, spec)
+
+	return err
+}
+
+func verifyBlob(file *os.File, digest []byte, limit int64, spec RequestSpec) (os.FileInfo, error) {
+	defer fsio.DropPages(file)
 	info, err := file.Stat()
 	if err != nil {
-		return fmt.Errorf("%w: stat cache blob: %w", ErrDownload, err)
+		return nil, fmt.Errorf("%w: stat cache blob: %w", ErrDownload, err)
 	}
 	if info.Size() <= 0 || info.Size() > limit {
-		return fmt.Errorf("%w: invalid cache blob size", ErrDownload)
+		return nil, fmt.Errorf("%w: invalid cache blob size", ErrDownload)
 	}
-	reader := &blobReader{
-		file: file, size: info.Size(), digest: sha256.New(), offset: -1,
-		blocks: make([][sha256.Size]byte, 0, 1+(info.Size()-1)/blobBlockSize),
+	reader := newBlobReader(io.NewSectionReader(file, 0, info.Size()))
+	if err = reader.parse(spec.Validate); err != nil {
+		return nil, remoteValidationError(err)
 	}
-	if err = spec.validateRemote(io.NewSectionReader(reader, 0, info.Size())); err != nil {
-		return err
-	}
-	if reader.err != nil {
-		return reader.err
+	if spec.pinned != nil && !reader.complete() {
+		return nil, fmt.Errorf("%w: incomplete snapshot read", ErrFormat)
 	}
 	if err = reader.load(info.Size() - 1); err != nil {
-		return err
+		return nil, err
 	}
 	final, err := file.Stat()
 	if err != nil {
-		return fmt.Errorf("%w: restat cache blob: %w", ErrDownload, err)
+		return nil, fmt.Errorf("%w: restat cache blob: %w", ErrDownload, err)
 	}
 	if final.Size() != info.Size() || !bytes.Equal(reader.digest.Sum(nil), digest) {
-		return fmt.Errorf("%w: cache SHA-256 mismatch", ErrFormat)
+		return nil, fmt.Errorf("%w: cache SHA-256 mismatch", ErrFormat)
+	}
+	if pin := spec.pinned; pin != nil {
+		pin.info, pin.digest, pin.published = info, digest, true
 	}
 
-	return nil
+	return info, nil
 }
 
 // Hash blocks in file order. ZIP readers can seek backwards, so authenticate
@@ -349,12 +389,33 @@ const blobBlockSize = 64 << 10
 type blobReader struct {
 	digest hash.Hash
 	err    error
-	file   *os.File
+	file   *io.SectionReader
 	blocks [][sha256.Size]byte
 	size   int64
 	offset int64
 	mu     sync.Mutex
 	buf    [blobBlockSize]byte
+}
+
+func newBlobReader(file *io.SectionReader) *blobReader {
+	return &blobReader{
+		file: file, size: file.Size(), digest: sha256.New(), offset: -1,
+		blocks: make([][sha256.Size]byte, 0, 1+(file.Size()-1)/blobBlockSize),
+	}
+}
+
+func (r *blobReader) parse(validate func(*io.SectionReader) error) error {
+	if validate != nil {
+		if err := validate(io.NewSectionReader(r, 0, r.size)); err != nil {
+			return fmt.Errorf("parse snapshot: %w", err)
+		}
+	}
+
+	return r.err
+}
+
+func (r *blobReader) complete() bool {
+	return int64(len(r.blocks))*blobBlockSize >= r.size
 }
 
 func (r *blobReader) ReadAt(p []byte, off int64) (int, error) {
@@ -415,8 +476,8 @@ func cacheRecord(ref string, payload []byte) []byte {
 }
 
 func publishCache(
-	ctx context.Context, tmp, ref string, digest []byte, validators sourcehttp.Validators,
-) (string, func(), error) {
+	ctx context.Context, stage *stagedDownload, ref string, digest []byte, validators sourcehttp.Validators,
+) (string, func() error, error) {
 	dir, err := openDirectory(filepath.Dir(ref))
 	if err != nil {
 		return "", nil, fmt.Errorf("%w: open cache directory: %w", ErrDownload, err)
@@ -428,80 +489,97 @@ func publishCache(
 		return "", nil, fmt.Errorf("%w: lock cache directory: %w", ErrDownload, err)
 	}
 	defer closeQuietly(lock)
-	if cancelErr := ctx.Err(); cancelErr != nil {
-		return "", nil, fmt.Errorf("%w: publish canceled: %w", ErrDownload, cancelErr)
-	}
-
 	record, err := encodeReference(ref, digest, validators)
 	if err != nil {
 		return "", nil, err
 	}
-	index, err := os.CreateTemp(filepath.Dir(tmp), ".ref-*")
+	root, name, err := fsio.OpenParent(ref)
 	if err != nil {
-		return "", nil, fmt.Errorf("%w: stage cache reference: %w", ErrDownload, err)
+		return "", nil, fmt.Errorf("%w: pin cache directory: %w", ErrDownload, err)
 	}
-	indexPath := index.Name()
-	if _, err = index.Write(record); err != nil {
-		return "", nil, errors.Join(fmt.Errorf("%w: write cache reference: %w", ErrDownload, err),
-			index.Close(), fsio.RemoveTemp(os.Remove, indexPath))
-	}
-	if err = syncAndClose(index); err != nil {
-		return "", nil, errors.Join(err, fsio.RemoveTemp(os.Remove, indexPath))
-	}
-	path, done, err := publishReference(ctx, tmp, indexPath, ref, digest)
-	if err != nil {
-		return "", nil, errors.Join(err, fsio.RemoveTemp(os.Remove, indexPath))
+	pin := &pinnedFile{path: blobPath(ref, digest), info: stage.info, digest: digest, remote: true}
+	err = publishReference(ctx, root, stage, name, record, pin)
+	if err = errors.Join(err, root.Close()); err != nil {
+		return "", nil, err
 	}
 
-	return path, done, nil
+	return pin.path, keepSource, nil
 }
 
-func publishReference(ctx context.Context, tmp, indexPath, ref string, digest []byte) (string, func(), error) {
+func publishReference(
+	ctx context.Context, root *os.Root, stage *stagedDownload, name string, record []byte, pin *pinnedFile,
+) error {
 	if err := ctx.Err(); err != nil {
-		return "", nil, fmt.Errorf("%w: publish canceled: %w", ErrDownload, err)
+		return fmt.Errorf("%w: publish canceled: %w", ErrDownload, err)
 	}
-	path := blobPath(ref, digest)
-	linkErr := os.Link(tmp, path)
-	if errors.Is(linkErr, os.ErrExist) {
-		info, statErr := os.Stat(tmp)
-		if statErr != nil {
-			return "", nil, fmt.Errorf("%w: stat staged blob: %w", ErrDownload, statErr)
-		}
-		if err := parseBlob(path, digest, info.Size(), RequestSpec{}); err != nil {
-			return "", nil, err
-		}
-	} else if linkErr != nil {
-		return "", nil, fmt.Errorf("%w: publish cache blob: %w", ErrDownload, linkErr)
+	if err := fsio.CheckStagedDir(root, stage.root); err != nil {
+		return fmt.Errorf("%w: check download directory: %w", ErrFormat, err)
 	}
-	err := ctx.Err()
+	tmp := filepath.Base(stage.file.Name())
+	if err := fsio.CheckStaged(stage.root, tmp, stage.info); err != nil {
+		return fmt.Errorf("%w: check download: %w", ErrFormat, err)
+	}
+	blob := filepath.Base(pin.path)
+	linkErr := root.Link(filepath.Join(filepath.Base(stage.root.Name()), tmp), blob)
+	if linkErr != nil && !errors.Is(linkErr, os.ErrExist) {
+		return fmt.Errorf("%w: publish cache blob: %w", ErrDownload, linkErr)
+	}
+	// Only a pre-existing shared blob may differ from the staged inode.
+	pin.published = linkErr == nil
+	err := pin.check(false)
 	if err == nil {
-		err = os.Rename(indexPath, ref)
-	}
-	if err != nil {
-		if linkErr == nil {
-			err = errors.Join(err, fsio.RemoveTemp(os.Remove, path))
+		if replaceErr := replaceReference(ctx, root, stage, name, record, pin); replaceErr != nil {
+			err = fmt.Errorf("%w: publish cache reference: %w", ErrDownload, replaceErr)
 		}
-
-		return "", nil, fmt.Errorf("%w: publish cache reference: %w", ErrDownload, err)
+	}
+	if err != nil && linkErr == nil {
+		return errors.Join(err, fsio.RemoveStaged(root, blob, stage.info))
 	}
 
-	return path, func() {}, nil
+	return err
 }
 
-func (spec RequestSpec) validateRemote(r *io.SectionReader) error {
-	if spec.Validate == nil {
-		return nil
+func replaceReference(
+	ctx context.Context, root *os.Root, stage *stagedDownload, name string, record []byte, pin *pinnedFile,
+) error {
+	tmp := ".ref-" + rand.Text()
+	index, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, cacheFileMode)
+	if err != nil {
+		return fmt.Errorf("stage cache reference: %w", err)
 	}
-	if err := spec.Validate(r); err != nil {
-		// Never retain an error chain containing reflected credentials.
-		if errors.Is(err, ErrDownload) {
-			return fmt.Errorf("%w: remote validation failed", ErrDownload)
-		}
-
-		return fmt.Errorf("%w: remote validation failed", ErrFormat)
+	info, err := index.Stat()
+	if err != nil {
+		return errors.Join(fmt.Errorf("pin cache reference: %w", err), index.Close())
+	}
+	if _, err = index.Write(record); err == nil {
+		err = syncStaged(index)
+	}
+	if err = errors.Join(err, index.Close(), stage.cleanup(), ctx.Err()); err == nil {
+		_, err = fsio.PinnedParent(root, root.Name())
+	}
+	if err == nil {
+		err = fsio.CheckStaged(root, tmp, info)
+	}
+	if err == nil {
+		err = fsio.CheckStaged(root, filepath.Base(pin.path), pin.info)
+	}
+	if err == nil {
+		err = root.Rename(tmp, name)
+	}
+	if err != nil {
+		return errors.Join(err, fsio.RemoveStaged(root, tmp, info))
 	}
 
 	return nil
+}
+
+// Never retain an error chain containing reflected credentials.
+func remoteValidationError(err error) error {
+	if errors.Is(err, ErrDownload) {
+		return fmt.Errorf("%w: remote validation failed", ErrDownload)
+	}
+
+	return fmt.Errorf("%w: remote validation failed", ErrFormat)
 }
 
 type streamOpener func(*io.SectionReader) (io.Reader, func(), error)
@@ -522,13 +600,23 @@ func fetchStream(
 
 		return parse(r)
 	}
-	_, cleanup, err := fetcher.Open(ctx, spec)
+	return fetcher.Parse(ctx, spec)
+}
+
+// Parse validates the artifact and pins it for replay when two passes are requested.
+func (f *Fetcher) Parse(ctx context.Context, spec RequestSpec) error {
+	if spec.Validate == nil {
+		return fmt.Errorf("%w: missing artifact parser", ErrConfig)
+	}
+	if f.Passes != nil {
+		return f.pin(ctx, spec)
+	}
+	_, cleanup, err := f.Open(ctx, spec)
 	if err != nil {
 		return err
 	}
-	cleanup()
 
-	return nil
+	return cleanup()
 }
 
 func fetchParsed[T any](
@@ -539,12 +627,17 @@ func fetchParsed[T any](
 	parse func(io.Reader) (*T, error),
 ) (*T, error) {
 	var data *T
+	// The pinned parser runs again, but only the first pass returns a result.
+	dst := &data
 	err := fetchStream(ctx, fetcher, spec, open, func(r io.Reader) error {
-		var parseErr error
-		data, parseErr = parse(r)
+		parsed, parseErr := parse(r)
+		if dst != nil {
+			*dst = parsed
+		}
 
 		return parseErr
 	})
+	dst = nil
 	if err != nil {
 		return nil, err
 	}

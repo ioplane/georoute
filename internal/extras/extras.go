@@ -7,6 +7,7 @@ import (
 	"bufio"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/netip"
 	"os"
@@ -73,7 +74,16 @@ func Load(path string, family int) ([]netip.Prefix, error) {
 	return scanLines(f, path, family)
 }
 
-func scanLines(f *os.File, path string, family int) ([]netip.Prefix, error) {
+// Parse validates operator prefixes from a bounded file snapshot.
+func Parse(f *io.SectionReader, path string, family int) ([]netip.Prefix, error) {
+	if f.Size() > MaxFileBytes {
+		return nil, fmt.Errorf("%w: %s: %d > %d bytes", ErrTooLarge, path, f.Size(), MaxFileBytes)
+	}
+
+	return scanLines(f, path, family)
+}
+
+func scanLines(f io.Reader, path string, family int) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 0, MaxLineBytes), MaxLineBytes)
@@ -152,8 +162,24 @@ func ReadCanonicalCIDRs(path string) ([]netip.Prefix, error) {
 // ParseCanonicalCIDRs parses bounded mixed-family CIDR data from source.
 func ParseCanonicalCIDRs(data []byte, source string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
-	for i, line := range strings.Split(string(data), "\n") {
-		if i == 0 {
+	err := VisitCanonicalCIDRs(data, source, func(p netip.Prefix) error {
+		out = append(out, p)
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return out, nil
+}
+
+// VisitCanonicalCIDRs validates each line before forwarding it to a private staging area.
+func VisitCanonicalCIDRs(data []byte, source string, visit func(netip.Prefix) error) error {
+	i := 0
+	for line := range strings.SplitSeq(string(data), "\n") {
+		i++
+		if i == 1 {
 			line = strings.TrimPrefix(line, utf8BOM)
 		}
 		content, _, _ := strings.Cut(line, "#")
@@ -163,12 +189,14 @@ func ParseCanonicalCIDRs(data []byte, source string) ([]netip.Prefix, error) {
 		}
 		p, parseErr := netip.ParsePrefix(s)
 		if parseErr != nil || p != p.Masked() || p.Addr().Is4In6() {
-			return nil, fmt.Errorf("%w: %s:%d: invalid CIDR %q", ErrInvalidPrefix, source, i+1, s)
+			return fmt.Errorf("%w: %s:%d: invalid CIDR %q", ErrInvalidPrefix, source, i, s)
 		}
-		out = append(out, p)
+		if err := visit(p); err != nil {
+			return fmt.Errorf("%s:%d: %w", source, i, err)
+		}
 	}
 
-	return out, nil
+	return nil
 }
 
 // LoadNonEmptyCanonicalCIDRs reads canonical CIDRs and fails closed if empty.
