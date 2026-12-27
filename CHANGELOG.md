@@ -4,6 +4,18 @@ All notable changes to GeoRoute are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.3.0](https://github.com/ioplane/georoute/compare/v2.2.1...v2.3.0) (2026-12-27)
+
+### Added
+
+- GoReleaser builds `.tar.gz` archives for `linux`, `freebsd`, `openbsd` and `darwin` on `amd64` and `arm64`. It uses `nfpms` to build Linux packages in `.deb`, `.rpm`, `.apk` and `.pkg.tar.zst` formats. The pure-Go command `cmd/cimetadata build-freebsd-pkg` builds FreeBSD `.pkg` packages for `pkg(8)` on both architectures. `cmd/cimetadata build-manpage` creates the compressed manual page `georoute.1.gz` for every archive and package. ([617b6c6](https://github.com/ioplane/georoute/commit/617b6c6fcade4854ed5e2eac8d59a8d982f76dec))
+- The Helm chart in `deploy/helm/georoute/` supports `Deployment` and `CronJob` (`backoffLimit: 0`). By default, containers run as a non-root user (`65532:65532`) with a read-only root filesystem. The chart validates values against a JSON Schema and supports `ServiceMonitor`, `NetworkPolicy` and `PodDisruptionBudget`. CI uses `cmd/cimetadata helm-check` and `helm-publish` to validate the chart and publish it to `oci://ghcr.io/ioplane/charts/georoute` and GitHub Releases. Any failure stops the release. ([90f1518](https://github.com/ioplane/georoute/commit/90f1518c2424d75b0e26969c9540d42220857ca7))
+- The CI job `Race Tests & Static Build (arm64)` runs on the native Blacksmith ARM64 runner `blacksmith-4vcpu-ubuntu-2404-arm`. It runs `go mod verify`, `go vet` and `go test -race -shuffle=on`, enforces minimum test coverage for each package and builds a static `linux/arm64` binary. Both `.github/actionlint.yaml` and `internal/repoquality` allow this runner. ([210358d](https://github.com/ioplane/georoute/commit/210358df9c00d465685d8ab099033189224740c6))
+
+### Security
+
+- `actions/attest` `v4.2.2` creates SLSA Build Provenance attestations for the files in `SHA256SUMS`, multi-architecture OCI images, Helm OCI charts and chart archives. `cmd/cimetadata cosign-sign` uses Sigstore Cosign `v3.1.7` and OIDC for keyless signing of `SHA256SUMS`, Helm chart checksum files (`.tgz.sha256`), OCI images and OCI charts. Tag recovery runs require the tag commit to match `WORKFLOW_SHA`. ([b1c3c3c](https://github.com/ioplane/georoute/commit/b1c3c3c7dcef5e83a2648be6f677723f9de9d7b0))
+
 ## [2.2.1](https://github.com/ioplane/georoute/compare/v2.2.0...v2.2.1) (2026-12-27)
 
 ### Fixed

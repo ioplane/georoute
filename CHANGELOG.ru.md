@@ -4,6 +4,18 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версионирование следует [SemVer](https://semver.org/lang/ru/spec/v2.0.0.html).
 
+## [2.3.0](https://github.com/ioplane/georoute/compare/v2.2.1...v2.3.0) (2026-12-27)
+
+### Добавлено
+
+- GoReleaser собирает архивы `.tar.gz` для `linux`, `freebsd`, `openbsd` и `darwin` на `amd64` и `arm64`. Для сборки пакетов Linux в форматах `.deb`, `.rpm`, `.apk` и `.pkg.tar.zst` он использует `nfpms`. Команда `cmd/cimetadata build-freebsd-pkg` на чистом Go собирает пакеты FreeBSD `.pkg` для `pkg(8)` на обеих архитектурах. Команда `cmd/cimetadata build-manpage` создаёт сжатую страницу руководства `georoute.1.gz` для всех архивов и пакетов. ([617b6c6](https://github.com/ioplane/georoute/commit/617b6c6fcade4854ed5e2eac8d59a8d982f76dec))
+- Чарт Helm в `deploy/helm/georoute/` поддерживает `Deployment` и `CronJob` (`backoffLimit: 0`). По умолчанию контейнеры работают без прав root (`65532:65532`), а корневая файловая система доступна только для чтения. Чарт проверяет значения по JSON Schema и поддерживает `ServiceMonitor`, `NetworkPolicy` и `PodDisruptionBudget`. CI использует команды `cmd/cimetadata helm-check` и `helm-publish` для проверки чарта и его публикации в `oci://ghcr.io/ioplane/charts/georoute` и GitHub Releases. Любая ошибка останавливает выпуск. ([90f1518](https://github.com/ioplane/georoute/commit/90f1518c2424d75b0e26969c9540d42220857ca7))
+- Задание CI `Race Tests & Static Build (arm64)` работает на нативном раннере Blacksmith ARM64 `blacksmith-4vcpu-ubuntu-2404-arm`. Оно запускает `go mod verify`, `go vet` и `go test -race -shuffle=on`, проверяет минимальное покрытие тестами для каждого пакета и собирает статический исполняемый файл для `linux/arm64`. Файл `.github/actionlint.yaml` и пакет `internal/repoquality` разрешают этот раннер. ([210358d](https://github.com/ioplane/georoute/commit/210358df9c00d465685d8ab099033189224740c6))
+
+### Безопасность
+
+- `actions/attest` `v4.2.2` создаёт аттестации SLSA Build Provenance для файлов из `SHA256SUMS`, мультиархитектурных образов OCI, чартов Helm в формате OCI и архивов чартов. Команда `cmd/cimetadata cosign-sign` использует Sigstore Cosign `v3.1.7` и OIDC для подписи `SHA256SUMS`, файлов контрольных сумм чартов Helm (`.tgz.sha256`), образов OCI и чартов OCI без постоянного ключа. При восстановлении выпуска по тегу CI требует, чтобы коммит тега совпадал с `WORKFLOW_SHA`. ([b1c3c3c](https://github.com/ioplane/georoute/commit/b1c3c3c7dcef5e83a2648be6f677723f9de9d7b0))
+
 ## [2.2.1](https://github.com/ioplane/georoute/compare/v2.2.0...v2.2.1) (2026-12-27)
 
 ### Исправлено
