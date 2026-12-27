@@ -11,6 +11,7 @@ This document defines the authoritative engineering rules and verification gates
 | Architecture decisions | [docs/en/adr/](docs/en/adr/) | `go run ./cmd/repoquality` |
 | Threat model & input bounds | [docs/en/security/threat-model.md](docs/en/security/threat-model.md) | `go test -race ./...` + `govulncheck ./...` |
 | Bilingual documentation parity | [docs/en/index.md](docs/en/index.md) / [docs/ru/index.md](docs/ru/index.md) | `go run ./cmd/repoquality` |
+| Documentation standard & templates | [docs/en/standards/documentation.md](docs/en/standards/documentation.md) / [docs/en/templates/README.md](docs/en/templates/README.md) | `go run ./cmd/repoquality` (parity, fence tags, links, sanitization) + review (front matter, prose, diagrams) |
 
 ## Mandatory rules
 
@@ -19,7 +20,7 @@ This document defines the authoritative engineering rules and verification gates
 3. **Control-plane / data-plane ordering.** When updating local FRR and nftables (`--target=frr`), pre-validate FRR syntax (`vtysh -C`) before mutating `nft`, apply `nft -f -` before advertising prefixes via BGP, and hold the shared `.georoute-frr.lock` across the entire `frr.conf` read-splice-apply transaction.
 4. **No shell scripts.** Shell scripts (`.sh`, `.bash`) and multi-command GitHub Actions `run:` blocks (`&&`, `||`, `;`, `|`, multi-line `run: |`) are forbidden. Implement repository automation in Go (`cmd/repoquality`, `cmd/cimetadata`).
 5. **Public sanitization and clean authorship.** Use only RFC 5737 (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`), RFC 3849 (`2001:db8::/32`), and RFC 5398 (`64496..64511`, `65536..65551`) addresses and ASNs in tests and documentation. Never commit private hostnames, credentials, local tracker directories, or automated generator attribution trailers.
-6. **Bilingual documentation sync.** Every Markdown file under `docs/en/` must have an accurate Russian counterpart at the identical relative path under `docs/ru/`, with language-tagged fenced code blocks and Mermaid diagrams.
+6. **Standardized bilingual documentation.** Every Markdown file under `docs/en/` must have an accurate Russian counterpart at the identical relative path under `docs/ru/`. Create new documents from the [templates](docs/en/templates/README.md) and follow the [documentation standard](docs/en/standards/documentation.md). Every active document must contain language-tagged code examples and at least one Mermaid diagram. Complex topologies, pipelines, supply chains, and trust boundaries must also use self-contained SVG diagrams under `docs/assets/`. Accepted ADRs `0001..0003` are frozen.
 
 ## Verification gate
 

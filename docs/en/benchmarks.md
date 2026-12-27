@@ -2,16 +2,32 @@
 owner: "@dantte-lp"
 last_reviewed: "2026-12-27"
 status: "active"
+doc_type: "howto"
+template: "templates/howto.md"
 ---
 
 # Multi-source cycle benchmark
 
-Use [the cycle profile](../../internal/app/bench_multisource_test.go) to compare one cold refresh and one warm refresh in each DFZ mode.
+This guide is for contributors who measure the memory and CPU cost of a multi-source cycle. It shows how to run the cycle profile inside the limits of the service unit. At the end, you have peak memory, phase times and output digests to compare with the recorded results.
+
+[The cycle profile](../../internal/app/bench_multisource_test.go) compares one cold refresh and one warm refresh in each DFZ mode.
 The [service unit](../../deploy/systemd/georoute@.service) sets `MemoryHigh=128M`, `MemoryMax=256M`, `CPUQuota=50%` and `TimeoutStartSec=10min`.
 The [application](../../internal/app/config.go) defaults to `--run-timeout=5m` per cycle.
 The test measures overruns without cancelling at five minutes.
 
-## Reproduce the budget run
+```mermaid
+flowchart LR
+    Prep["Prepare the image, module volume and BENCH_DIR"] --> Compile["Stage 1: compile app.test outside the measured cgroup"]
+    Compile --> Binary["app.test in BENCH_DIR"]
+    Binary --> Run["Stage 2: run in a fresh cgroup v2 container"]
+    Limits["Limits: 256 MiB max, 128 MiB high, no swap, 0.5 CPU"] --> Run
+    Run --> Peaks["Inspect memory.peak, VmHWM, memory.events and phase times"]
+    Peaks --> Gate{"Memory at most 128 MiB and each cycle at most 300 s?"}
+    Gate -->|"Yes"| Record["Record the SHA, JSON and exit status"]
+    Gate -->|"No"| Keep["Keep memory.events and the last phase marker"]
+```
+
+## Prerequisites
 
 Use Linux with cgroup v2 and delegated CPU and memory controllers.
 Set `DEV_IMAGE` to the local image built from [Containerfile.dev](../../Containerfile.dev).
@@ -19,31 +35,47 @@ Use the populated module volume from the [Makefile](../../Makefile).
 Set `BENCH_DIR` to an empty, writable, disk-backed directory outside the checkout.
 Record the tested commit, local diff, image ID, kernel, CPU, Go version and Podman version.
 
+## Reproduce the budget run
+
 1. From the repository root, compile once outside the measured cgroup. Keep the race detector off for resource measurements.
 
-```bash
-podman run --rm --network=none --memory=2g --memory-swap=3g --cpus=1 --pids-limit=256 \
-  -v "$PWD:/workspace:ro" -v "$BENCH_DIR:/bench:Z" \
-  -v georoute-go-mod-cache:/cache/go-mod:ro -e TMPDIR=/bench \
-  "$DEV_IMAGE" go test -p=1 -c -o /bench/app.test ./internal/app
-```
+   ```bash
+   podman run --rm --network=none --memory=2g --memory-swap=3g --cpus=1 --pids-limit=256 \
+     -v "$PWD:/workspace:ro" -v "$BENCH_DIR:/bench:Z" \
+     -v georoute-go-mod-cache:/cache/go-mod:ro -e TMPDIR=/bench \
+     "$DEV_IMAGE" go test -p=1 -c -o /bench/app.test ./internal/app
+   ```
 
 2. Run the binary in a fresh cgroup. Keep the verbose log and exit status.
 
-```bash
-podman run --rm --network=none --memory=256m --memory-swap=256m --cpus=0.5 \
-  --cgroup-conf=memory.high=134217728 --pids-limit=256 \
-  -v "$BENCH_DIR:/bench:Z" -e TMPDIR=/bench -e GEOROUTE_BENCH_SCALE=systemd256m \
-  "$DEV_IMAGE" /bench/app.test -test.v -test.run='^TestSystemdBudgetProfile$' -test.timeout=40m
-```
+   ```bash
+   podman run --rm --network=none --memory=256m --memory-swap=256m --cpus=0.5 \
+     --cgroup-conf=memory.high=134217728 --pids-limit=256 \
+     -v "$BENCH_DIR:/bench:Z" -e TMPDIR=/bench -e GEOROUTE_BENCH_SCALE=systemd256m \
+     "$DEV_IMAGE" /bench/app.test -test.v -test.run='^TestSystemdBudgetProfile$' -test.timeout=40m
+   ```
 
 For independent peaks, repeat in fresh containers with `-test.run='^TestSystemdBudgetProfile$/^dfz=false$'` and `-test.run='^TestSystemdBudgetProfile$/^dfz=true$'`.
 
 To measure the circuit breaker separately, use `-test.run='^TestSystemdBudgetProfileWithBreaker$'` in a fresh container. The test publishes the file, seeds the baselines and reads them on the next cycle with cold starts forbidden. The same 128 MiB limit applies to both cycles.
 Check `memory.max`, `memory.high`, `memory.swap.max` and `cpu.max` inside the cgroup.
-Expect 268435456, 134217728, 0 and a quota/period ratio of 0.5.
+Expect a quota/period ratio of 0.5 and these values:
+
+```text
+memory.max=268435456
+memory.high=134217728
+memory.swap.max=0
+cpu.max=50000 100000
+```
+
 If Podman rejects equal memory and swap limits, replace `--memory-swap=256m` with `--cgroup-conf=memory.swap.max=0`.
 Verify the effective limits before comparing results.
+
+After you save the results, remove the test binary:
+
+```bash
+rm "$BENCH_DIR/app.test"
+```
 
 ## Workload and checks
 

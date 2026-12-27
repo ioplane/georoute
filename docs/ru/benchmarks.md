@@ -2,16 +2,32 @@
 owner: "@dantte-lp"
 last_reviewed: "2026-12-27"
 status: "active"
+doc_type: "howto"
+template: "templates/howto.md"
 ---
 
 # Измерение цикла с несколькими источниками
+
+Руководство предназначено для разработчиков, которые измеряют расход памяти и процессора в цикле с несколькими источниками. Оно показывает, как запустить профиль цикла в пределах лимитов службы. В итоге вы получите пики памяти, время фаз и хеши результата для сравнения с сохранёнными замерами.
 
 [Профиль цикла](../../internal/app/bench_multisource_test.go) сравнивает первое и повторное обновления для каждого режима DFZ.
 [Служба](../../deploy/systemd/georoute@.service) задаёт `MemoryHigh=128M`, `MemoryMax=256M`, `CPUQuota=50%` и `TimeoutStartSec=10min`.
 [Приложение](../../internal/app/config.go) по умолчанию ограничивает один цикл параметром `--run-timeout=5m`.
 Тест измеряет превышение бюджета и продолжает работу после пяти минут.
 
-## Воспроизведение замера
+```mermaid
+flowchart LR
+    Prep["Подготовить образ, том модулей и BENCH_DIR"] --> Compile["Этап 1: собрать app.test вне измеряемой группы"]
+    Compile --> Binary["app.test в BENCH_DIR"]
+    Binary --> Run["Этап 2: запустить в новом контейнере cgroup v2"]
+    Limits["Лимиты: 256 МиБ max, 128 МиБ high, без подкачки, 0.5 CPU"] --> Run
+    Run --> Peaks["Проверить memory.peak, VmHWM, memory.events и время фаз"]
+    Peaks --> Gate{"Память до 128 МиБ и каждый цикл до 300 с?"}
+    Gate -->|"Да"| Record["Сохранить SHA, JSON и код завершения"]
+    Gate -->|"Нет"| Keep["Сохранить memory.events и последнюю отметку фазы"]
+```
+
+## Предварительные условия
 
 Используйте Linux с cgroup v2 и делегированными контроллерами процессора и памяти.
 Задайте в `DEV_IMAGE` имя локального образа из [Containerfile.dev](../../Containerfile.dev).
@@ -19,31 +35,47 @@ status: "active"
 В `BENCH_DIR` укажите пустой каталог на диске вне репозитория с правом записи.
 Зафиксируйте коммит, локальные изменения, идентификатор образа, ядро, процессор, версии Go и Podman.
 
+## Воспроизведение замера
+
 1. Из корня репозитория соберите тест вне измеряемой группы. Для замера ресурсов отключите детектор гонок.
 
-```bash
-podman run --rm --network=none --memory=2g --memory-swap=3g --cpus=1 --pids-limit=256 \
-  -v "$PWD:/workspace:ro" -v "$BENCH_DIR:/bench:Z" \
-  -v georoute-go-mod-cache:/cache/go-mod:ro -e TMPDIR=/bench \
-  "$DEV_IMAGE" go test -p=1 -c -o /bench/app.test ./internal/app
-```
+   ```bash
+   podman run --rm --network=none --memory=2g --memory-swap=3g --cpus=1 --pids-limit=256 \
+     -v "$PWD:/workspace:ro" -v "$BENCH_DIR:/bench:Z" \
+     -v georoute-go-mod-cache:/cache/go-mod:ro -e TMPDIR=/bench \
+     "$DEV_IMAGE" go test -p=1 -c -o /bench/app.test ./internal/app
+   ```
 
 2. Запустите тест в новой группе. Сохраните подробный журнал и код завершения.
 
-```bash
-podman run --rm --network=none --memory=256m --memory-swap=256m --cpus=0.5 \
-  --cgroup-conf=memory.high=134217728 --pids-limit=256 \
-  -v "$BENCH_DIR:/bench:Z" -e TMPDIR=/bench -e GEOROUTE_BENCH_SCALE=systemd256m \
-  "$DEV_IMAGE" /bench/app.test -test.v -test.run='^TestSystemdBudgetProfile$' -test.timeout=40m
-```
+   ```bash
+   podman run --rm --network=none --memory=256m --memory-swap=256m --cpus=0.5 \
+     --cgroup-conf=memory.high=134217728 --pids-limit=256 \
+     -v "$BENCH_DIR:/bench:Z" -e TMPDIR=/bench -e GEOROUTE_BENCH_SCALE=systemd256m \
+     "$DEV_IMAGE" /bench/app.test -test.v -test.run='^TestSystemdBudgetProfile$' -test.timeout=40m
+   ```
 
 Для независимых пиков повторите запуск в отдельных контейнерах с `-test.run='^TestSystemdBudgetProfile$/^dfz=false$'` и `-test.run='^TestSystemdBudgetProfile$/^dfz=true$'`.
 
 Для отдельного замера с включённым circuit breaker укажите `-test.run='^TestSystemdBudgetProfileWithBreaker$'` в новом контейнере. Тест публикует файл, создаёт baseline и читает их в следующем цикле с запретом холодного старта. Для обоих циклов действует тот же лимит 128 МиБ.
 Проверьте `memory.max`, `memory.high`, `memory.swap.max` и `cpu.max` внутри группы.
-Ожидаются значения 268435456, 134217728, 0 и отношение квоты к периоду 0,5.
+Ожидаются отношение квоты к периоду 0,5 и эти значения:
+
+```text
+memory.max=268435456
+memory.high=134217728
+memory.swap.max=0
+cpu.max=50000 100000
+```
+
 Если Podman отклоняет равные лимиты памяти и подкачки, замените `--memory-swap=256m` на `--cgroup-conf=memory.swap.max=0`.
 Перед сравнением результатов проверьте действующие лимиты.
+
+После сохранения результатов удалите собранный тест:
+
+```bash
+rm "$BENCH_DIR/app.test"
+```
 
 ## Нагрузка и проверки
 

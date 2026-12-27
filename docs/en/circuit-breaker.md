@@ -2,19 +2,39 @@
 owner: "@dantte-lp"
 last_reviewed: "2026-12-27"
 status: "active"
+doc_type: "architecture"
+template: "templates/architecture.md"
 ---
 
 # Circuit breaker contract
 
-The circuit breaker blocks a target update when the new prefix cover differs too much from the last committed cover. It compares exact address sets separately for each country, target, instance, address family, and policy.
+This document is for operators who enable the circuit breaker and contributors who change it. It defines the thresholds, the committed baseline and the failure behavior. After reading it, you can enable the breaker, interpret a trip and recover safely.
 
-## Implementation status
+## Problem statement
 
-| Part | Status |
-|---|---|
-| Key, baseline format, and evaluator | Implemented in [internal/cover/breaker.go](../../internal/cover/breaker.go) |
-| CLI flags, state files, target integration, and metric | Implemented for `frr`, `gobgp-feed`, `file` and `iosxe` |
-| `ocserv` target | Reserved in the key vocabulary, no target adapter exists |
+A source can return a valid but incomplete snapshot. Such a snapshot passes all format checks, and the target then loses correct prefixes.
+
+The circuit breaker blocks a target update when the new prefix cover differs too much from the last committed cover. The committed cover is the baseline. The breaker compares exact address sets separately for each country, target, instance, address family, and policy.
+
+## State model
+
+The diagram shows the states of one target. They describe behavior between cycles. GeoRoute stores only the baseline files.
+
+```mermaid
+stateDiagram-v2
+    state "Normal: the target accepts updates" as Normal
+    state "Tripped: target and baseline stay unchanged" as Tripped
+    state "Override: one oneshot run" as Override
+    [*] --> Normal: Cold start with seed
+    [*] --> Tripped: Cold start with fail
+    Normal --> Normal: All keys within limits, commit and refresh baselines
+    Normal --> Tripped: At least one active key is blocked
+    Tripped --> Tripped: The next candidate is blocked
+    Tripped --> Normal: The next candidate is within limits
+    Tripped --> Override: The operator accepts a verified change
+    Override --> Normal: Commit succeeds and baselines are written
+    Override --> Tripped: Integrity error or empty target
+```
 
 ## CLI flags and environment variables
 
@@ -37,6 +57,21 @@ Startup rules:
 - A positive `--refresh-interval` forbids `--circuit-breaker-override`. Invalid settings cause exit code `2` before locking or fetching.
 - Keep the state directory separate from cache directories, lock files, keys and output files.
 - Keep the RIPE cache file and its temporary files outside the state directory. A symlink followed by `..` can place them in different directories. GeoRoute checks the temporary directory and the physical parent of `--cache-file` before fetching. If the file itself is a symlink, `Rename` replaces the link in that parent directory.
+
+This command evaluates the active keys and changes no target or baseline:
+
+```bash
+sudo georoute \
+  --country=UZ \
+  --target=frr \
+  --circuit-breaker \
+  --circuit-breaker-max-drop-ratio=1/10 \
+  --circuit-breaker-max-churn-ratio=1/5 \
+  --circuit-breaker-max-baseline-age=168h \
+  --dry-run
+```
+
+Expected result: exit code `0` if all active keys pass, or `1` if a key is blocked.
 
 ### Separation from `--force`
 
@@ -189,7 +224,8 @@ GeoRoute rejects a completely empty target even with an override. It never store
 | A baseline write fails before `Rename` | The target stays committed. The previous baseline, if any, stays in place. | Check the write error and retry. |
 | `SyncParent` fails after `Rename` | The new baseline may already be visible. Directory entry durability is unconfirmed. | Check the visible baseline against the committed target before retrying. |
 
-In both cases, GeoRoute reports a failed cycle, keeps the committed target and leaves `last-success` unchanged. A oneshot run exits with status `1`.
+After either baseline write error, GeoRoute reports a failed cycle, keeps the committed target and leaves `last-success` unchanged. A oneshot run exits with status `1`.
+
 If an old baseline remains after an interrupted override, review the trip before repeating `--circuit-breaker-override`. If no baseline exists, the cold start mode applies again.
 
 ### Dry run
@@ -200,7 +236,17 @@ If an old baseline remains after an interrupted override, review the trip before
 
 ### Create the first baselines
 
-1. Run `georoute` with `--circuit-breaker`, `--circuit-breaker-cold-start=seed`, and `--dry-run`.
+1. Run `georoute` with `--circuit-breaker`, `--circuit-breaker-cold-start=seed`, and `--dry-run`:
+
+   ```bash
+   sudo georoute \
+     --country=UZ \
+     --target=frr \
+     --circuit-breaker \
+     --circuit-breaker-cold-start=seed \
+     --dry-run
+   ```
+
 2. Check the prefix counts in the log.
 3. Repeat the run without `--dry-run`. The state directory then contains one file per active key.
 4. Return `--circuit-breaker-cold-start` to `fail`.
@@ -212,7 +258,17 @@ If an old baseline remains after an interrupted override, review the trip before
 
 1. Read the `reason`, `drop_ratio`, and `churn_ratio` values in the log.
 2. Confirm the change with an independent source.
-3. Run `georoute` once with `--circuit-breaker-override`. The log contains `overridden=true` and the original reason.
+3. Run `georoute` once with `--circuit-breaker-override`:
+
+   ```bash
+   sudo georoute \
+     --country=UZ \
+     --target=frr \
+     --circuit-breaker \
+     --circuit-breaker-override
+   ```
+
+   Expected result: the log contains `overridden=true` and the original reason.
 
 ### Recover from a damaged baseline
 
@@ -226,11 +282,19 @@ Use the same procedure to retire a key, for example when a country stops publish
 
 ## Observability
 
+The metric has five labels:
+
 ```text
 georoute_circuit_breaker_trips_total{country,target,family,policy,reason}
 ```
 
-GeoRoute logs oneshot override trips as structured `slog` records and counts them in-process, while Prometheus can scrape metrics over HTTP only in daemon mode.
+One blocked IPv4 update produces this sample:
+
+```text
+georoute_circuit_breaker_trips_total{country="uz",family="ipv4",policy="aggregate",reason="drop_ratio_exceeded",target="frr"} 1
+```
+
+GeoRoute logs oneshot override trips as structured `slog` records and counts them in-process. Prometheus can scrape metrics over HTTP only in daemon mode.
 
 - The counter increases once per tripped key and cycle, including overridden trips.
 - `reason` uses the closed set from the table above. The value `none` is never exported.
@@ -240,10 +304,38 @@ GeoRoute logs oneshot override trips as structured `slog` records and counts the
 
 Each evaluated key also writes one log record. The record contains the five key components, `state_file`, `reason`, `allowed`, `overridden`, `cold_start`, `drop_ratio`, and `churn_ratio`.
 
+The example shows a candidate that lost 128 of 512 addresses. It omits the `time` and `run_id` fields:
+
+```text
+level=INFO msg="circuit breaker decision" country=uz target=frr instance=default family=ipv4 policy=aggregate state_file=/var/lib/georoute/circuit-breaker/breaker-<HEX>.json reason=drop_ratio_exceeded allowed=false overridden=false cold_start=false drop_ratio=1/4 churn_ratio=1/4
+```
+
 ## Limitations
 
 - Each commit moves the baseline. A sequence of small drops below the limit is not detected as one large drop.
 - A cold start in `seed` mode trusts the first candidate. The breaker cannot detect a family that is already missing on that run.
 - The breaker compares with the last recorded commit. It does not read the live state of FRR, `nftables`, or a router.
 
-Offline comparison of two CIDR files is described in [manifest-and-diff.md](manifest-and-diff.md).
+## Component boundaries
+
+| Part | Status |
+|---|---|
+| Key, baseline format, and evaluator | Implemented in [internal/cover/breaker.go](../../internal/cover/breaker.go) |
+| CLI flags, state files, target integration, and metric | Implemented for `frr`, `gobgp-feed`, `file` and `iosxe` |
+| `ocserv` target | Reserved in the key vocabulary, no target adapter exists |
+
+## Verification
+
+Run this command inside the development container:
+
+```bash
+go test -race ./internal/cover ./internal/app ./internal/telemetry
+```
+
+Expected result: the command exits with code `0`.
+
+## Related documents
+
+- [Signed GoBGP manifests and CIDR set diffing](manifest-and-diff.md) describes the offline comparison of two CIDR files.
+- [Configuration and CLI reference](configuration.md)
+- [Security threat model](security/threat-model.md)

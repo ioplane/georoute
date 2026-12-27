@@ -2,11 +2,13 @@
 owner: "@dantte-lp"
 last_reviewed: "2026-12-27"
 status: "active"
+doc_type: "reference"
+template: "templates/reference.md"
 ---
 
 # Configuration and CLI reference
 
-This reference documents every command-line flag, `GEOROUTE_*` environment variable, HTTP endpoint, Prometheus metric, and exit code of `georoute`.
+This reference is for operators who configure `georoute`. It documents every command-line flag, `GEOROUTE_*` environment variable, HTTP endpoint, Prometheus metric and exit code. Use it to select valid settings and to find the cause of a startup error.
 
 ## Precedence rules
 
@@ -17,6 +19,44 @@ This reference documents every command-line flag, `GEOROUTE_*` environment varia
 `--mode` and `--target-mode` name the same setting. GeoRoute resolves each name against its own variable,
 `GEOROUTE_MODE` or `GEOROUTE_TARGET_MODE`. If both names supply a value, the values must match.
 For example, combining `--mode=render` with `GEOROUTE_TARGET_MODE=apply` causes GeoRoute to exit with code `2`.
+
+The diagram shows the order in which GeoRoute resolves and checks the settings.
+
+```mermaid
+flowchart TD
+    Flags["Explicit CLI flags"] --> Env["GEOROUTE_* variables for flags that are not set"]
+    Env --> Early{"Are signed output, circuit breaker and HTTP settings valid?"}
+    Early -->|"No"| Exit2["Exit code 2"]
+    Early -->|"Yes"| Derived["Defaults derived from --country"]
+    Derived --> Mode{"Do the source, target and mode match?"}
+    Mode -->|"No"| Exit2
+    Mode -->|"Yes"| Paths{"Are all artifact paths distinct?"}
+    Paths -->|"No"| Exit2
+    Paths -->|"Yes"| Lock["Take the country lock and start the cycle"]
+```
+
+### Example: a mode conflict
+
+```bash
+GEOROUTE_TARGET_MODE=apply georoute --mode=render --target=file
+```
+
+GeoRoute prints this error to stderr and exits with code `2`:
+
+```text
+invalid GEOROUTE_* environment variable: GEOROUTE_TARGET_MODE: invalid startup flag configuration: --mode and --target-mode must agree
+```
+
+### Example: an environment file
+
+This file runs a daemon for one country. GeoRoute derives the lock, cache and set names from `GEOROUTE_COUNTRY`:
+
+```ini
+GEOROUTE_COUNTRY=UZ
+GEOROUTE_REFRESH_INTERVAL=12h
+GEOROUTE_HTTP_ADDR=127.0.0.1:9090
+GEOROUTE_LOG_FORMAT=json
+```
 
 ## Startup checks
 

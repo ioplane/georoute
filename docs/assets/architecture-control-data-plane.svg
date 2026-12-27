@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 704" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+  <title id="title">georoute v2.3.0 control-plane and data-plane architecture</title>
+  <desc id="desc">A verified prefix cover enters the FRR transaction coordinator. The coordinator updates nftables before BGP. After a failure, it has 10 seconds to restore and verify the previous state. If the restore or its check fails, the run reports ErrRollbackFailed and exits with code 1. If the nftables restore fails, BGP does not reannounce routes. GoBGP and IOS XE are alternative targets. A separate panel shows the four package tiers.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#0f4c81"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#b91c1c"/>
+    </marker>
+    <style>
+      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .sub { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1; }
+      .h1 { font-size: 22px; font-weight: 700; fill: #0f172a; }
+      .h2 { font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .h3 { font-size: 13px; font-weight: 700; fill: #0f4c81; }
+      .t { font-size: 12px; fill: #475569; }
+      .m { font-size: 11px; fill: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .flow { fill: none; stroke: #0f4c81; stroke-width: 2; }
+      .undo { fill: none; stroke: #b91c1c; stroke-width: 2; stroke-dasharray: 6 4; }
+    </style>
+  </defs>
+  <rect width="1200" height="704" fill="#f8fafc"/>
+  <text class="h1" x="24" y="38">georoute v2.3.0: control plane and data plane</text>
+  <text class="t" x="24" y="62">One verified prefix cover feeds one target per run. The frr target updates nftables before BGP.</text>
+
+  <rect class="card" x="24" y="84" width="250" height="236" rx="8"/>
+  <rect x="24" y="84" width="250" height="5" fill="#0d9488"/>
+  <text class="h2" x="40" y="114">Multi-source cover input</text>
+  <text class="t" x="40" y="140">5 RIR registries, RIPE Stat</text>
+  <text class="t" x="40" y="160">IPinfo, IPLocate, DB-IP</text>
+  <text class="t" x="40" y="180">RFC 8805 geofeed, extras</text>
+  <text class="t" x="40" y="200">MRT, bgp.tools, RPKI VRPs</text>
+  <text class="t" x="40" y="220">IP intelligence (TLS 1.3)</text>
+  <line x1="40" y1="234" x2="258" y2="234" stroke="#cbd5e1"/>
+  <text class="t" x="40" y="256">Minimal CIDR cover</text>
+  <text class="t" x="40" y="276">Rejects /0 and empty feeds</text>
+  <text class="t" x="40" y="296">Optional circuit breaker</text>
+
+  <path class="flow" d="M274 202 H312" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="314" y="84" width="270" height="236" rx="8"/>
+  <rect x="314" y="84" width="270" height="5" fill="#0f4c81"/>
+  <text class="h2" x="330" y="114">Transaction coordinator (frr)</text>
+  <text class="m" x="330" y="144">1 Lock .georoute-frr.lock</text>
+  <text class="m" x="330" y="170">2 Check vtysh -C</text>
+  <text class="m" x="330" y="196">3 Check nft -c -f -</text>
+  <text class="m" x="330" y="222">4 Apply nft -f -</text>
+  <text class="m" x="330" y="248">5 Apply frr.conf and bgpd</text>
+  <text class="m" x="330" y="274">6 Verify sets and networks</text>
+  <text class="t" x="330" y="302">The lock covers all six steps</text>
+
+  <path class="flow" d="M584 202 H622" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="624" y="84" width="552" height="236" rx="8"/>
+  <rect x="624" y="84" width="552" height="5" fill="#0f4c81"/>
+  <text class="h2" x="640" y="114">Control plane: one adapter per run</text>
+  <rect class="sub" x="640" y="130" width="165" height="172" rx="6"/>
+  <text class="h3" x="652" y="154">FRR bgpd</text>
+  <text class="m" x="652" y="178">--target=frr</text>
+  <text class="m" x="652" y="202">MARK-&lt;CC&gt;-EXIT</text>
+  <text class="t" x="652" y="226">network statements</text>
+  <text class="t" x="652" y="250">BGP UPDATE to peers</text>
+  <text class="t" x="652" y="274">Runs after nftables</text>
+  <rect class="sub" x="817" y="130" width="165" height="172" rx="6"/>
+  <text class="h3" x="829" y="154">GoBGP</text>
+  <text class="m" x="829" y="178">--target=gobgp-feed</text>
+  <text class="t" x="829" y="202">JSON feed</text>
+  <text class="t" x="829" y="226">Signed manifest</text>
+  <text class="t" x="829" y="250">RFC 8785 JCS</text>
+  <text class="t" x="829" y="274">HMAC-SHA-256</text>
+  <rect class="sub" x="994" y="130" width="165" height="172" rx="6"/>
+  <text class="h3" x="1006" y="154">Cisco IOS XE</text>
+  <text class="m" x="1006" y="178">--target=iosxe</text>
+  <text class="t" x="1006" y="202">Render or SSH apply</text>
+  <text class="t" x="1006" y="226">Prefix list, route map</text>
+  <text class="m" x="1006" y="250">known_hosts</text>
+  <text class="t" x="1006" y="274">State check</text>
+
+  <path class="flow" d="M449 320 V342" marker-end="url(#arrow)"/>
+  <path class="undo" d="M350 320 V332 H149 V342" marker-end="url(#arrow-red)"/>
+
+  <rect class="card" x="24" y="344" width="250" height="136" rx="8"/>
+  <rect x="24" y="344" width="250" height="5" fill="#b91c1c"/>
+  <text class="h2" x="40" y="372">Verified rollback on failure</text>
+  <text class="m" x="40" y="393">context.WithoutCancel, 10 s</text>
+  <text class="t" x="40" y="412">1. Restore and verify both sets</text>
+  <text class="t" x="40" y="431">2. Restore file and BGP state</text>
+  <text class="t" x="40" y="450">Set failure: no BGP re-announce</text>
+  <text class="m" x="40" y="469">ErrRollbackFailed: exit 1</text>
+
+  <rect class="card" x="314" y="344" width="862" height="136" rx="8"/>
+  <rect x="314" y="344" width="862" height="5" fill="#0d9488"/>
+  <text class="h2" x="330" y="371">Data plane: Linux policy-based routing</text>
+  <rect class="sub" x="330" y="384" width="146" height="58" rx="6"/>
+  <text class="m" x="340" y="408">nftables inet pbr</text>
+  <text class="m" x="340" y="428">&lt;cc&gt;_v4, &lt;cc&gt;_v6</text>
+  <path class="flow" d="M476 413 H499" marker-end="url(#arrow)"/>
+  <rect class="sub" x="501" y="384" width="146" height="58" rx="6"/>
+  <text class="t" x="511" y="408">Packet mark</text>
+  <text class="m" x="511" y="428">fwmark 0x201</text>
+  <path class="flow" d="M647 413 H670" marker-end="url(#arrow)"/>
+  <rect class="sub" x="672" y="384" width="146" height="58" rx="6"/>
+  <text class="t" x="682" y="408">Rule selection</text>
+  <text class="m" x="682" y="428">ip rule</text>
+  <path class="flow" d="M818 413 H841" marker-end="url(#arrow)"/>
+  <rect class="sub" x="843" y="384" width="146" height="58" rx="6"/>
+  <text class="t" x="853" y="408">Route lookup</text>
+  <text class="m" x="853" y="428">table 100</text>
+  <path class="flow" d="M989 413 H1012" marker-end="url(#arrow)"/>
+  <rect class="sub" x="1014" y="384" width="146" height="58" rx="6"/>
+  <text class="t" x="1024" y="408">Local uplink</text>
+  <text class="t" x="1024" y="428">Country exit</text>
+
+  <g transform="translate(0 24)">
+  <rect class="card" x="24" y="476" width="1152" height="184" rx="8"/>
+  <text class="h2" x="40" y="502">Go package DAG: imports point toward Tier 0</text>
+  <rect class="sub" x="40" y="516" width="262" height="128" rx="6"/>
+  <text class="h3" x="54" y="540">Tier 3: entrypoints</text>
+  <text class="m" x="54" y="566">cmd/georoute</text>
+  <text class="m" x="54" y="588">cmd/repoquality</text>
+  <text class="m" x="54" y="610">cmd/cimetadata</text>
+  <path class="flow" d="M302 580 H324" marker-end="url(#arrow)"/>
+  <rect class="sub" x="326" y="516" width="262" height="128" rx="6"/>
+  <text class="h3" x="340" y="540">Tier 2: composition and policy</text>
+  <text class="m" x="340" y="566">internal/app</text>
+  <text class="m" x="340" y="588">internal/repoquality</text>
+  <path class="flow" d="M588 580 H610" marker-end="url(#arrow)"/>
+  <rect class="sub" x="612" y="516" width="262" height="128" rx="6"/>
+  <text class="h3" x="626" y="540">Tier 1: vertical slices</text>
+  <text class="t" x="626" y="566">Sources: ripe, ipintel, providers,</text>
+  <text class="t" x="626" y="586">bgptools, extras</text>
+  <text class="t" x="626" y="608">Targets: frr, gobgp, iosxe</text>
+  <text class="t" x="626" y="630">Observability: telemetry</text>
+  <path class="flow" d="M874 580 H896" marker-end="url(#arrow)"/>
+  <rect class="sub" x="898" y="516" width="262" height="128" rx="6"/>
+  <text class="h3" x="912" y="540">Tier 0: domain and primitives</text>
+  <text class="m" x="912" y="566">internal/cover</text>
+  <text class="m" x="912" y="586">internal/manifest</text>
+  <text class="m" x="912" y="606">internal/provenance</text>
+  <text class="m" x="912" y="626">internal/fsio, sourcehttp</text>
+  </g>
+</svg>

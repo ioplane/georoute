@@ -17,33 +17,41 @@
 
 ---
 
-`georoute` synchronizes the BGP control plane and the Linux `nftables` data plane for country-split exit nodes without polluting the kernel's main FIB. From a single RIPE Stat or TLS 1.3 IP intelligence feed — or by fusing all 5 RIR registries, IPinfo, IPLocate, DB-IP, IP2Location/IP2Proxy, RFC 8805 Geofeeds, MRT BGP RIBs, and RPKI VRPs through an exact 128-bit sweep-line engine — it computes the minimal CIDR cover and applies updates fail-closed across local FRR + `nftables`, GoBGP JSON injectors, plain CIDR files, or Cisco IOS XE routers.
+`georoute` is for operators of country-split exit nodes. It synchronizes the BGP control plane and the Linux `nftables` data plane without polluting the kernel's main FIB.
+
+GeoRoute reads one RIPE Stat or TLS 1.3 IP intelligence feed, or merges several sources. It computes the minimal CIDR cover and applies updates fail-closed to one target: local FRR + `nftables`, a GoBGP JSON feed, a plain CIDR file or a Cisco IOS XE router.
 
 ## Key capabilities
 
-- **Autonomous multi-source provenance engine:** merges open feeds (5 RIR delegated registries, RFC 8805 geofeeds, DB-IP Lite, IPLocate CC BY 4.0, RouteViews/RIPE RIS MRT RIBs via BGPKIT Broker, `bgp.tools`, RFC 6811 RPKI VRPs) and API-key providers (IPinfo Lite/Core/Plus downloads + `/AS{asn}` & `/batch` REST API, IPLocate daily downloads, IP2Location/IP2Proxy Lite) with exact 128-bit sweep-line ranking and provider-type policy splitting (`201` ISP, `202` cloud/hosting, `203` CDN, `block` VPN/proxy).
-- **Decoupled control and data planes:** advertises country CIDRs in FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`) while steering packets in O(log n) through `nftables` interval sets (`inet pbr <cc>_v4`, `<cc>_v6`) and `fwmark` policy routing.
-- **Make-before-break safety:** pre-validates FRR candidates (`vtysh -C`) before touching `nftables`, updates `nft -f -` atomically before BGP origination, serializes multi-country instances (`georoute@ru`, `georoute@uz`) via `.georoute-frr.lock`, and supports incremental `vtysh -f` delta batches.
-- **Fail-closed feed pipeline:** rejects empty feeds, `/0` default routes, unmasked CIDRs, symlinks (`O_NOFOLLOW`), and oversized streams; falls back to a CRC-verified gzipped cache on transient upstream failures (`5xx`, `408`, `429`).
-- **Authenticated multi-target rendering:** emits deterministic GoBGP JSON feeds with RFC 8785 JCS + HKDF-SHA-256 manifests, arbitrary-precision CIDR set diffs (`--max-drop-ratio`), and Cisco IOS XE prefix-list/route-map candidates with `known_hosts`-verified SSH apply.
+- **Multi-source provenance engine:** ranks sources with an exact 128-bit sweep line and splits policies by provider type (`201` ISP, `202` cloud/hosting, `203` CDN, `block` VPN/proxy).
+  - Open feeds: 5 RIR delegated registries, RFC 8805 geofeeds, DB-IP Lite, IPLocate CC BY 4.0, RouteViews/RIPE RIS MRT RIBs via BGPKIT Broker, `bgp.tools` and RFC 6811 RPKI VRPs.
+  - API-key providers: IPinfo Lite/Core/Plus downloads and the `/AS{asn}` and `/batch` REST API, IPLocate daily downloads, IP2Location/IP2Proxy Lite.
+- **Separate control and data planes:** advertises country CIDRs in FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`). It steers packets in O(log n) through `nftables` interval sets (`inet pbr <cc>_v4`, `<cc>_v6`) and `fwmark` policy routing.
+- **Make-before-break safety:** checks the FRR candidate (`vtysh -C`) before it touches `nftables`, and updates `nft -f -` atomically before BGP origination. The `.georoute-frr.lock` file serializes country instances (`georoute@ru`, `georoute@uz`). GeoRoute also supports incremental `vtysh -f` delta batches.
+- **Fail-closed feed pipeline:** rejects empty feeds, `/0` default routes, unmasked CIDRs, symlinks (`O_NOFOLLOW`) and oversized streams. On transient upstream failures (`5xx`, `408`, `429`), it uses a CRC-verified gzipped cache.
+- **Authenticated rendering:** emits deterministic GoBGP JSON feeds with RFC 8785 JCS + HKDF-SHA-256 manifests and arbitrary-precision CIDR set diffs (`--max-drop-ratio`). For Cisco IOS XE, it renders prefix-list and route-map candidates and applies them over SSH with `known_hosts` verification.
 - **Observability:** HTTP is off by default. Use `--refresh-interval=12h --http-addr=127.0.0.1:9090` for
   `/live`, `/ready`, and Prometheus `/metrics`. Each cycle has a `run_id` in JSON logs.
   Only daemon mode supports HTTP. The optional `--enable-pprof` flag requires a loopback address.
 
 ## Architecture overview
 
+One verified prefix cover feeds one target per run: `frr` (default), `gobgp-feed`, `iosxe` or `file`. For the `frr` target, GeoRoute updates `nftables` before BGP.
+
+![Control-plane and data-plane architecture of georoute](docs/assets/architecture-control-data-plane.svg)
+
 ```mermaid
-flowchart TD
-    Source["Prefix Source (RIPE Stat HTTPS or TLS 1.3 IP Intelligence)"] --> Validate["Strict Parse, /0 Guard, Extras & Blocklist Subtraction"]
-    Validate --> Cover["Exact Minimal CIDR Cover (IPv4 + IPv6)"]
-    Cover --> Target{"--target"}
-    Target -->|"frr (default)"| Stage["vtysh -C Syntax Precheck (.georoute-frr.lock)"]
-    Stage --> Nft["Atomic nft -f - Set Replace (inet pbr <cc>_v4 / <cc>_v6)"]
-    Nft --> FRR["Atomic frr.conf Splice + frr-reload.py or Incremental vtysh"]
-    Target -->|"gobgp-feed"| GoBGP["Deterministic JSON Feed + RFC 8785 HMAC Manifest"]
-    Target -->|"iosxe"| IOSXE["Cisco IOS XE Candidate Render or Verified SSH Apply"]
-    Target -->|"file"| FileOut["Canonical Line-Delimited Prefix Artifact"]
+flowchart LR
+    Sources["Prefix sources"] --> Cover["Verified minimal cover"]
+    Cover --> Target{"Which target?"}
+    Target -->|"frr"| Nft["nftables sets"]
+    Nft --> Bgp["FRR BGP"]
+    Target -->|"gobgp-feed"| Feed["GoBGP JSON feed"]
+    Target -->|"iosxe"| Router["Cisco IOS XE"]
+    Target -->|"file"| File["CIDR file"]
 ```
+
+The [architecture overview](docs/en/architecture/overview.md) describes the update order.
 
 ## Installation
 
@@ -174,7 +182,7 @@ sudo make install-systemd INSTANCE=ru
 
 ## Containerized verification
 
-All formatting, static analysis (`golangci-lint` v2.16.0 maximum profile), repository policy (`cmd/repoquality`), vulnerability scanning (`govulncheck`), and race/goroutine-leak tests run reproducibly in Podman or Docker:
+One command runs all checks in Podman or Docker: formatting, static analysis (`golangci-lint` v2.16.0 maximum profile), repository policy (`cmd/repoquality`), vulnerability scanning (`govulncheck`), and race and goroutine-leak tests.
 
 ```bash
 make podman-ci
@@ -185,17 +193,27 @@ make podman-ci
 | Guide | English | Русский |
 |---|---|---|
 | Documentation index | [docs/en/index.md](docs/en/index.md) | [docs/ru/index.md](docs/ru/index.md) |
-| Architecture & update ordering | [docs/en/architecture/overview.md](docs/en/architecture/overview.md) | [docs/ru/architecture/overview.md](docs/ru/architecture/overview.md) |
-| Multi-source provenance & API providers | [docs/en/data-sources.md](docs/en/data-sources.md) | [docs/ru/data-sources.md](docs/ru/data-sources.md) |
-| Configuration & CLI reference | [docs/en/configuration.md](docs/en/configuration.md) | [docs/ru/configuration.md](docs/ru/configuration.md) |
+| Architecture and update order | [docs/en/architecture/overview.md](docs/en/architecture/overview.md) | [docs/ru/architecture/overview.md](docs/ru/architecture/overview.md) |
+| Streaming multi-source merge | [docs/en/architecture.md](docs/en/architecture.md) | [docs/ru/architecture.md](docs/ru/architecture.md) |
+| Security threat model | [docs/en/security/threat-model.md](docs/en/security/threat-model.md) | [docs/ru/security/threat-model.md](docs/ru/security/threat-model.md) |
 | Node deployment guide | [docs/en/deployment.md](docs/en/deployment.md) | [docs/ru/deployment.md](docs/ru/deployment.md) |
 | Kubernetes deployment with Helm | [docs/en/helm.md](docs/en/helm.md) | [docs/ru/helm.md](docs/ru/helm.md) |
-| Day-2 operational runbook | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) |
+| Operations runbook | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) |
+| Signed manifests and CIDR diffs | [docs/en/manifest-and-diff.md](docs/en/manifest-and-diff.md) | [docs/ru/manifest-and-diff.md](docs/ru/manifest-and-diff.md) |
+| Benchmarks | [docs/en/benchmarks.md](docs/en/benchmarks.md) | [docs/ru/benchmarks.md](docs/ru/benchmarks.md) |
+| Mirroring and releases | [docs/en/releasing.md](docs/en/releasing.md) | [docs/ru/releasing.md](docs/ru/releasing.md) |
+| Configuration and CLI reference | [docs/en/configuration.md](docs/en/configuration.md) | [docs/ru/configuration.md](docs/ru/configuration.md) |
+| Observability reference | [docs/en/observability.md](docs/en/observability.md) | [docs/ru/observability.md](docs/ru/observability.md) |
+| Data sources and API providers | [docs/en/data-sources.md](docs/en/data-sources.md) | [docs/ru/data-sources.md](docs/ru/data-sources.md) |
 | IP intelligence TLS 1.3 client | [docs/en/ipintel-client.md](docs/en/ipintel-client.md) | [docs/ru/ipintel-client.md](docs/ru/ipintel-client.md) |
-| Signed manifests & CIDR diffing | [docs/en/manifest-and-diff.md](docs/en/manifest-and-diff.md) | [docs/ru/manifest-and-diff.md](docs/ru/manifest-and-diff.md) |
-| Security threat model | [docs/en/security/threat-model.md](docs/en/security/threat-model.md) | [docs/ru/security/threat-model.md](docs/ru/security/threat-model.md) |
-| Naming & Go style standards | [docs/en/standards/naming.md](docs/en/standards/naming.md) | [docs/ru/standards/naming.md](docs/ru/standards/naming.md) |
-| Architecture decision records | [docs/en/adr/](docs/en/adr/) | [docs/ru/adr/](docs/ru/adr/) |
+| Circuit breaker contract | [docs/en/circuit-breaker.md](docs/en/circuit-breaker.md) | [docs/ru/circuit-breaker.md](docs/ru/circuit-breaker.md) |
+| Glossary | [docs/en/glossary.md](docs/en/glossary.md) | [docs/ru/glossary.md](docs/ru/glossary.md) |
+| Documentation standard | [docs/en/standards/documentation.md](docs/en/standards/documentation.md) | [docs/ru/standards/documentation.md](docs/ru/standards/documentation.md) |
+| Document templates | [docs/en/templates/README.md](docs/en/templates/README.md) | [docs/ru/templates/README.md](docs/ru/templates/README.md) |
+| Naming standard | [docs/en/standards/naming.md](docs/en/standards/naming.md) | [docs/ru/standards/naming.md](docs/ru/standards/naming.md) |
+| Go coding style | [docs/en/standards/coding-style.md](docs/en/standards/coding-style.md) | [docs/ru/standards/coding-style.md](docs/ru/standards/coding-style.md) |
+| Architecture decision records | [docs/en/adr/README.md](docs/en/adr/README.md) | [docs/ru/adr/README.md](docs/ru/adr/README.md) |
+| RFC proposals | [docs/en/rfc/README.md](docs/en/rfc/README.md) | [docs/ru/rfc/README.md](docs/ru/rfc/README.md) |
 
 ## License
 

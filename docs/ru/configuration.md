@@ -2,11 +2,13 @@
 owner: "@dantte-lp"
 last_reviewed: "2026-12-27"
 status: "active"
+doc_type: "reference"
+template: "templates/reference.md"
 ---
 
 # Справочник конфигурации и CLI
 
-Документ описывает все флаги командной строки, переменные окружения `GEOROUTE_*`, HTTP-эндпоинты, метрики Prometheus и коды возврата `georoute`.
+Справочник предназначен для операторов, которые настраивают `georoute`. Он описывает все флаги командной строки, переменные окружения `GEOROUTE_*`, адреса HTTP, метрики Prometheus и коды возврата. Используйте его, чтобы выбрать допустимые параметры и найти причину ошибки запуска.
 
 ## Приоритет параметров
 
@@ -17,6 +19,44 @@ status: "active"
 `--mode` и `--target-mode` задают один режим. Для каждого имени GeoRoute учитывает свою переменную
 `GEOROUTE_MODE` или `GEOROUTE_TARGET_MODE`. Если заданы оба имени, значения должны совпадать.
 Например, при `--mode=render` и `GEOROUTE_TARGET_MODE=apply` GeoRoute завершает работу с кодом `2`.
+
+Диаграмма показывает порядок, в котором GeoRoute определяет и проверяет параметры.
+
+```mermaid
+flowchart TD
+    Flags["Явные флаги CLI"] --> Env["Переменные GEOROUTE_* для незаданных флагов"]
+    Env --> Early{"Параметры подписи, circuit breaker и HTTP верны?"}
+    Early -->|"Нет"| Exit2["Код выхода 2"]
+    Early -->|"Да"| Derived["Значения по умолчанию на основе --country"]
+    Derived --> Mode{"Источник, цель и режим совместимы?"}
+    Mode -->|"Нет"| Exit2
+    Mode -->|"Да"| Paths{"Все пути артефактов различаются?"}
+    Paths -->|"Нет"| Exit2
+    Paths -->|"Да"| Lock["Захватить блокировку страны и начать цикл"]
+```
+
+### Пример: конфликт режимов
+
+```bash
+GEOROUTE_TARGET_MODE=apply georoute --mode=render --target=file
+```
+
+GeoRoute выводит эту ошибку в stderr и завершает работу с кодом `2`:
+
+```text
+invalid GEOROUTE_* environment variable: GEOROUTE_TARGET_MODE: invalid startup flag configuration: --mode and --target-mode must agree
+```
+
+### Пример: файл окружения
+
+Этот файл запускает демон для одной страны. GeoRoute выводит имена блокировки, кэша и наборов из `GEOROUTE_COUNTRY`:
+
+```ini
+GEOROUTE_COUNTRY=UZ
+GEOROUTE_REFRESH_INTERVAL=12h
+GEOROUTE_HTTP_ADDR=127.0.0.1:9090
+GEOROUTE_LOG_FORMAT=json
+```
 
 ## Проверки при запуске
 

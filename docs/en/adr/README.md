@@ -1,12 +1,38 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-26"
+last_reviewed: "2026-12-27"
 status: "active"
+doc_type: "reference"
+template: "../templates/reference.md"
 ---
 
 # Architecture decision records (ADR)
 
-This directory stores immutable Architecture Decision Records for `georoute`. Once an ADR reaches `accepted`, its body is frozen; a later change allocates a new number and marks the older record `superseded-by: ADR-NNNN`.
+This registry is for maintainers and contributors who change the `georoute` design. It lists every issued architecture decision record (ADR) and defines the record lifecycle. Use it to find a decision or to allocate the next number.
+
+## Lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> Proposed
+    Proposed --> Accepted
+    Proposed --> Rejected
+    Accepted --> Superseded
+    Accepted --> Deprecated
+    Rejected --> [*]
+    Superseded --> [*]
+    Deprecated --> [*]
+```
+
+| Status | Meaning |
+|---|---|
+| `proposed` | The record is under review and can change |
+| `accepted` | The decision applies. The body is frozen |
+| `rejected` | Reviewers declined the decision |
+| `superseded` | A later ADR replaces the decision |
+| `deprecated` | The decision no longer applies and has no replacement |
+
+Accepted records are immutable. A later change allocates a new number and marks the older record `superseded-by: ADR-NNNN`. For `0001`, `0002` and `0003`, only this registry records the replacement.
 
 ## Issued ADR numbers
 
@@ -15,3 +41,21 @@ This directory stores immutable Architecture Decision Records for `georoute`. On
 | [ADR-0001](0001-record-architecture-decisions.md) | Record architecture decisions and RFC proposals | Accepted | 2026-06-15 |
 | [ADR-0002](0002-separate-bgp-origin-from-nftables-pbr.md) | Separate BGP route origination from nftables policy routing | Accepted | 2026-06-15 |
 | [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) | Adopt four-tier vertical-slice package architecture | Accepted | 2026-12-26 |
+
+The next free number is `0004`.
+
+## Create a record
+
+1. Copy the [ADR template](../templates/adr.md) in both languages from the repository root. Replace the example slug:
+
+   ```bash
+   cp docs/en/templates/adr.md docs/en/adr/0004-example-decision.md
+   cp docs/ru/templates/adr.md docs/ru/adr/0004-example-decision.md
+   ```
+
+2. Replace the example content and delete every guidance block.
+3. Set `date` and `last_reviewed` in both files.
+4. Add one row to this registry and to its Russian counterpart.
+5. Follow the checks in the [documentation standard](../standards/documentation.md).
+
+If the design still needs a review, start with an [RFC](../rfc/README.md).

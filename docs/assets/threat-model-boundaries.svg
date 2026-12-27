@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+  <title id="title">georoute security trust boundaries</title>
+  <desc id="desc">Data moves through four zones: the untrusted network, the transport and parser guard, the cryptographic and filesystem boundary, and the trusted host and router control plane.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#0f4c81"/>
+    </marker>
+    <style>
+      .zone { fill: #ffffff; stroke-width: 2; }
+      .sub { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1; }
+      .h1 { font-size: 22px; font-weight: 700; fill: #0f172a; }
+      .z { font-size: 14px; font-weight: 700; }
+      .h3 { font-size: 12px; font-weight: 700; fill: #0f172a; }
+      .t { font-size: 12px; fill: #475569; }
+      .s { font-size: 11px; fill: #475569; }
+      .m { font-size: 11px; fill: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .flow { fill: none; stroke: #0f4c81; stroke-width: 2.5; }
+    </style>
+  </defs>
+  <rect width="1200" height="600" fill="#f8fafc"/>
+  <text class="h1" x="24" y="38">Security trust boundaries</text>
+  <text class="t" x="24" y="62">Data crosses each boundary only after all checks of the previous zone pass.</text>
+
+  <rect class="zone" x="24" y="84" width="264" height="416" rx="8" stroke="#b91c1c"/>
+  <text class="z" x="40" y="110" fill="#b91c1c">Zone 0: untrusted</text>
+  <text class="s" x="40" y="128">External network</text>
+  <rect class="sub" x="40" y="140" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="160">RIPE Stat</text>
+  <text class="s" x="52" y="178">HTTPS JSON</text>
+  <rect class="sub" x="40" y="196" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="216">IPIntel</text>
+  <text class="s" x="52" y="234">Paged HTTPS API</text>
+  <rect class="sub" x="40" y="252" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="272">bgp.tools</text>
+  <text class="s" x="52" y="290">CSV and JSONL</text>
+  <rect class="sub" x="40" y="308" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="328">Providers</text>
+  <text class="s" x="52" y="346">RIR, IPinfo, IPLocate, DB-IP</text>
+  <rect class="sub" x="40" y="364" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="384">MRT dumps</text>
+  <text class="m" x="52" y="402">TABLE_DUMP_V2</text>
+  <rect class="sub" x="40" y="420" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="440">RPKI</text>
+  <text class="s" x="52" y="458">VRP JSON export</text>
+
+  <path class="flow" d="M288 292 H318" marker-end="url(#arrow)"/>
+
+  <rect class="zone" x="320" y="84" width="264" height="416" rx="8" stroke="#b45309"/>
+  <text class="z" x="336" y="110" fill="#b45309">Zone 1: guard</text>
+  <text class="s" x="336" y="128">Transport and parser</text>
+  <rect class="sub" x="336" y="140" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="160">TLS 1.3 by default</text>
+  <text class="s" x="348" y="178">TLS 1.2 needs an explicit flag</text>
+  <rect class="sub" x="336" y="196" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="216">HTTPS redirects only</text>
+  <text class="s" x="348" y="234">No downgrade to HTTP</text>
+  <rect class="sub" x="336" y="252" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="272">32 MiB gzip limit</text>
+  <text class="s" x="348" y="290">CRC32 trailer check</text>
+  <rect class="sub" x="336" y="308" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="328">Default routes rejected</text>
+  <text class="m" x="348" y="346">0.0.0.0/0 and ::/0</text>
+  <rect class="sub" x="336" y="364" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="384">Mapped IPv6 rejected</text>
+  <text class="s" x="348" y="402">IPv4-mapped IPv6 prefixes</text>
+  <rect class="sub" x="336" y="420" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="440">Sanitized examples</text>
+  <text class="s" x="348" y="458">RFC 5737, RFC 3849, RFC 5398</text>
+
+  <path class="flow" d="M584 292 H614" marker-end="url(#arrow)"/>
+
+  <rect class="zone" x="616" y="84" width="264" height="416" rx="8" stroke="#0f4c81"/>
+  <text class="z" x="632" y="110" fill="#0f4c81">Zone 2: integrity</text>
+  <text class="s" x="632" y="128">Cryptography and filesystem</text>
+  <rect class="sub" x="632" y="140" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="160">No symlink reads</text>
+  <text class="m" x="644" y="178">O_NOFOLLOW</text>
+  <rect class="sub" x="632" y="196" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="216">Private secret files</text>
+  <text class="s" x="644" y="234">Regular files, mode 0600</text>
+  <rect class="sub" x="632" y="252" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="272">Canonical feed digest</text>
+  <text class="s" x="644" y="290">RFC 8785 JCS, SHA-256</text>
+  <rect class="sub" x="632" y="308" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="328">Signed manifest</text>
+  <text class="s" x="644" y="346">HKDF-SHA-256, HMAC-SHA-256</text>
+  <rect class="sub" x="632" y="364" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="384">Atomic file replacement</text>
+  <text class="m" x="644" y="402">CreateTemp, fsync, rename</text>
+  <rect class="sub" x="632" y="420" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="440">Feed rollback</text>
+  <text class="s" x="644" y="458">Hard link to the previous feed</text>
+
+  <path class="flow" d="M880 292 H910" marker-end="url(#arrow)"/>
+
+  <rect class="zone" x="912" y="84" width="264" height="416" rx="8" stroke="#0d9488"/>
+  <text class="z" x="928" y="110" fill="#0d9488">Zone 3: trusted</text>
+  <text class="s" x="928" y="128">Host and router control plane</text>
+  <rect class="sub" x="928" y="140" width="232" height="48" rx="5"/>
+  <text class="h3" x="940" y="160">Shared FRR lock</text>
+  <text class="m" x="940" y="178">.georoute-frr.lock</text>
+  <rect class="sub" x="928" y="196" width="232" height="48" rx="5"/>
+  <text class="h3" x="940" y="216">Checks before live changes</text>
+  <text class="m" x="940" y="234">vtysh -C, nft -c -f -</text>
+  <rect class="sub" x="928" y="252" width="232" height="48" rx="5"/>
+  <text class="h3" x="940" y="272">IOS XE over SSH</text>
+  <text class="m" x="940" y="290">known_hosts</text>
+  <rect class="sub" x="928" y="308" width="232" height="84" rx="5"/>
+  <text class="h3" x="940" y="328">systemd capabilities</text>
+  <text class="m" x="940" y="346">CAP_NET_ADMIN</text>
+  <text class="m" x="940" y="363">CAP_NET_RAW</text>
+  <text class="m" x="940" y="380">CAP_CHOWN</text>
+  <rect class="sub" x="928" y="400" width="232" height="84" rx="5"/>
+  <text class="h3" x="940" y="420">Kubernetes container</text>
+  <text class="s" x="940" y="439">Non-root user and group</text>
+  <text class="m" x="940" y="457">65532:65532</text>
+  <text class="s" x="940" y="475">Read-only root filesystem</text>
+
+  <rect x="24" y="520" width="1152" height="56" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="24" y="520" width="6" height="56" fill="#b91c1c"/>
+  <text class="h3" x="48" y="544">Fail-closed rule</text>
+  <text class="t" x="48" y="564">A failed check stops the cycle. Data from Zone 0 cannot reach Zone 3 directly.</text>
+</svg>

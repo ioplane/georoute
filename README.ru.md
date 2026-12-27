@@ -17,33 +17,41 @@
 
 ---
 
-`georoute` синхронизирует плоскость управления BGP и плоскость данных Linux `nftables` на гео-разделённых пограничных узлах без засорения основной таблицы маршрутизации ядра (FIB). Из одиночного снимка RIPE Stat или сервиса IP intelligence (TLS 1.3) — либо путём объединения 5 реестров RIR, IPinfo, IPLocate, DB-IP, IP2Location/IP2Proxy, RFC 8805 Geofeed, дампов MRT BGP RIB и RPKI VRP в 128-битном интервальном движке — утилита строит точное минимальное покрытие CIDR и атомарно применяет изменения в FRR + `nftables`, JSON-фиды GoBGP, текстовые списки CIDR или маршрутизаторы Cisco IOS XE.
+`georoute` предназначен для операторов выходных узлов с разделением трафика по странам. Он синхронизирует плоскость управления BGP и плоскость данных Linux `nftables` без засорения основной таблицы маршрутизации ядра (FIB).
+
+GeoRoute читает один фид RIPE Stat или IP intelligence (TLS 1.3) либо объединяет несколько источников. Он строит минимальное покрытие CIDR и применяет изменения fail-closed к одной цели: локальные FRR + `nftables`, JSON-фид GoBGP, текстовый список CIDR или маршрутизатор Cisco IOS XE.
 
 ## Ключевые возможности
 
-- **Автономный мульти-источниковый движок приоритетов:** объединяет открытые базы (5 реестров RIR, RFC 8805 geofeed, DB-IP Lite, IPLocate CC BY 4.0, дампы RouteViews/RIPE RIS MRT RIB через BGPKIT Broker, `bgp.tools`, RFC 6811 RPKI VRP) и провайдеров с API-ключами (базы IPinfo Lite/Core/Plus + REST API `/AS{asn}` и `/batch`, выгрузки IPLocate, IP2Location/IP2Proxy Lite) через 128-битный sweep-line с разбиением по политикам (`201` ISP, `202` облака/хостинг, `203` CDN, `block` VPN/прокси).
-- **Разделение control plane и data plane:** анонсирует префиксы страны соседям через FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`) и перенаправляет трафик за O(log n) через interval-сеты `nftables` (`inet pbr <cc>_v4`, `<cc>_v6`) и `fwmark` policy routing.
-- **Безопасный порядок транзакций:** проверяет синтаксис кандидата FRR (`vtysh -C`) до изменения `nftables`, атомарно обновляет `nft -f -` до BGP-анонса, сериализует параллельные страны (`georoute@ru`, `georoute@uz`) через `.georoute-frr.lock` и поддерживает инкрементальные дельты `vtysh -f`.
-- **Fail-closed защита входных данных:** отклоняет пустые фиды, маршруты по умолчанию `/0`, неканонические маски, символьные ссылки (`O_NOFOLLOW`) и превышение лимитов памяти; при временных сбоях (`5xx`, `408`, `429`) использует проверенный по CRC32 gzip-кэш.
-- **Аутентифицированные целевые артефакты:** формирует детерминированные JSON-фиды GoBGP с криптографическим манифестом RFC 8785 JCS + HKDF-SHA-256, вычисляет точную разность наборов CIDR (`--max-drop-ratio`) и генерирует конфигурации Cisco IOS XE с проверкой `known_hosts` по SSH.
+- **Движок приоритетов для нескольких источников:** ранжирует источники точным 128-битным sweep-line и делит политики по типу провайдера (`201` ISP, `202` облака/хостинг, `203` CDN, `block` VPN/прокси).
+  - Открытые базы: 5 реестров RIR, RFC 8805 geofeed, DB-IP Lite, IPLocate CC BY 4.0, дампы RouteViews/RIPE RIS MRT RIB через BGPKIT Broker, `bgp.tools` и RFC 6811 RPKI VRP.
+  - Провайдеры с API-ключами: базы IPinfo Lite/Core/Plus и REST API `/AS{asn}` и `/batch`, ежедневные выгрузки IPLocate, IP2Location/IP2Proxy Lite.
+- **Разделение control plane и data plane:** анонсирует префиксы страны через FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`). GeoRoute направляет трафик за O(log n) через interval-сеты `nftables` (`inet pbr <cc>_v4`, `<cc>_v6`) и `fwmark` policy routing.
+- **Безопасный порядок транзакций:** проверяет кандидата FRR (`vtysh -C`) до изменения `nftables` и атомарно обновляет `nft -f -` до анонса BGP. Файл `.georoute-frr.lock` упорядочивает экземпляры стран (`georoute@ru`, `georoute@uz`). GeoRoute также поддерживает инкрементальные дельты `vtysh -f`.
+- **Fail-closed защита входных данных:** отклоняет пустые фиды, маршруты по умолчанию `/0`, неканонические маски, символические ссылки (`O_NOFOLLOW`) и слишком большие потоки. При временных сбоях (`5xx`, `408`, `429`) использует gzip-кэш с проверкой CRC32.
+- **Аутентифицированные артефакты:** формирует детерминированные JSON-фиды GoBGP с манифестом RFC 8785 JCS + HKDF-SHA-256 и точную разность наборов CIDR (`--max-drop-ratio`). Для Cisco IOS XE создаёт кандидатов prefix-list и route-map и применяет их по SSH с проверкой `known_hosts`.
 - **Наблюдаемость:** по умолчанию HTTP выключен. Укажите `--refresh-interval=12h --http-addr=127.0.0.1:9090`
   для доступа к `/live`, `/ready` и метрикам Prometheus на `/metrics`. В журналах JSON каждый цикл имеет свой `run_id`.
   HTTP доступен только в режиме демона. Флаг `--enable-pprof` требует адреса loopback.
 
 ## Схема работы
 
+Одно проверенное покрытие префиксов поступает в одну цель за запуск: `frr` (по умолчанию), `gobgp-feed`, `iosxe` или `file`. Для цели `frr` GeoRoute обновляет `nftables` до BGP.
+
+![Архитектура control plane и data plane в georoute](docs/assets/architecture-control-data-plane.svg)
+
 ```mermaid
-flowchart TD
-    Source["Источник префиксов (RIPE Stat HTTPS или TLS 1.3 IP Intelligence)"] --> Validate["Строгий разбор, защита от /0, extras и вычитание блок-листов"]
-    Validate --> Cover["Точное минимальное покрытие CIDR (IPv4 + IPv6)"]
-    Cover --> Target{"--target"}
-    Target -->|"frr (по умолчанию)"| Stage["Проверка синтаксиса vtysh -C (.georoute-frr.lock)"]
-    Stage --> Nft["Атомарная замена сетов nft -f - (inet pbr <cc>_v4 / <cc>_v6)"]
-    Nft --> FRR["Атомарная запись frr.conf + frr-reload.py или дельта vtysh"]
-    Target -->|"gobgp-feed"| GoBGP["Детерминированный JSON-фид + манифест RFC 8785 HMAC"]
-    Target -->|"iosxe"| IOSXE["Кандидат Cisco IOS XE или применение по SSH с пост-проверкой"]
-    Target -->|"file"| FileOut["Канонический текстовый список префиксов"]
+flowchart LR
+    Sources["Источники префиксов"] --> Cover["Проверенное минимальное покрытие"]
+    Cover --> Target{"Какая цель?"}
+    Target -->|"frr"| Nft["Наборы nftables"]
+    Nft --> Bgp["FRR BGP"]
+    Target -->|"gobgp-feed"| Feed["JSON-фид GoBGP"]
+    Target -->|"iosxe"| Router["Cisco IOS XE"]
+    Target -->|"file"| File["Файл CIDR"]
 ```
+
+[Обзор архитектуры](docs/ru/architecture/overview.md) описывает порядок обновления.
 
 ## Установка
 
@@ -60,7 +68,7 @@ flowchart TD
 Каждый архив и пакет содержит `georoute.1.gz`. В GitHub Releases также доступны
 `SHA256SUMS` и две спецификации состава ПО (SBOM) для каждого архива в форматах CycloneDX и SPDX.
 
-Мультиархитектурный OCI-образ для `linux/amd64` и `linux/arm64`.
+Скачайте мультиархитектурный OCI-образ для `linux/amd64` и `linux/arm64`.
 
 ```bash
 docker pull ghcr.io/ioplane/georoute:latest
@@ -174,7 +182,7 @@ sudo make install-systemd INSTANCE=ru
 
 ## Проверка качества в контейнере
 
-Форматирование, статический анализ (`golangci-lint` v2.16.0 на максимальном профиле), политики репозитория (`cmd/repoquality`), проверка уязвимостей (`govulncheck`) и тесты с `-race` и `goleak` запускаются в контейнере:
+Одна команда запускает все проверки в Podman или Docker: форматирование, статический анализ (`golangci-lint` v2.16.0 на максимальном профиле), политики репозитория (`cmd/repoquality`), поиск уязвимостей (`govulncheck`) и тесты с `-race` и `goleak`.
 
 ```bash
 make podman-ci
@@ -185,17 +193,27 @@ make podman-ci
 | Раздел | Русский | English |
 |---|---|---|
 | Карта документации | [docs/ru/index.md](docs/ru/index.md) | [docs/en/index.md](docs/en/index.md) |
-| Архитектура и порядок транзакций | [docs/ru/architecture/overview.md](docs/ru/architecture/overview.md) | [docs/en/architecture/overview.md](docs/en/architecture/overview.md) |
-| Мульти-источники и внешние API-провайдеры | [docs/ru/data-sources.md](docs/ru/data-sources.md) | [docs/en/data-sources.md](docs/en/data-sources.md) |
-| Справочник флагов и переменных | [docs/ru/configuration.md](docs/ru/configuration.md) | [docs/en/configuration.md](docs/en/configuration.md) |
-| Руководство по развёртыванию | [docs/ru/deployment.md](docs/ru/deployment.md) | [docs/en/deployment.md](docs/en/deployment.md) |
-| Развёртывание в Kubernetes через Helm | [docs/ru/helm.md](docs/ru/helm.md) | [docs/en/helm.md](docs/en/helm.md) |
-| Эксплуатационный регламент (Runbook) | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) |
-| Клиент IP intelligence (TLS 1.3) | [docs/ru/ipintel-client.md](docs/ru/ipintel-client.md) | [docs/en/ipintel-client.md](docs/en/ipintel-client.md) |
-| Подпись манифестов и сравнение CIDR | [docs/ru/manifest-and-diff.md](docs/ru/manifest-and-diff.md) | [docs/en/manifest-and-diff.md](docs/en/manifest-and-diff.md) |
+| Архитектура и порядок обновления | [docs/ru/architecture/overview.md](docs/ru/architecture/overview.md) | [docs/en/architecture/overview.md](docs/en/architecture/overview.md) |
+| Потоковое слияние источников | [docs/ru/architecture.md](docs/ru/architecture.md) | [docs/en/architecture.md](docs/en/architecture.md) |
 | Модель угроз безопасности | [docs/ru/security/threat-model.md](docs/ru/security/threat-model.md) | [docs/en/security/threat-model.md](docs/en/security/threat-model.md) |
-| Стандарты именования и стиля Go | [docs/ru/standards/naming.md](docs/ru/standards/naming.md) | [docs/en/standards/naming.md](docs/en/standards/naming.md) |
-| Архитектурные решения (ADR) | [docs/ru/adr/](docs/ru/adr/) | [docs/en/adr/](docs/en/adr/) |
+| Развёртывание на узле | [docs/ru/deployment.md](docs/ru/deployment.md) | [docs/en/deployment.md](docs/en/deployment.md) |
+| Развёртывание в Kubernetes через Helm | [docs/ru/helm.md](docs/ru/helm.md) | [docs/en/helm.md](docs/en/helm.md) |
+| Эксплуатационный runbook | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) |
+| Подпись манифестов и сравнение CIDR | [docs/ru/manifest-and-diff.md](docs/ru/manifest-and-diff.md) | [docs/en/manifest-and-diff.md](docs/en/manifest-and-diff.md) |
+| Замеры производительности | [docs/ru/benchmarks.md](docs/ru/benchmarks.md) | [docs/en/benchmarks.md](docs/en/benchmarks.md) |
+| Зеркалирование и релизы | [docs/ru/releasing.md](docs/ru/releasing.md) | [docs/en/releasing.md](docs/en/releasing.md) |
+| Справочник конфигурации и CLI | [docs/ru/configuration.md](docs/ru/configuration.md) | [docs/en/configuration.md](docs/en/configuration.md) |
+| Справочник наблюдаемости | [docs/ru/observability.md](docs/ru/observability.md) | [docs/en/observability.md](docs/en/observability.md) |
+| Источники данных и API-провайдеры | [docs/ru/data-sources.md](docs/ru/data-sources.md) | [docs/en/data-sources.md](docs/en/data-sources.md) |
+| Клиент IP intelligence (TLS 1.3) | [docs/ru/ipintel-client.md](docs/ru/ipintel-client.md) | [docs/en/ipintel-client.md](docs/en/ipintel-client.md) |
+| Контракт circuit breaker | [docs/ru/circuit-breaker.md](docs/ru/circuit-breaker.md) | [docs/en/circuit-breaker.md](docs/en/circuit-breaker.md) |
+| Глоссарий | [docs/ru/glossary.md](docs/ru/glossary.md) | [docs/en/glossary.md](docs/en/glossary.md) |
+| Стандарт документации | [docs/ru/standards/documentation.md](docs/ru/standards/documentation.md) | [docs/en/standards/documentation.md](docs/en/standards/documentation.md) |
+| Шаблоны документов | [docs/ru/templates/README.md](docs/ru/templates/README.md) | [docs/en/templates/README.md](docs/en/templates/README.md) |
+| Стандарт именования | [docs/ru/standards/naming.md](docs/ru/standards/naming.md) | [docs/en/standards/naming.md](docs/en/standards/naming.md) |
+| Стиль кода Go | [docs/ru/standards/coding-style.md](docs/ru/standards/coding-style.md) | [docs/en/standards/coding-style.md](docs/en/standards/coding-style.md) |
+| Архитектурные решения (ADR) | [docs/ru/adr/README.md](docs/ru/adr/README.md) | [docs/en/adr/README.md](docs/en/adr/README.md) |
+| Предложения RFC | [docs/ru/rfc/README.md](docs/ru/rfc/README.md) | [docs/en/rfc/README.md](docs/en/rfc/README.md) |
 
 ## Лицензия
 

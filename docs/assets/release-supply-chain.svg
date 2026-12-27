@@ -1,0 +1,127 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+  <title id="title">georoute v2.3.0 release supply chain</title>
+  <desc id="desc">A merge request reaches GitHub main and passes CI. A release tag is bound to a verified commit. GoReleaser and Helm publish artifacts. The workflow attests and signs them. A parity gate compares both remotes.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#0f4c81"/>
+    </marker>
+    <style>
+      .card { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.5; }
+      .sub { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1; }
+      .h1 { font-size: 22px; font-weight: 700; fill: #0f172a; }
+      .h2 { font-size: 14px; font-weight: 700; fill: #0f172a; }
+      .h3 { font-size: 12px; font-weight: 700; fill: #0f4c81; }
+      .t { font-size: 12px; fill: #475569; }
+      .m { font-size: 11px; fill: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .flow { fill: none; stroke: #0f4c81; stroke-width: 2; }
+    </style>
+  </defs>
+  <rect width="1200" height="620" fill="#f8fafc"/>
+  <text class="h1" x="24" y="38">Release supply chain: v2.3.0</text>
+  <text class="t" x="24" y="62">Every published artifact traces to one verified commit SHA.</text>
+
+  <rect class="card" x="24" y="84" width="200" height="150" rx="8"/>
+  <rect x="24" y="84" width="200" height="5" fill="#0f4c81"/>
+  <text class="h2" x="40" y="114">1. GitLab MR</text>
+  <text class="t" x="40" y="142">Primary remote (origin)</text>
+  <text class="m" x="40" y="166">make podman-ci</text>
+  <text class="t" x="40" y="190">Fast-forward merge</text>
+  <path class="flow" d="M224 159 H260" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="262" y="84" width="200" height="150" rx="8"/>
+  <rect x="262" y="84" width="200" height="5" fill="#0f4c81"/>
+  <text class="h2" x="278" y="114">2. GitHub main</text>
+  <text class="t" x="278" y="142">Mirrored branch</text>
+  <text class="t" x="278" y="166">Linear history</text>
+  <text class="t" x="278" y="190">One parent per commit</text>
+  <path class="flow" d="M462 159 H498" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="500" y="84" width="200" height="150" rx="8"/>
+  <rect x="500" y="84" width="200" height="5" fill="#0d9488"/>
+  <text class="h2" x="516" y="114">3. Blacksmith CI</text>
+  <text class="t" x="516" y="142">x86_64, native arm64</text>
+  <text class="m" x="516" y="166">golangci-lint v2.16.0</text>
+  <text class="m" x="516" y="190">govulncheck</text>
+  <text class="m" x="516" y="214">repoquality, helm-check</text>
+  <path class="flow" d="M700 159 H736" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="738" y="84" width="200" height="150" rx="8"/>
+  <rect x="738" y="84" width="200" height="5" fill="#0f4c81"/>
+  <text class="h2" x="754" y="114">4. Release Please PR</text>
+  <text class="t" x="754" y="142">Draft hold</text>
+  <text class="t" x="754" y="166">2 required checks</text>
+  <text class="t" x="754" y="190">Maintainer merge</text>
+  <path class="flow" d="M938 159 H974" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="976" y="84" width="200" height="150" rx="8"/>
+  <rect x="976" y="84" width="200" height="5" fill="#b45309"/>
+  <text class="h2" x="992" y="114">5. SHA-bound tag</text>
+  <text class="m" x="992" y="142">cmd/cimetadata</text>
+  <text class="t" x="992" y="166">Tag on the verified SHA</text>
+  <text class="t" x="992" y="190">Recovery gate:</text>
+  <text class="m" x="992" y="214">WORKFLOW_SHA == tagSHA</text>
+
+  <path class="flow" d="M1076 234 V256 H394 V276" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="24" y="278" width="740" height="160" rx="8"/>
+  <rect x="24" y="278" width="740" height="5" fill="#0d9488"/>
+  <text class="h2" x="40" y="308">6. GoReleaser</text>
+  <rect class="sub" x="40" y="322" width="132" height="100" rx="6"/>
+  <text class="h3" x="50" y="344">8 archives</text>
+  <text class="m" x="50" y="366">.tar.gz</text>
+  <text class="t" x="50" y="388">Linux, FreeBSD</text>
+  <text class="t" x="50" y="408">OpenBSD, macOS</text>
+  <rect class="sub" x="184" y="322" width="132" height="100" rx="6"/>
+  <text class="h3" x="194" y="344">8 Linux nfpms</text>
+  <text class="m" x="194" y="366">deb, rpm</text>
+  <text class="m" x="194" y="388">apk, archlinux</text>
+  <text class="t" x="194" y="408">amd64, arm64</text>
+  <rect class="sub" x="328" y="322" width="132" height="100" rx="6"/>
+  <text class="h3" x="338" y="344">2 FreeBSD</text>
+  <text class="m" x="338" y="366">.pkg</text>
+  <text class="t" x="338" y="388">amd64, arm64</text>
+  <rect class="sub" x="472" y="322" width="132" height="100" rx="6"/>
+  <text class="h3" x="482" y="344">16 SBOMs</text>
+  <text class="t" x="482" y="366">8 CycloneDX</text>
+  <text class="t" x="482" y="388">8 SPDX</text>
+  <rect class="sub" x="616" y="322" width="132" height="100" rx="6"/>
+  <text class="h3" x="626" y="344">OCI image</text>
+  <text class="m" x="626" y="366">ghcr.io/ioplane/</text>
+  <text class="m" x="626" y="386">georoute</text>
+  <text class="t" x="626" y="408">amd64, arm64</text>
+  <path class="flow" d="M764 358 H798" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="800" y="278" width="376" height="160" rx="8"/>
+  <rect x="800" y="278" width="376" height="5" fill="#0d9488"/>
+  <text class="h2" x="816" y="308">7. Helm chart</text>
+  <text class="m" x="816" y="338">cmd/cimetadata helm-publish</text>
+  <text class="m" x="816" y="364">oci://ghcr.io/ioplane/charts/georoute</text>
+  <text class="t" x="816" y="390">Release archive: .tgz</text>
+  <text class="t" x="816" y="414">Checksum file: .sha256</text>
+
+  <path class="flow" d="M988 438 V458 H204 V476" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="24" y="478" width="360" height="114" rx="8"/>
+  <rect x="24" y="478" width="360" height="5" fill="#b45309"/>
+  <text class="h2" x="40" y="508">8. SLSA Build Provenance</text>
+  <text class="m" x="40" y="534">4 x actions/attest</text>
+  <text class="t" x="40" y="556">Release files and OCI image</text>
+  <text class="t" x="40" y="577">Helm archive and Helm OCI chart</text>
+  <path class="flow" d="M384 535 H418" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="420" y="478" width="360" height="114" rx="8"/>
+  <rect x="420" y="478" width="360" height="5" fill="#b45309"/>
+  <text class="h2" x="436" y="508">9. Keyless OIDC signatures</text>
+  <text class="m" x="436" y="534">cmd/cimetadata cosign-sign</text>
+  <text class="t" x="436" y="556">Rekor log, GHCR signatures</text>
+  <text class="m" x="436" y="577">.sigstore.json bundles</text>
+  <path class="flow" d="M780 535 H814" marker-end="url(#arrow)"/>
+
+  <rect class="card" x="816" y="478" width="360" height="114" rx="8"/>
+  <rect x="816" y="478" width="360" height="5" fill="#b91c1c"/>
+  <text class="h2" x="832" y="508">10. GitLab mirror parity gate</text>
+  <text class="m" x="832" y="534">repoquality --require-equal-refs</text>
+  <text class="t" x="832" y="556">Compares main and the release tag</text>
+  <text class="t" x="832" y="577">Different SHA: the gate fails</text>
+</svg>
