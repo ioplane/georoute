@@ -181,6 +181,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Test
         run: go test -race ./...
+  test-arm64:
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    steps:
+      - run: go vet ./...
 `
 	if got := CheckWorkflowYAML(".github/workflows/ci.yml", valid); len(got) != 0 {
 		t.Fatalf("valid workflow rejected: %v", got)
@@ -204,7 +208,10 @@ jobs:
 		t.Fatalf("expected first diagnostic to be %s at line 4, got %+v", ruleWorkflowBlacksmithRunner, got[0])
 	}
 
-	for _, badRunner := range []string{"", "blacksmith-invalid", "macos-latest"} {
+	for _, badRunner := range []string{
+		"", "blacksmith-invalid", "macos-latest", "ubuntu-latest", "ubuntu-24.04",
+		"blacksmith-4vcpu-ubuntu-2404-arm64",
+	} {
 		badRunnerYAML := "name: BadRunner\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: " + badRunner + "\n"
 		diags := CheckWorkflowYAML(".github/workflows/runner.yml", badRunnerYAML)
 		if len(diags) != 1 || diags[0].Rule != ruleWorkflowBlacksmithRunner || diags[0].Line != 6 {

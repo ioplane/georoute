@@ -66,6 +66,10 @@ podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
 - `Lint, Policy, Vuln & Race Tests`
 - `GoReleaser Configuration Check`
 
+Обе обязательные проверки выполняются на x86_64. Дополнительное задание `Race Tests & Static Build (arm64)`
+запускает `go vet` и тесты с детектором гонок на нативном раннере Blacksmith ARM64, проверяет покрытие
+и собирает статический бинарный файл для `linux/arm64`.
+
 При событии `pull_request` конвейер `ci.yml` передаёт `GEOROUTE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}` в `cmd/repoquality`, что позволяет проверять интеграционное дерево `refs/pull/<N>/merge` относительно `main` и одновременно гарантировать однородительскую линейность всех коммитов самой ветки PR.
 
 Так как `googleapis/release-please-action` работает со стандартным `GITHUB_TOKEN`, GitHub блокирует каскадный запуск `pull_request` событий от пушей бота, а политика одобрения `first_time_contributors` переводит `pull_request` прогоны от `github-actions[bot]` в состояние `ACTION_REQUIRED`.

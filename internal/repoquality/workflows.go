@@ -9,7 +9,9 @@ import (
 
 const (
 	shaPinHexLen             = 40
-	requiredBlacksmithRunner = "blacksmith-4vcpu-ubuntu-2404"
+	blacksmithRunnerAMD64    = "blacksmith-4vcpu-ubuntu-2404"
+	blacksmithRunnerARM64    = "blacksmith-4vcpu-ubuntu-2404-arm"
+	allowedBlacksmithRunners = blacksmithRunnerAMD64 + " or " + blacksmithRunnerARM64
 	hexEscapeDigits          = 2
 	unicodeEscapeDigits      = 4
 	unicodeLongEscapeDigits  = 8
@@ -52,7 +54,7 @@ type workflowScanState struct {
 
 // CheckWorkflowYAML verifies that a GitHub Actions workflow uses restricted
 // block YAML, declares explicit permissions, assigns every job under `jobs:`
-// to the pinned Blacksmith runner, pins every external action to a full
+// to a pinned Blacksmith runner, pins every external action to a full
 // 40-char commit SHA, and runs at most one direct command per `run:` step.
 func CheckWorkflowYAML(workflowPath, content string) []Diagnostic {
 	state := workflowScanState{
@@ -270,8 +272,8 @@ func (s *workflowScanState) startJobDefinition(line parsedYAMLLine) {
 
 	if line.rawVal != "" {
 		s.emit(line.lineNo, ruleWorkflowBlacksmithRunner,
-			fmt.Sprintf("workflow job %q must use block YAML mapping and declare runs-on: %q",
-				line.key, requiredBlacksmithRunner))
+			fmt.Sprintf("workflow job %q must use block YAML mapping and declare runs-on: %s",
+				line.key, allowedBlacksmithRunners))
 		s.curJobHasRunsOn = true
 	}
 }
@@ -337,7 +339,7 @@ func (s *workflowScanState) inspectStepAndActionKeys(line parsedYAMLLine) {
 func (s *workflowScanState) flushCurrentJob() {
 	if s.curJobName != "" && !s.curJobHasRunsOn {
 		s.emit(s.curJobLine, ruleWorkflowBlacksmithRunner,
-			fmt.Sprintf("workflow job %q must declare runs-on: %q", s.curJobName, requiredBlacksmithRunner))
+			fmt.Sprintf("workflow job %q must declare runs-on: %s", s.curJobName, allowedBlacksmithRunners))
 	}
 	s.curJobName = ""
 }
@@ -349,8 +351,7 @@ func (s *workflowScanState) finish() {
 	}
 	if !s.jobsDiagnosed && s.jobCount == 0 {
 		s.emit(1, ruleWorkflowBlacksmithRunner,
-			fmt.Sprintf("workflow must declare at least one job under jobs: with runs-on: %q",
-				requiredBlacksmithRunner))
+			"workflow must declare at least one job under jobs: with runs-on: "+allowedBlacksmithRunners)
 	}
 	if !s.hasPermissions {
 		s.emit(1, ruleWorkflowPermissions, "workflow must declare explicit GITHUB_TOKEN permissions")
@@ -707,11 +708,11 @@ func validateBlacksmithRunner(rawVal, unquotedVal string) string {
 		return "empty or multi-line runs-on: target in workflow"
 	}
 	if hasDisallowedYAMLNodeSyntax(rawVal) {
-		return fmt.Sprintf("flow collection, tag, or alias runs-on: %s is forbidden; use %q",
-			rawVal, requiredBlacksmithRunner)
+		return fmt.Sprintf("flow collection, tag, or alias runs-on: %s is forbidden; use %s",
+			rawVal, allowedBlacksmithRunners)
 	}
-	if unquotedVal != requiredBlacksmithRunner {
-		return fmt.Sprintf("workflow job runner %q must use %q", unquotedVal, requiredBlacksmithRunner)
+	if unquotedVal != blacksmithRunnerAMD64 && unquotedVal != blacksmithRunnerARM64 {
+		return fmt.Sprintf("workflow job runner %q must use %s", unquotedVal, allowedBlacksmithRunners)
 	}
 
 	return ""

@@ -144,6 +144,53 @@ jobs:
           SOURCE_DATE_EPOCH: "1700000000"
         run: go run ./cmd/cimetadata sbom-spdx
 
+  quality-arm64:
+    name: Race Tests & Static Build (arm64)
+    runs-on: blacksmith-4vcpu-ubuntu-2404-arm
+    timeout-minutes: 20
+    env:
+      GEOROUTE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Go 1.27.5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          check-latest: false
+          cache: false
+
+      - name: Restore colocated Go module cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/go/pkg/mod
+          key: go-mod-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum') }}
+
+      - name: Verify Go modules
+        run: go mod verify
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector and goleak
+        env:
+          BLACKSMITH_GOCACHEPROG_DISABLE_TEST_SHARING: "1"
+        run: go test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Enforce per-package coverage floors
+        run: go run ./cmd/repoquality -coverage-profile=coverage.out
+
+      - name: Build static Linux binary
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+          GOARCH: arm64
+        run: go build -trimpath -ldflags="-s -w -X main.version=ci" -o georoute-linux-arm64 ./cmd/georoute
+
   goreleaser-check:
     name: GoReleaser Configuration Check
     runs-on: blacksmith-4vcpu-ubuntu-2404

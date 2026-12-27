@@ -66,6 +66,9 @@ Branch protection on `github.com/ioplane/georoute` (`main`) enforces `requiresLi
 - `Lint, Policy, Vuln & Race Tests`
 - `GoReleaser Configuration Check`
 
+Both required checks run on x86_64. The additional `Race Tests & Static Build (arm64)` job runs `go vet`,
+race tests and coverage checks on a native Blacksmith ARM64 runner, then builds a static `linux/arm64` binary.
+
 On GitHub `pull_request` events, `ci.yml` passes `GEOROUTE_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}` to `cmd/repoquality`, allowing GitHub's synthetic `refs/pull/<N>/merge` integration checkout to be verified against `main` while enforcing single-parent linearity across every commit of the PR branch itself.
 
 Because `googleapis/release-please-action` uses the repository `GITHUB_TOKEN`, GitHub suppresses automatic `pull_request` workflow cascades on bot-pushed commits, and `first_time_contributors` fork/bot approval rules place bot-attributed `pull_request` runs into `ACTION_REQUIRED`.
