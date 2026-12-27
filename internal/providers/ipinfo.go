@@ -41,82 +41,41 @@ func FetchIPInfo(ctx context.Context, fetcher *Fetcher, cfg IPInfoConfig) (*Snap
 		ttl = ipinfoCacheTTL
 	}
 
-	path, cleanup, err := openIPInfoArtifact(ctx, fetcher, src, cfg.Token, ttl)
-	if err != nil {
-		return nil, redactProviderError(err, cfg.Token)
+	if cfg.Token == nil && src == DefaultIPInfoLiteURL {
+		return nil, fmt.Errorf("%w: ipinfo HTTP download requires --ipinfo-token-file", ErrConfig)
 	}
-	defer cleanup()
-
-	r, closeStream, err := OpenMaybeGzipFile(path)
-	if err != nil {
-		return nil, redactProviderError(err, cfg.Token)
+	spec := RequestSpec{
+		URLOrPath:         src,
+		Token:             cfg.Token,
+		BearerAuth:        cfg.Token != nil,
+		CacheKey:          "ipinfo",
+		CacheTTL:          ttl,
+		queryAuthFallback: cfg.Token != nil,
 	}
-	defer closeStream()
+	parse := func(r io.Reader) (*Snapshot, error) {
+		br := bufio.NewReader(r)
+		if isJSONLStream(src, br) {
+			return ParseIPInfoJSONL(br, cfg.TargetCountry)
+		}
 
-	br := bufio.NewReader(r)
-	var snap *Snapshot
-	if isJSONLStream(src, br) {
-		snap, err = ParseIPInfoJSONL(br, cfg.TargetCountry)
-	} else {
-		snap, err = ParseIPInfoCSV(br, cfg.TargetCountry)
+		return ParseIPInfoCSV(br, cfg.TargetCountry)
+	}
+	snap, err := fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, parse)
+	if spec.queryAuthFallback && isUnauthorizedDownloadErr(err) {
+		queryURL, queryErr := attachQueryToken(src, tokenQueryParam, cfg.Token)
+		if queryErr != nil {
+			return nil, queryErr
+		}
+		spec.URLOrPath = queryURL
+		spec.BearerAuth = false
+		spec.queryAuthFallback = false
+		snap, err = fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, parse)
 	}
 	if err != nil {
 		return nil, redactProviderError(err, cfg.Token)
 	}
 
 	return snap, nil
-}
-
-func openIPInfoArtifact(
-	ctx context.Context,
-	fetcher *Fetcher,
-	src string,
-	tok *ipintel.Token,
-	ttl time.Duration,
-) (string, func(), error) {
-	if !isHTTPURL(src) {
-		return fetcher.Open(ctx, RequestSpec{URLOrPath: src})
-	}
-	if tok == nil {
-		if src == DefaultIPInfoLiteURL {
-			return "", nil, fmt.Errorf("%w: ipinfo HTTP download requires --ipinfo-token-file", ErrConfig)
-		}
-
-		return fetcher.Open(ctx, RequestSpec{
-			URLOrPath: src,
-			CacheKey:  "ipinfo-custom.dat",
-			CacheTTL:  ttl,
-		})
-	}
-	cacheKey := "ipinfo-db.csv.gz"
-	if strings.Contains(strings.ToLower(src), ".json") {
-		cacheKey = "ipinfo-db.json.gz"
-	}
-
-	// Prefer Authorization: Bearer header (stripped across cross-host redirects to dl.ipinfo.io)
-	// so the token stays out of URLs; fall back to ?token= only if an origin requires query auth.
-	path, cleanup, err := fetcher.Open(ctx, RequestSpec{
-		URLOrPath:  src,
-		Token:      tok,
-		BearerAuth: true,
-		CacheKey:   cacheKey,
-		CacheTTL:   ttl,
-	})
-	if err == nil || !isUnauthorizedDownloadErr(err) {
-		return path, cleanup, err
-	}
-
-	queryURL, qErr := attachQueryToken(src, "token", tok)
-	if qErr != nil {
-		return "", nil, qErr
-	}
-
-	return fetcher.Open(ctx, RequestSpec{
-		URLOrPath: queryURL,
-		Token:     tok,
-		CacheKey:  cacheKey,
-		CacheTTL:  ttl,
-	})
 }
 
 func isJSONLStream(src string, br *bufio.Reader) bool {
@@ -135,22 +94,34 @@ func isJSONLStream(src string, br *bufio.Reader) bool {
 }
 
 func attachQueryToken(rawURL, param string, tok *ipintel.Token) (string, error) {
+	u, err := queryTokenURL(rawURL, param, tok)
+	if err != nil {
+		return "", err
+	}
+
+	return u.String(), nil
+}
+
+func queryTokenURL(rawURL, param string, tok *ipintel.Token) (*url.URL, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
-		return "", fmt.Errorf("%w: invalid provider URL", ErrConfig)
+		return nil, fmt.Errorf("%w: invalid provider URL", ErrConfig)
 	}
-	q := u.Query()
+	q, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return nil, fmt.Errorf("%w: malformed provider query", ErrConfig)
+	}
 	err = tok.WithSecret(func(secret string) error {
 		q.Set(param, secret)
 
 		return nil
 	})
 	if err != nil {
-		return "", fmt.Errorf("%w: token unavailable: %w", ErrConfig, err)
+		return nil, fmt.Errorf("%w: token unavailable: %w", ErrConfig, err)
 	}
 	u.RawQuery = q.Encode()
 
-	return u.String(), nil
+	return u, nil
 }
 
 type ipinfoColumnMap struct {
@@ -205,7 +176,7 @@ func ParseIPInfoCSV(r io.Reader, targetCountry string) (*Snapshot, error) {
 			return nil, fmt.Errorf("ipinfo row %d: %w", rows+1, err)
 		}
 	}
-	if rows == 0 {
+	if len(snap.Observations) == 0 && len(snap.ASNs) == 0 {
 		return nil, fmt.Errorf("%w: empty ipinfo CSV", ErrFormat)
 	}
 
@@ -326,7 +297,10 @@ func consumeIPInfoRow(
 		return err
 	}
 
-	rawCC := strings.ToUpper(strings.TrimSpace(colAt(rec, cols.countryCode)))
+	rawCC, err := parseOptionalCountry(colAt(rec, cols.countryCode))
+	if err != nil {
+		return err
+	}
 	asn, asnErr := ParseASNOptional(colAt(rec, cols.asn))
 	if asnErr != nil {
 		return asnErr
@@ -349,9 +323,6 @@ func consumeIPInfoRow(
 }
 
 func recordIPInfoASN(snap *Snapshot, asn uint32, meta ASNMeta) {
-	if !IsExternalCountryCode(meta.Country) {
-		meta.Country = ""
-	}
 	if asn != 0 {
 		snap.RecordASNInfo(asn, meta)
 	}

@@ -13,8 +13,10 @@ import (
 	"log/slog"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +31,7 @@ const (
 	MaxBodyBytes    = 32 << 20
 	limitErrorBody  = 4096
 	maxRedirects    = 5
+	schemeHTTPS     = "https"
 	feedURLTemplate = "https://stat.ripe.net/data/country-resource-list/data.json" +
 		"?resource=%s&v4_format=prefix&sourceapp=ioplane-georoute"
 )
@@ -44,7 +47,7 @@ var (
 	ErrInvalidResource = errors.New("invalid RIPE Stat resource")
 	// ErrCacheMissing reports an absent gzipped RIPE cache file.
 	ErrCacheMissing = errors.New("cache file does not exist")
-	// ErrCacheStale reports a cache file older than cache-max-age.
+	// ErrCacheStale reports a cache file older than the configured RIPE fallback age.
 	ErrCacheStale = errors.New("cache file exceeds max age")
 	// ErrCacheCorrupt reports an invalid, non-regular, or CRC-corrupted cache file.
 	ErrCacheCorrupt = errors.New("cache file invalid or corrupt")
@@ -90,12 +93,11 @@ func (s Source) String() string {
 
 // HTTPStatusError carries a typed HTTP status code for retry classification.
 type HTTPStatusError struct {
-	Body   string
 	Status int
 }
 
 func (e *HTTPStatusError) Error() string {
-	return fmt.Sprintf("%s: status=%d body=%s", ErrHTTP.Error(), e.Status, e.Body)
+	return fmt.Sprintf("%s: status=%d", ErrHTTP.Error(), e.Status)
 }
 
 func (e *HTTPStatusError) Unwrap() error {
@@ -119,19 +121,80 @@ type FetchOpts struct {
 	ReadOnly       bool
 }
 
+func validRequestHost(u *url.URL) bool {
+	host := u.Hostname()
+	if host == "" || strings.HasSuffix(u.Host, ":") {
+		return false
+	}
+	if strings.HasPrefix(u.Host, "[") {
+		addr, err := netip.ParseAddr(host)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return false
+		}
+	} else if strings.Contains(host, ":") {
+		return false
+	}
+	if u.Port() == "" {
+		return true
+	}
+	const decimal, portBits = 10, 16
+	port, err := strconv.ParseUint(u.Port(), decimal, portBits)
+
+	return err == nil && port != 0
+}
+
+func hasExtraUserinfoDelimiter(src string) bool {
+	_, authority, _ := strings.Cut(src, "://")
+	if end := strings.IndexAny(authority, "/?#"); end >= 0 {
+		authority = authority[:end]
+	}
+
+	return strings.Count(authority, "@") > 1
+}
+
+func requestIdentity(src string) (string, error) {
+	if hasExtraUserinfoDelimiter(src) {
+		return "", fmt.Errorf("%w: invalid request userinfo", ErrHTTP)
+	}
+	u, err := url.Parse(src)
+	if err != nil || (u.Scheme != schemeHTTPS && u.Scheme != "http") ||
+		strings.ContainsAny(src, " #") || !validRequestHost(u) {
+		return "", fmt.Errorf("%w: invalid request URL", ErrHTTP)
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid request query", ErrHTTP)
+	}
+	u.Host = strings.ToLower(u.Host)
+	if u.Scheme == schemeHTTPS {
+		u.Host = strings.TrimSuffix(u.Host, ":443")
+	} else {
+		u.Host = strings.TrimSuffix(u.Host, ":80")
+	}
+	if u.Path == "" {
+		u.Path = "/"
+	}
+	u.RawQuery = query.Encode()
+	u.ForceQuery = false
+
+	// Include userinfo and all query values without storing credentials on disk.
+	return fsio.HashSHA256Hex(u.String()), nil
+}
+
 // FetchWithCache executes FetchWithRetry and falls back to CachePath on
 // transient failures (network errors, 5xx, 408, 429).
 func FetchWithCache(ctx context.Context, opts FetchOpts) (*Response, Source, time.Duration, error) {
+	identity, err := requestIdentity(opts.URL)
+	if err != nil {
+		return nil, 0, 0, err
+	}
 	resp, err := FetchWithRetry(ctx, opts.URL, opts.UserAgent, opts.RetryAttempts, opts.RetryBaseDelay, opts.HTTPTimeout)
-	if err == nil {
-		if opts.CachePath != "" && !opts.ReadOnly {
-			if writeErr := WriteCached(opts.CachePath, resp); writeErr != nil {
-				slog.Warn("cache write failed",
-					slog.String("cache_file", opts.CachePath),
-					slog.String("err", writeErr.Error()))
-			}
+	if err == nil && opts.CachePath != "" && !opts.ReadOnly {
+		if writeErr := writeCached(opts.CachePath, resp, identity); writeErr != nil {
+			return nil, 0, 0, fmt.Errorf("write RIPE cache: %w", writeErr)
 		}
-
+	}
+	if err == nil {
 		return resp, SourceFresh, 0, nil
 	}
 
@@ -139,12 +202,11 @@ func FetchWithCache(ctx context.Context, opts FetchOpts) (*Response, Source, tim
 		return nil, 0, 0, err
 	}
 
-	cached, age, cacheErr := ReadCached(opts.CachePath, opts.CacheMaxAge)
+	cached, age, cacheErr := readCached(opts.CachePath, opts.CacheMaxAge, identity)
 	if cacheErr != nil {
 		return nil, 0, 0, fmt.Errorf("fetch failed and cache unusable: fetch=%w cache=%w", err, cacheErr)
 	}
 	slog.Warn("falling back to cached RIPE feed",
-		slog.String("cache_file", opts.CachePath),
 		slog.Duration("age", age),
 		slog.String("fetch_err", err.Error()))
 
@@ -155,7 +217,7 @@ func FetchWithCache(ctx context.Context, opts FetchOpts) (*Response, Source, tim
 // aborting immediately on permanent 4xx client errors.
 func FetchWithRetry(
 	ctx context.Context,
-	url, userAgent string,
+	src, userAgent string,
 	attempts int,
 	baseDelay, httpTimeout time.Duration,
 ) (*Response, error) {
@@ -180,7 +242,7 @@ func FetchWithRetry(
 			case <-timer.C:
 			}
 		}
-		resp, err := Fetch(ctx, url, userAgent, httpTimeout)
+		resp, err := Fetch(ctx, src, userAgent, httpTimeout)
 		if err == nil {
 			return resp, nil
 		}
@@ -194,7 +256,10 @@ func FetchWithRetry(
 }
 
 // Fetch executes one bounded HTTPS GET against url and validates the RIPE payload.
-func Fetch(ctx context.Context, url, userAgent string, timeout time.Duration) (*Response, error) {
+func Fetch(ctx context.Context, src, userAgent string, timeout time.Duration) (*Response, error) {
+	if hasExtraUserinfoDelimiter(src) {
+		return nil, fmt.Errorf("%w: invalid request userinfo", ErrHTTP)
+	}
 	if userAgent == "" {
 		userAgent = "georoute (+https://github.com/ioplane/georoute)"
 	}
@@ -204,41 +269,39 @@ func Fetch(ctx context.Context, url, userAgent string, timeout time.Duration) (*
 			if len(via) >= maxRedirects {
 				return fmt.Errorf("%w: exceeded %d redirects", ErrHTTP, maxRedirects)
 			}
-			if len(via) > 0 && via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+			if len(via) > 0 && via[0].URL.Scheme == schemeHTTPS && req.URL.Scheme != schemeHTTPS {
 				return fmt.Errorf("%w: refused HTTPS to %s downgrade redirect", ErrHTTP, req.URL.Scheme)
 			}
+
+			req.Header.Del("Referer")
 
 			return nil
 		},
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
 	if err != nil {
-		return nil, fmt.Errorf("new request: %w", err)
+		return nil, fmt.Errorf("%w: invalid request URL", ErrHTTP)
 	}
 	req.Header.Set("User-Agent", userAgent)
 
 	resp, err := client.Do(req) //nolint:bodyclose // drainAndClose closes resp.Body.
 	if err != nil {
-		return nil, fmt.Errorf("http do: %w", err)
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("%w: %w", ErrHTTP, ctx.Err())
+		}
+
+		return nil, fmt.Errorf("%w: request failed", ErrHTTP)
 	}
 	defer drainAndClose(resp.Body)
 
 	if resp.StatusCode != http.StatusOK {
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, limitErrorBody))
-		if readErr != nil {
-			body = nil
-		}
-
-		return nil, &HTTPStatusError{
-			Status: resp.StatusCode,
-			Body:   strings.TrimSpace(string(body)),
-		}
+		return nil, &HTTPStatusError{Status: resp.StatusCode}
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read response: %w", err)
+		return nil, fmt.Errorf("%w: read response", ErrHTTP)
 	}
 	if int64(len(raw)) > MaxBodyBytes {
 		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrHTTP, MaxBodyBytes)
@@ -246,7 +309,7 @@ func Fetch(ctx context.Context, url, userAgent string, timeout time.Duration) (*
 
 	var parsed Response
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("decode: %w", err)
+		return nil, fmt.Errorf("%w: malformed JSON response", ErrHTTP)
 	}
 	if err := ValidateResponse(&parsed); err != nil {
 		return nil, err
@@ -261,7 +324,7 @@ func ValidateResponse(resp *Response) error {
 		return fmt.Errorf("%w: nil response", ErrBadStatus)
 	}
 	if resp.Status != "ok" {
-		return fmt.Errorf("%w: %s", ErrBadStatus, resp.Status)
+		return ErrBadStatus
 	}
 	if len(resp.Data.Resources.IPv4) == 0 && len(resp.Data.Resources.IPv6) == 0 {
 		return ErrEmptyFeed
@@ -292,11 +355,11 @@ func validateSingleResource(raw string, wantV4 bool) error {
 	if strings.Contains(s, "-") {
 		ps := cover.ParseRange(s)
 		if len(ps) == 0 || ps[0].Addr().Is4() != wantV4 {
-			return fmt.Errorf("%w: RIPE resource %q", ErrInvalidResource, raw)
+			return ErrInvalidResource
 		}
 		for _, p := range ps {
 			if p.Bits() == 0 {
-				return fmt.Errorf("%w: default route in RIPE range %q", cover.ErrInvalidPrefix, raw)
+				return fmt.Errorf("%w: default route in RIPE range", cover.ErrInvalidPrefix)
 			}
 		}
 
@@ -304,10 +367,10 @@ func validateSingleResource(raw string, wantV4 bool) error {
 	}
 	p, err := netip.ParsePrefix(s)
 	if err != nil || p != p.Masked() || p.Addr().Is4In6() || p.Addr().Is4() != wantV4 {
-		return fmt.Errorf("%w: RIPE resource %q", ErrInvalidResource, raw)
+		return ErrInvalidResource
 	}
 	if p.Bits() == 0 {
-		return fmt.Errorf("%w: default route %q is forbidden", cover.ErrInvalidPrefix, raw)
+		return fmt.Errorf("%w: default route is forbidden", cover.ErrInvalidPrefix)
 	}
 
 	return nil
@@ -328,7 +391,7 @@ func ParsePrefixes(raw []string) []netip.Prefix {
 		}
 		prefix, err := netip.ParsePrefix(clean)
 		if err != nil || prefix.Addr().Is4In6() {
-			slog.Warn("skipping bad prefix", slog.String("prefix", clean))
+			slog.Warn("skipping bad prefix")
 
 			continue
 		}
@@ -338,8 +401,21 @@ func ParsePrefixes(raw []string) []netip.Prefix {
 	return out
 }
 
+func validCachePath(path string) bool {
+	u, err := url.Parse(path)
+
+	return err == nil && u.Scheme == "" && u.Host == "" && !strings.ContainsAny(path, "?#")
+}
+
 // WriteCached validates and atomically writes resp to a gzipped JSON file at path.
 func WriteCached(path string, resp *Response) error {
+	return writeCached(path, resp, "")
+}
+
+func writeCached(path string, resp *Response, identity string) error {
+	if !validCachePath(path) {
+		return fmt.Errorf("%w: invalid cache path", ErrCacheCorrupt)
+	}
 	if err := ValidateResponse(resp); err != nil {
 		return fmt.Errorf("refuse caching invalid RIPE payload: %w", err)
 	}
@@ -359,6 +435,7 @@ func WriteCached(path string, resp *Response) error {
 	}
 
 	gz := gzip.NewWriter(tmp)
+	gz.Comment = identity
 	if err := json.NewEncoder(gz).Encode(resp); err != nil {
 		return cleanup(fmt.Errorf("encode cache: %w", err))
 	}
@@ -383,6 +460,13 @@ func WriteCached(path string, resp *Response) error {
 
 // ReadCached loads, decompresses, CRC-verifies, and validates a cached RIPE response.
 func ReadCached(path string, maxAge time.Duration) (*Response, time.Duration, error) {
+	return readCached(path, maxAge, "")
+}
+
+func readCached(path string, maxAge time.Duration, identity string) (*Response, time.Duration, error) {
+	if !validCachePath(path) {
+		return nil, 0, fmt.Errorf("%w: invalid cache path", ErrCacheCorrupt)
+	}
 	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -408,7 +492,7 @@ func ReadCached(path string, maxAge time.Duration) (*Response, time.Duration, er
 		return nil, age, fmt.Errorf("%w: %s age=%s max=%s", ErrCacheStale, path, age, maxAge)
 	}
 
-	raw, err := readBoundedGzip(f, path)
+	raw, err := readBoundedGzip(f, path, identity)
 	if err != nil {
 		return nil, age, err
 	}
@@ -424,10 +508,15 @@ func ReadCached(path string, maxAge time.Duration) (*Response, time.Duration, er
 	return &resp, age, nil
 }
 
-func readBoundedGzip(r io.Reader, path string) ([]byte, error) {
+func readBoundedGzip(r io.Reader, path, identity string) ([]byte, error) {
 	gz, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("gzip header %s: %w", path, err)
+	}
+	if identity != "" && gz.Comment != identity {
+		fsio.CloseQuietly(gz)
+
+		return nil, fmt.Errorf("%w: request identity mismatch", ErrCacheCorrupt)
 	}
 	raw, readErr := io.ReadAll(io.LimitReader(gz, MaxBodyBytes+1))
 	closeErr := gz.Close()

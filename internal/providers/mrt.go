@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/netip"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -80,28 +79,23 @@ func FetchMRT(ctx context.Context, fetcher *Fetcher, cfg MRTConfig) (*Snapshot, 
 	}
 
 	snap := NewSnapshot()
-	for idx, rawSrc := range sources {
+	for _, rawSrc := range sources {
 		src := strings.TrimSpace(rawSrc)
 		if src == "" {
 			continue
 		}
-		path, cleanupFile, err := fetcher.Open(ctx, RequestSpec{
-			URLOrPath: src,
-			CacheKey:  fmt.Sprintf("mrt-rib-%d-%s", idx, filepath.Base(src)),
-			CacheTTL:  ttl,
-		})
-		if err != nil {
-			return nil, err
-		}
-		r, closeStream, openErr := openMRTDecompressed(path)
-		if openErr != nil {
-			cleanupFile()
+		spec := RequestSpec{URLOrPath: src, CacheKey: "mrt", CacheTTL: ttl}
+		sub, parseErr := fetchParsed(ctx, fetcher, spec, openMRTDecompressed, func(r io.Reader) (*Snapshot, error) {
+			rib, err := ParseMRTTableDumpV2(r, cfg.TargetCountry, cfg.TargetASNs)
+			if err != nil {
+				return nil, err
+			}
+			if len(rib.DFZRoutes) == 0 {
+				return nil, fmt.Errorf("%w: MRT contains no usable routes", ErrFormat)
+			}
 
-			return nil, openErr
-		}
-		sub, parseErr := ParseMRTTableDumpV2(r, cfg.TargetCountry, cfg.TargetASNs)
-		closeStream()
-		cleanupFile()
+			return rib, nil
+		})
 		if parseErr != nil {
 			return nil, parseErr
 		}
@@ -142,19 +136,21 @@ func DiscoverBGPKITRIBs(
 	q.Set("data_type", "rib")
 	u.RawQuery = q.Encode()
 
-	path, cleanup, err := fetcher.Open(ctx, RequestSpec{URLOrPath: u.String()})
+	var sources []string
+	spec := RequestSpec{URLOrPath: u.String()}
+	spec.Validate = func(r *io.SectionReader) error {
+		var parseErr error
+		sources, parseErr = decodeBGPKITResponse(r, cleanCollectors)
+
+		return parseErr
+	}
+	_, cleanup, err := fetcher.Open(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
-	defer cleanup()
+	cleanup()
 
-	rawFile, err := OpenReadNoFollow(path)
-	if err != nil {
-		return nil, err
-	}
-	defer closeQuietly(rawFile)
-
-	return decodeBGPKITResponse(rawFile, cleanCollectors)
+	return sources, nil
 }
 
 func decodeBGPKITResponse(r io.Reader, wantCollectors []string) ([]string, error) {
@@ -199,37 +195,26 @@ func decodeBGPKITResponse(r io.Reader, wantCollectors []string) ([]string, error
 	return out, nil
 }
 
-func openMRTDecompressed(path string) (io.Reader, func(), error) {
-	f, err := OpenReadNoFollow(path)
-	if err != nil {
-		return nil, nil, err
-	}
+func openMRTDecompressed(f *io.SectionReader) (io.Reader, func(), error) {
 	br := bufio.NewReaderSize(f, 64*1024)
 	magic, peekErr := br.Peek(2)
 	if peekErr == nil && len(magic) == 2 {
 		if magic[0] == gzipMagic0 && magic[1] == gzipMagic1 {
 			gz, gzErr := gzip.NewReader(br)
 			if gzErr != nil {
-				closeQuietly(f)
-
 				return nil, nil, fmt.Errorf("%w: mrt gzip header: %w", ErrFormat, gzErr)
 			}
 
-			return &boundedReadVerifier{r: gz, limit: maxMRTDecompressedBytes}, func() {
-				closeQuietly(gz)
-				closeQuietly(f)
-			}, nil
+			return &boundedReadVerifier{r: gz, limit: maxMRTDecompressedBytes}, func() { closeQuietly(gz) }, nil
 		}
 		if magic[0] == bzip2Magic0 && magic[1] == bzip2Magic1 {
 			bz := bzip2.NewReader(br)
 
-			return &boundedReadVerifier{r: bz, limit: maxMRTDecompressedBytes}, func() {
-				closeQuietly(f)
-			}, nil
+			return &boundedReadVerifier{r: bz, limit: maxMRTDecompressedBytes}, func() {}, nil
 		}
 	}
 
-	return &boundedReadVerifier{r: br, limit: maxMRTDecompressedBytes}, func() { closeQuietly(f) }, nil
+	return &boundedReadVerifier{r: br, limit: maxMRTDecompressedBytes}, func() {}, nil
 }
 
 // ParseMRTTableDumpV2 streams an RFC 6396 TABLE_DUMP_V2 RIB dump, collecting all
@@ -242,7 +227,10 @@ func ParseMRTTableDumpV2(
 ) (*Snapshot, error) {
 	snap := NewSnapshot()
 	cc := strings.ToUpper(strings.TrimSpace(targetCountry))
-	var hdr [mrtHeaderLen]byte
+	var (
+		hdr       [mrtHeaderLen]byte
+		peerCount uint16
+	)
 	records := 0
 	buf := make([]byte, 64*1024)
 
@@ -264,14 +252,20 @@ func ParseMRTTableDumpV2(
 			buf = make([]byte, bodyLen)
 		}
 		body := buf[:bodyLen]
-		if _, err := io.ReadFull(r, body); err != nil {
+		if _, err = io.ReadFull(r, body); err != nil {
 			return nil, fmt.Errorf("%w: truncated MRT body at record %d: %w", ErrFormat, records, err)
 		}
 		records++
 		if recType != mrtTypeTableDumpV2 {
 			continue
 		}
-		if err := consumeTableDumpV2Record(subType, body, cc, targetASNs, snap); err != nil {
+		switch subType {
+		case mrtSubPeerIndexTable:
+			peerCount, err = validatePeerIndexTable(body)
+		case mrtSubRIBIPv4Unicast, mrtSubRIBIPv6Unicast:
+			err = parseMRTRIBUnicast(body, subType == mrtSubRIBIPv4Unicast, peerCount, cc, targetASNs, snap)
+		}
+		if err != nil {
 			return nil, fmt.Errorf("MRT record %d: %w", records, err)
 		}
 	}
@@ -282,45 +276,56 @@ func ParseMRTTableDumpV2(
 	return snap, nil
 }
 
-func consumeTableDumpV2Record(
-	subType uint16,
-	body []byte,
-	targetCC string,
-	targetASNs map[uint32]provenance.ProviderType,
-	snap *Snapshot,
-) error {
-	switch subType {
-	case mrtSubPeerIndexTable:
-		return validatePeerIndexTable(body)
-	case mrtSubRIBIPv4Unicast:
-		return parseMRTRIBUnicast(body, true, targetCC, targetASNs, snap)
-	case mrtSubRIBIPv6Unicast:
-		return parseMRTRIBUnicast(body, false, targetCC, targetASNs, snap)
-	default:
-		return nil
-	}
-}
-
-func validatePeerIndexTable(body []byte) error {
+func validatePeerIndexTable(body []byte) (uint16, error) {
 	// Collector BGP ID (4) + View Name Length (2) + View Name + Peer Count (2).
 	if len(body) < minPeerIndexTableBytes {
-		return fmt.Errorf("%w: truncated PEER_INDEX_TABLE", ErrFormat)
+		return 0, fmt.Errorf("%w: truncated PEER_INDEX_TABLE", ErrFormat)
 	}
 	viewLen := int(binary.BigEndian.Uint16(body[4:6]))
-	if 6+viewLen+2 > len(body) {
-		return fmt.Errorf("%w: invalid PEER_INDEX_TABLE view length", ErrFormat)
+	if minPeerIndexTableBytes+viewLen > len(body) {
+		return 0, fmt.Errorf("%w: invalid PEER_INDEX_TABLE view length", ErrFormat)
 	}
 
-	return nil
+	const (
+		ipv6Peer  = 1
+		as4Peer   = 2
+		ipv6Extra = 16 - 4
+		as4Extra  = 4 - 2
+		minEntry  = 1 + 4 + 4 + 2 // Type, BGP ID, IPv4 address, 16-bit ASN.
+	)
+	offset := minPeerIndexTableBytes + viewLen
+	count := binary.BigEndian.Uint16(body[offset-2 : offset])
+	for range count {
+		if len(body)-offset < minEntry || body[offset]&^byte(ipv6Peer|as4Peer) != 0 {
+			return 0, fmt.Errorf("%w: invalid PEER_INDEX_TABLE peer", ErrFormat)
+		}
+		kind := body[offset]
+		offset += minEntry
+		if kind&ipv6Peer != 0 {
+			offset += ipv6Extra
+		}
+		if kind&as4Peer != 0 {
+			offset += as4Extra
+		}
+	}
+	if offset != len(body) {
+		return 0, fmt.Errorf("%w: PEER_INDEX_TABLE length mismatch", ErrFormat)
+	}
+
+	return count, nil
 }
 
 func parseMRTRIBUnicast(
 	body []byte,
 	is4 bool,
+	peerCount uint16,
 	targetCC string,
 	targetASNs map[uint32]provenance.ProviderType,
 	snap *Snapshot,
 ) error {
+	if peerCount == 0 {
+		return fmt.Errorf("%w: RIB requires a nonempty PEER_INDEX_TABLE", ErrFormat)
+	}
 	// Sequence (4) + PrefixLen (1) + Prefix (0..16) + EntryCount (2).
 	if len(body) < minRIBHeaderBytes {
 		return fmt.Errorf("%w: truncated RIB entry header", ErrFormat)
@@ -343,7 +348,8 @@ func parseMRTRIBUnicast(
 	}
 	entryCount := int(binary.BigEndian.Uint16(body[5+octets : 7+octets]))
 	rest := body[7+octets:]
-	return extractRIBOrigins(rest, entryCount, p, targetCC, targetASNs, snap)
+
+	return extractRIBOrigins(rest, entryCount, peerCount, p, targetCC, targetASNs, snap)
 }
 
 func decodeNLRIPrefix(packed []byte, pBits int, is4 bool) (netip.Prefix, bool) {
@@ -368,6 +374,7 @@ func decodeNLRIPrefix(packed []byte, pBits int, is4 bool) (netip.Prefix, bool) {
 func extractRIBOrigins(
 	rest []byte,
 	entryCount int,
+	peerCount uint16,
 	prefix netip.Prefix,
 	targetCC string,
 	targetASNs map[uint32]provenance.ProviderType,
@@ -378,6 +385,9 @@ func extractRIBOrigins(
 	for range entryCount {
 		if offset+ribEntryFixedHdrLen > len(rest) {
 			return fmt.Errorf("%w: truncated RIB path entry", ErrFormat)
+		}
+		if binary.BigEndian.Uint16(rest[offset:]) >= peerCount {
+			return fmt.Errorf("%w: RIB peer index out of bounds", ErrFormat)
 		}
 		attrLen := int(binary.BigEndian.Uint16(rest[offset+6 : offset+8]))
 		offset += ribEntryFixedHdrLen

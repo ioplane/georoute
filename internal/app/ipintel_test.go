@@ -554,14 +554,10 @@ func TestIPInfoExplicitASNBeforeBGPTools(t *testing.T) {
 	f.Multi.GoBGPPolicyFilter = "202"
 	f.BGPToolsAgent = "test test@example.org"
 	f.BGPToolsCache = t.TempDir()
-	for name, body := range map[string]string{
+	seedBGPFiles(t, f.BGPToolsCache, map[string]string{
 		"asns.csv":    "asn,name,class\nAS64496,Example Hosting,Hosting\n",
 		"table.jsonl": `{"CIDR":"192.0.2.0/24","ASN":64496}`,
-	} {
-		if err := os.WriteFile(filepath.Join(f.BGPToolsCache, name), []byte(body), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 	if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
 		t.Fatal(err)
 	}

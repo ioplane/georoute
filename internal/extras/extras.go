@@ -145,6 +145,12 @@ func ReadCanonicalCIDRs(path string) ([]netip.Prefix, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", path, err)
 	}
+
+	return ParseCanonicalCIDRs(data, path)
+}
+
+// ParseCanonicalCIDRs parses bounded mixed-family CIDR data from source.
+func ParseCanonicalCIDRs(data []byte, source string) ([]netip.Prefix, error) {
 	var out []netip.Prefix
 	for i, line := range strings.Split(string(data), "\n") {
 		if i == 0 {
@@ -157,7 +163,7 @@ func ReadCanonicalCIDRs(path string) ([]netip.Prefix, error) {
 		}
 		p, parseErr := netip.ParsePrefix(s)
 		if parseErr != nil || p != p.Masked() || p.Addr().Is4In6() {
-			return nil, fmt.Errorf("%w: %s:%d: invalid CIDR %q", ErrInvalidPrefix, path, i+1, s)
+			return nil, fmt.Errorf("%w: %s:%d: invalid CIDR %q", ErrInvalidPrefix, source, i+1, s)
 		}
 		out = append(out, p)
 	}

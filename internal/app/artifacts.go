@@ -19,6 +19,7 @@ import (
 	"github.com/ioplane/georoute/internal/fsio"
 	"github.com/ioplane/georoute/internal/gobgp"
 	"github.com/ioplane/georoute/internal/manifest"
+	"github.com/ioplane/georoute/internal/providers"
 	"github.com/ioplane/georoute/internal/ripe"
 )
 
@@ -156,23 +157,16 @@ func (f *Flags) artifactPaths(feed, signed *os.Root) ([]artifactPath, error) {
 		{nil, "extras-v6-file", f.ExtrasV6File},
 		{nil, "gobgp-exclude-file", f.GoBGPExcludeFile},
 	}
-	if f.BGPToolsCache != "" {
-		for _, name := range []string{"asns.csv", "table.jsonl"} {
-			others = append(others, artifactFile{nil, "bgptools-cache-dir", filepath.Join(f.BGPToolsCache, name)})
-		}
-	}
 	seen, err := resolveArtifacts(make([]artifactPath, 0, len(outputs)+len(others)), outputs)
 	if err != nil {
 		return nil, err
 	}
-	if err = checkCacheDir("sources-cache-dir", f.Multi.SourcesCacheDir, seen); err != nil {
-		return nil, err
-	}
-	if err = checkCacheDir("bgptools-cache-dir", f.BGPToolsCache, seen); err != nil {
+	paths, err := resolveArtifacts(seen, others)
+	if err != nil {
 		return nil, err
 	}
 
-	return resolveArtifacts(seen, others)
+	return f.reserveCachePaths(paths, len(seen))
 }
 
 func resolveArtifacts(seen []artifactPath, files []artifactFile) ([]artifactPath, error) {
@@ -204,9 +198,9 @@ type artifactPath struct {
 }
 
 func (a artifactFile) resolve() (artifactPath, error) {
-	canonical, err := canonicalPath(a.path)
+	canonical, err := fsio.CanonicalPath(a.path)
 	if err != nil {
-		return artifactPath{}, err
+		return artifactPath{}, fmt.Errorf("canonicalize path: %w", err)
 	}
 	parent, base, err := fsio.SplitParent(a.path)
 	if err != nil {
@@ -254,36 +248,55 @@ func (a artifactPath) conflicts(b artifactPath) bool {
 		strings.ContainsFunc(b.base, nonASCII)
 }
 
-func checkCacheDir(flagName, dir string, paths []artifactPath) error {
-	if dir == "" {
-		return nil
-	}
-	if err := excludeCache(flagName, dir, paths); err != nil {
-		return err
-	}
-	// Provider downloads and bgp.tools also construct paths with Clean or Join.
-	if cleaned := filepath.Clean(dir); cleaned != dir {
-		return excludeCache(flagName, cleaned, paths)
+func (f *Flags) reserveCachePaths(paths []artifactPath, outputs int) ([]artifactPath, error) {
+	var previous string
+	for _, cache := range []struct {
+		flag, path string
+		names      []string
+	}{
+		{"bgptools-cache-dir", f.BGPToolsCache, []string{providers.CacheLockName, "asns.csv", "table.jsonl"}},
+		{"sources-cache-dir", f.Multi.SourcesCacheDir, []string{providers.CacheLockName}},
+	} {
+		if cache.path == "" {
+			continue
+		}
+		dir, err := providers.ResolveCacheDir(cache.path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: resolve --%s: %w", ErrInvalidStartup, cache.flag, err)
+		}
+		if dir == previous {
+			continue
+		}
+		previous = dir
+		if err = excludeCache(cache.flag, dir, paths, outputs); err != nil {
+			return nil, err
+		}
+		reserved := make([]artifactFile, 0, len(cache.names))
+		for _, name := range cache.names {
+			reserved = append(reserved, artifactFile{nil, cache.flag, filepath.Join(dir, name)})
+		}
+		paths, err = resolveArtifacts(paths, reserved)
+		if err != nil {
+			return nil, err
+		}
 	}
 
-	return nil
+	return paths, nil
 }
 
-func excludeCache(flagName, dir string, paths []artifactPath) error {
-	cache, err := canonicalPath(dir)
-	if err != nil {
-		return fmt.Errorf("%w: resolve --%s: %w", ErrInvalidStartup, flagName, err)
-	}
-	info, err := statOptional(os.Stat, dir)
+func excludeCache(flagName, cache string, paths []artifactPath, outputs int) error {
+	info, err := statOptional(os.Stat, cache)
 	if err != nil {
 		return fmt.Errorf("%w: inspect --%s: %w", ErrInvalidStartup, flagName, err)
 	}
-	for _, path := range paths {
+	for i, path := range paths {
 		inside, checkErr := path.inCache(cache, info)
 		if checkErr != nil {
 			return fmt.Errorf("%w: inspect --%s: %w", ErrInvalidStartup, path.flag, checkErr)
 		}
-		if inside {
+		ext := filepath.Ext(path.canonical)
+		if inside && (i < outputs || path.canonical == cache ||
+			strings.EqualFold(ext, ".blob") || strings.EqualFold(ext, ".ref")) {
 			return fmt.Errorf("%w: --%s overlaps --%s", ErrInvalidStartup, path.flag, flagName)
 		}
 	}
@@ -313,43 +326,6 @@ func (a artifactPath) inCache(cache string, info os.FileInfo) (bool, error) {
 			return false, nil
 		}
 	}
-}
-
-func canonicalPath(path string) (string, error) {
-	if !filepath.IsAbs(path) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", fmt.Errorf("get working directory: %w", err)
-		}
-		// Preserve ".." until EvalSymlinks resolves links in both PWD and path.
-		path = wd + string(filepath.Separator) + path
-	}
-	// Lstat distinguishes dangling links from missing files.
-	var suffix string
-	for {
-		_, err := os.Lstat(path)
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			return "", fmt.Errorf("inspect path: %w", err)
-		}
-		dir, base := filepath.Split(path)
-		if base == ".." {
-			return "", fmt.Errorf("cannot resolve .. through a missing directory: %w", err)
-		}
-		suffix = filepath.Join(base, suffix)
-		path = strings.TrimRight(dir, string(filepath.Separator))
-		if path == "" {
-			path = string(filepath.Separator)
-		}
-	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", fmt.Errorf("resolve symlinks: %w", err)
-	}
-
-	return filepath.Join(resolved, suffix), nil
 }
 
 // LoadKey loads and parses the 32-byte hex HMAC-SHA-256 manifest key from KeyFile or GEOROUTE_MANIFEST_KEY_HEX.

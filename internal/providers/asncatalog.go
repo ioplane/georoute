@@ -20,9 +20,7 @@ const (
 	catalogCacheTTL = 24 * time.Hour
 	catalogMaxBytes = 64 << 20
 	catMinCols      = 2
-	catCol3         = 3
 	catCol4         = 4
-	catCol5         = 5
 	isoAlpha2Len    = 2
 )
 
@@ -37,23 +35,8 @@ func FetchVRPTable(
 	if ttl <= 0 {
 		ttl = vrpCacheTTL
 	}
-	path, cleanupFile, err := fetcher.Open(ctx, RequestSpec{
-		URLOrPath: urlOrPath,
-		CacheKey:  "rpki-vrps.json",
-		CacheTTL:  ttl,
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer cleanupFile()
-
-	r, closeStream, err := OpenMaybeGzipFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer closeStream()
-
-	table, err := provenance.ParseVRPJSON(r)
+	spec := RequestSpec{URLOrPath: urlOrPath, CacheKey: "rpki-vrps", CacheTTL: ttl}
+	table, err := fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, provenance.ParseVRPJSON)
 	if err != nil {
 		return nil, fmt.Errorf("parse RPKI VRPs: %w", err)
 	}
@@ -73,27 +56,13 @@ func FetchASNCatalog(
 	if ttl <= 0 {
 		ttl = catalogCacheTTL
 	}
-	path, cleanupFile, err := fetcher.Open(ctx, RequestSpec{
-		URLOrPath: urlOrPath,
-		CacheKey:  "asn-catalog.dat",
-		CacheTTL:  ttl,
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer cleanupFile()
-
-	r, closeStream, err := OpenMaybeGzipFile(path)
-	if err != nil {
-		return nil, err
-	}
-	defer closeStream()
-
-	if strings.HasSuffix(strings.ToLower(strings.TrimSuffix(urlOrPath, ".gz")), ".json") {
-		return ParseASNCatalogJSON(r)
+	spec := RequestSpec{URLOrPath: urlOrPath, CacheKey: "asn-catalog", CacheTTL: ttl}
+	parse := ParseASNCatalogCSV
+	if strings.HasSuffix(strings.TrimSuffix(strings.ToLower(stripQuery(urlOrPath)), ".gz"), ".json") {
+		parse = ParseASNCatalogJSON
 	}
 
-	return ParseASNCatalogCSV(r)
+	return fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, parse)
 }
 
 // ParseASNCatalogJSON parses a JSON array of {"asn", "country", "provider_type", "org", "domain"}.
@@ -125,14 +94,14 @@ func ParseASNCatalogJSON(r io.Reader) (*Snapshot, error) {
 		if asnErr != nil {
 			return nil, fmt.Errorf("ASN catalog JSON item %d: %w", idx, asnErr)
 		}
+		cc, countryErr := parseOptionalCountry(item.Country)
+		if countryErr != nil {
+			return nil, fmt.Errorf("ASN catalog JSON item %d: %w", idx, countryErr)
+		}
 		if asn == 0 {
 			continue
 		}
 		pt := resolveCatalogProvider(item.ProviderType, item.Org, item.Domain)
-		cc := strings.ToUpper(strings.TrimSpace(item.Country))
-		if !IsExternalCountryCode(cc) {
-			cc = ""
-		}
 		snap.RecordASNInfo(asn, ASNMeta{
 			Country:  cc,
 			Org:      strings.TrimSpace(item.Org),
@@ -197,9 +166,9 @@ func resolveCatalogProvider(explicit, org, domain string) provenance.ProviderTyp
 type catalogCSVHeaderMode uint8
 
 const (
-	catalogHeaderUnknown catalogCSVHeaderMode = iota
+	catalogHeaderNoCountry catalogCSVHeaderMode = iota
 	catalogHeaderWithCountry
-	catalogHeaderNoCountry
+	catalogInferredCountry
 )
 
 // ParseASNCatalogCSV parses CSV ASN catalogs (asn,country,provider_type,org,domain
@@ -207,10 +176,9 @@ const (
 func ParseASNCatalogCSV(r io.Reader) (*Snapshot, error) {
 	cr := NewStreamingCSVReader(r)
 	snap := NewSnapshot()
-	first := true
-	headerMode := catalogHeaderUnknown
+	var headerMode catalogCSVHeaderMode
+	cr.FieldsPerRecord = 0
 	lineNo := 0
-	validRows := 0
 	for {
 		rec, err := cr.Read()
 		if errors.Is(err, io.EOF) {
@@ -220,29 +188,29 @@ func ParseASNCatalogCSV(r io.Reader) (*Snapshot, error) {
 		if err != nil {
 			return nil, fmt.Errorf("%w: ASN catalog CSV row %d: %w", ErrFormat, lineNo, err)
 		}
-		if first {
-			first = false
-			if mode, isHeader := detectCatalogHeaderMode(rec); isHeader {
-				headerMode = mode
-				cr.FieldsPerRecord = len(rec)
-
-				continue
-			}
-		}
 		if len(rec) < catMinCols {
 			return nil, fmt.Errorf("%w: ASN catalog CSV row %d has %d columns", ErrFormat, lineNo, len(rec))
+		}
+		if lineNo == 1 {
+			var isHeader bool
+			headerMode, isHeader = detectCatalogHeaderMode(rec)
+			if isHeader {
+				continue
+			}
 		}
 		asn, asnErr := ParseASNCatalogOptional(rec[0])
 		if asnErr != nil {
 			return nil, fmt.Errorf("ASN catalog CSV row %d: %w", lineNo, asnErr)
 		}
-		if asn == 0 {
-			continue
+		meta, metaErr := parseCatalogCSVColumns(rec, headerMode)
+		if metaErr != nil {
+			return nil, fmt.Errorf("ASN catalog CSV row %d: %w", lineNo, metaErr)
 		}
-		validRows++
-		snap.RecordASNInfo(asn, parseCatalogCSVColumns(rec, headerMode))
+		if asn != 0 {
+			snap.RecordASNInfo(asn, meta)
+		}
 	}
-	if validRows == 0 {
+	if len(snap.ASNs) == 0 {
 		return nil, fmt.Errorf("%w: zero valid ASNs in catalog CSV", ErrFormat)
 	}
 
@@ -250,10 +218,7 @@ func ParseASNCatalogCSV(r io.Reader) (*Snapshot, error) {
 }
 
 func detectCatalogHeaderMode(rec []string) (catalogCSVHeaderMode, bool) {
-	if len(rec) == 0 || !strings.Contains(strings.ToLower(rec[0]), "asn") {
-		return catalogHeaderUnknown, false
-	}
-	if len(rec) >= catMinCols {
+	if strings.Contains(strings.ToLower(rec[0]), "asn") {
 		switch strings.ToLower(strings.TrimSpace(rec[1])) {
 		case "country", "country_code", "cc":
 			return catalogHeaderWithCountry, true
@@ -261,47 +226,34 @@ func detectCatalogHeaderMode(rec []string) (catalogCSVHeaderMode, bool) {
 			return catalogHeaderNoCountry, true
 		}
 	}
+	if len(rec) >= catCol4 {
+		return catalogInferredCountry, false
+	}
 
-	return catalogHeaderNoCountry, true
+	return catalogHeaderNoCountry, false
 }
 
-func parseCatalogCSVColumns(rec []string, headerMode catalogCSVHeaderMode) ASNMeta {
+func parseCatalogCSVColumns(rec []string, headerMode catalogCSVHeaderMode) (ASNMeta, error) {
 	second := strings.TrimSpace(rec[1])
-	upperSecond := strings.ToUpper(second)
-	hasCountryCol := headerMode == catalogHeaderWithCountry ||
-		(headerMode == catalogHeaderUnknown &&
-			(isASCIIAlphaPair(second) || ((second == "" || second == "-") && len(rec) >= catCol4)))
-	if hasCountryCol {
-		cc := ""
-		if IsExternalCountryCode(upperSecond) {
-			cc = upperSecond
-		}
-		ptRaw := ""
-		org := ""
-		domain := ""
-		if len(rec) >= catCol3 {
-			ptRaw = rec[2]
-		}
-		if len(rec) >= catCol4 {
-			org = strings.TrimSpace(rec[3])
-		}
-		if len(rec) >= catCol5 {
-			domain = strings.TrimSpace(rec[4])
-		}
-		pt := resolveCatalogProvider(ptRaw, org, domain)
-
-		return ASNMeta{Country: cc, Org: org, Domain: domain, Provider: pt}
+	category := colAt(rec, 2)
+	if headerMode == catalogHeaderNoCountry {
+		// The bgp.tools and Stanford ASdb layouts put the organization in column two.
+		return ASNMeta{Org: second, Provider: resolveCatalogProvider(category, second, "")}, nil
 	}
 
-	// 3-column bgp.tools / Stanford ASdb layout: AS1234, OrgName, Category
-	org := second
-	cat := ""
-	if len(rec) >= catCol3 {
-		cat = rec[2]
+	if headerMode == catalogInferredCountry && len(rec) > catCol4 &&
+		strings.EqualFold(second, provenance.SyntheticForeignCountry) {
+		second = ""
 	}
-	pt := resolveCatalogProvider(cat, org, "")
+	cc, err := parseOptionalCountry(second)
+	if err != nil {
+		return ASNMeta{}, err
+	}
+	org := strings.TrimSpace(colAt(rec, 3))
+	domain := strings.TrimSpace(colAt(rec, 4))
+	pt := resolveCatalogProvider(category, org, domain)
 
-	return ASNMeta{Org: org, Provider: pt}
+	return ASNMeta{Country: cc, Org: org, Domain: domain, Provider: pt}, nil
 }
 
 func isASCIIAlphaPair(s string) bool {

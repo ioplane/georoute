@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/netip"
 	"slices"
@@ -342,7 +343,7 @@ func collectAllSources(
 ) (*providers.Snapshot, *provenance.VRPTable, []netip.Prefix, error) {
 	combined := providers.NewSnapshot()
 	if f.Multi.ASNCatalogSource != "" {
-		catSnap, err := providers.FetchASNCatalog(ctx, fetcher, f.Multi.ASNCatalogSource, f.CacheMaxAge)
+		catSnap, err := providers.FetchASNCatalog(ctx, fetcher, f.Multi.ASNCatalogSource, f.CacheRefreshTTL)
 		if err != nil {
 			return nil, nil, nil, fmt.Errorf("load ASN catalog: %w", err)
 		}
@@ -470,7 +471,7 @@ func ingestRIRProvider(
 		TargetCountry: cc,
 		Registries:    splitCSVList(f.Multi.RIRRegistries),
 		URLsOrPaths:   splitCSVList(f.Multi.RIRSources),
-		CacheTTL:      f.CacheMaxAge,
+		CacheTTL:      f.CacheRefreshTTL,
 	})
 
 	return wrapProviderResult("rir", snap, err)
@@ -487,7 +488,7 @@ func ingestDBIPProvider(
 		CountryURL:    f.Multi.DBIPCountryURL,
 		ASNURL:        f.Multi.DBIPASNURL,
 		TargetCountry: cc,
-		CacheTTL:      f.CacheMaxAge,
+		CacheTTL:      f.CacheRefreshTTL,
 	})
 
 	return wrapProviderResult("dbip", snap, err)
@@ -502,7 +503,7 @@ func ingestGeofeedProvider(
 	snap, err := providers.FetchGeofeeds(ctx, fetcher, providers.GeofeedConfig{
 		TargetCountry: cc,
 		Sources:       splitCSVList(f.Multi.GeofeedSources),
-		CacheTTL:      f.CacheMaxAge,
+		CacheTTL:      f.CacheRefreshTTL,
 	})
 
 	return wrapProviderResult("geofeed", snap, err)
@@ -520,6 +521,7 @@ func ingestMRTProvider(
 		Sources:       splitCSVList(f.Multi.MRTSources),
 		Collectors:    splitCSVList(f.Multi.BGPKITCollectors),
 		BrokerURL:     f.Multi.BGPKITBrokerURL,
+		CacheTTL:      f.CacheRefreshTTL,
 		TargetASNs:    accumulated.CountryASNs(cc),
 	})
 
@@ -535,7 +537,7 @@ func ingestRIPEProvider(
 		URL:            f.FeedURL,
 		CachePath:      f.CacheFile,
 		UserAgent:      userAgentString(version),
-		CacheMaxAge:    f.CacheMaxAge,
+		CacheMaxAge:    f.CacheMaxStaleAge,
 		RetryAttempts:  f.RetryAttempts,
 		RetryBaseDelay: f.RetryBaseDelay,
 		HTTPTimeout:    f.HTTPTimeout,
@@ -590,7 +592,7 @@ func ingestIPInfoProvider(
 			Token:         tok,
 			URLOrPath:     f.Multi.IPInfoURL,
 			TargetCountry: cc,
-			CacheTTL:      f.CacheMaxAge,
+			CacheTTL:      f.CacheRefreshTTL,
 		})
 
 		return wrapProviderResult(providerIPInfo, snap, fetchErr)
@@ -650,7 +652,7 @@ func ingestIPLocateProvider(
 		CountryURLPath: f.Multi.IPLocateCountryURL,
 		ASNURLPath:     f.Multi.IPLocateASNURL,
 		TargetCountry:  cc,
-		CacheTTL:       f.CacheMaxAge,
+		CacheTTL:       f.CacheRefreshTTL,
 		AllowOpen:      f.Multi.IPLocateAllowOpenFallback,
 	})
 
@@ -677,7 +679,7 @@ func ingestIP2LocationProvider(
 		DBFileOrCode:  f.Multi.IP2LocationDB,
 		PXFileOrCode:  f.Multi.IP2ProxyDB,
 		TargetCountry: cc,
-		CacheTTL:      f.CacheMaxAge,
+		CacheTTL:      f.CacheRefreshTTL,
 	})
 
 	return wrapProviderResult("ip2location", snap, err)
@@ -943,27 +945,60 @@ func appendOperatorExtrasAndBlocklists(
 		})
 	}
 
-	for idx, rawSrc := range splitCSVList(f.Multi.BlocklistSources) {
-		path, cleanup, openErr := fetcher.Open(ctx, providers.RequestSpec{
-			URLOrPath: rawSrc,
-			CacheKey:  fmt.Sprintf("blocklist-%d.txt", idx),
-			CacheTTL:  f.CacheMaxAge,
-		})
-		if openErr != nil {
-			return fmt.Errorf("open blocklist %q: %w", rawSrc, openErr)
-		}
-		cidrs, readErr := extras.ReadCanonicalCIDRs(path)
-		cleanup()
-		if readErr != nil {
-			return fmt.Errorf("parse blocklist %q: %w", rawSrc, readErr)
-		}
-		if len(cidrs) == 0 {
-			return fmt.Errorf("%w: blocklist %q is empty", ipintel.ErrEmptyBlocklist, rawSrc)
+	for _, src := range splitCSVList(f.Multi.BlocklistSources) {
+		cidrs, loadErr := fetchBlocklist(ctx, fetcher, src, f.CacheRefreshTTL)
+		if loadErr != nil {
+			return fmt.Errorf("load blocklist: %w", loadErr)
 		}
 		*extraBlocks = append(*extraBlocks, cidrs...)
 	}
 
 	return nil
+}
+
+func fetchBlocklist(
+	ctx context.Context,
+	fetcher *providers.Fetcher,
+	src string,
+	ttl time.Duration,
+) ([]netip.Prefix, error) {
+	const defaultBlocklistTTL = 24 * time.Hour
+	if ttl == 0 {
+		ttl = defaultBlocklistTTL
+	}
+	var cidrs []netip.Prefix
+	spec := providers.RequestSpec{URLOrPath: src, CacheKey: "blocklist", CacheTTL: ttl}
+	spec.Validate = func(r *io.SectionReader) error {
+		if r.Size() > extras.MaxFileBytes {
+			return extras.ErrTooLarge
+		}
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return fmt.Errorf("read blocklist: %w", err)
+		}
+		parsed, err := extras.ParseCanonicalCIDRs(data, "blocklist")
+		if err != nil {
+			return fmt.Errorf("parse blocklist: %w", err)
+		}
+		if len(parsed) == 0 {
+			return ipintel.ErrEmptyBlocklist
+		}
+		for _, p := range parsed {
+			if p.Bits() == 0 {
+				return fmt.Errorf("%w: default route forbidden in blocklist", cover.ErrInvalidPrefix)
+			}
+		}
+		cidrs = parsed
+
+		return nil
+	}
+	_, cleanup, err := fetcher.Open(ctx, spec)
+	if err != nil {
+		return nil, fmt.Errorf("open blocklist: %w", err)
+	}
+	cleanup()
+
+	return cidrs, nil
 }
 
 func mergeMultiSourceSnapshot(

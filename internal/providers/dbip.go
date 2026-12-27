@@ -16,8 +16,8 @@ const (
 	DefaultDBIPBaseURL = "https://download.db-ip.com/free"
 	dbipCacheTTL       = 7 * 24 * time.Hour
 	dbipCountryCols    = 3
-	dbipCityMinCols    = 6
-	dbipASNMinCols     = 4
+	dbipCityCols       = 8
+	dbipASNCols        = 4
 )
 
 // DBIPConfig configures DB-IP Lite Country/City and ASN ingestion.
@@ -95,23 +95,11 @@ func resolveMonthlyDBIPURL(
 }
 
 func loadDBIPASN(ctx context.Context, fetcher *Fetcher, src string, ttl time.Duration, snap *Snapshot) error {
-	path, cleanupFile, err := fetcher.Open(ctx, RequestSpec{
-		URLOrPath: src,
-		CacheKey:  "dbip-asn-lite.csv.gz",
-		CacheTTL:  ttl,
+	spec := RequestSpec{URLOrPath: src, CacheKey: "dbip-asn", CacheTTL: ttl}
+
+	return fetchStream(ctx, fetcher, spec, OpenMaybeGzipFile, func(r io.Reader) error {
+		return ParseDBIPASNCSV(r, snap)
 	})
-	if err != nil {
-		return err
-	}
-	defer cleanupFile()
-
-	r, closeStream, err := OpenMaybeGzipFile(path)
-	if err != nil {
-		return err
-	}
-	defer closeStream()
-
-	return ParseDBIPASNCSV(r, snap)
 }
 
 func loadDBIPCountry(
@@ -122,28 +110,17 @@ func loadDBIPCountry(
 	targetCountry string,
 	snap *Snapshot,
 ) error {
-	path, cleanupFile, err := fetcher.Open(ctx, RequestSpec{
-		URLOrPath: src,
-		CacheKey:  "dbip-country-lite.csv.gz",
-		CacheTTL:  ttl,
+	spec := RequestSpec{URLOrPath: src, CacheKey: "dbip-country", CacheTTL: ttl}
+
+	return fetchStream(ctx, fetcher, spec, OpenMaybeGzipFile, func(r io.Reader) error {
+		return ParseDBIPGeoCSV(r, targetCountry, snap)
 	})
-	if err != nil {
-		return err
-	}
-	defer cleanupFile()
-
-	r, closeStream, err := OpenMaybeGzipFile(path)
-	if err != nil {
-		return err
-	}
-	defer closeStream()
-
-	return ParseDBIPGeoCSV(r, targetCountry, snap)
 }
 
 // ParseDBIPASNCSV parses DB-IP ASN Lite rows (ip_start,ip_end,asn,org).
 func ParseDBIPASNCSV(r io.Reader, snap *Snapshot) error {
 	cr := NewStreamingCSVReader(r)
+	cr.FieldsPerRecord = dbipASNCols
 	rows := 0
 	for {
 		rec, err := cr.Read()
@@ -154,8 +131,8 @@ func ParseDBIPASNCSV(r io.Reader, snap *Snapshot) error {
 			return fmt.Errorf("%w: dbip asn row %d: %w", ErrFormat, rows+1, err)
 		}
 		rows++
-		if len(rec) < dbipASNMinCols {
-			return fmt.Errorf("%w: dbip ASN row %d has %d columns", ErrFormat, rows, len(rec))
+		if _, rangeErr := ParseNetworkOrRange("", rec[0], rec[1]); rangeErr != nil {
+			return fmt.Errorf("dbip asn row %d: %w", rows, rangeErr)
 		}
 		asn, asnErr := ParseASNCatalogOptional(rec[2])
 		if asnErr != nil {
@@ -168,7 +145,7 @@ func ParseDBIPASNCSV(r io.Reader, snap *Snapshot) error {
 		pt := provenance.ClassifyProvider(org, org, "")
 		snap.RecordASNInfo(asn, ASNMeta{Org: org, Provider: pt})
 	}
-	if rows == 0 {
+	if len(snap.ASNs) == 0 {
 		return fmt.Errorf("%w: empty dbip ASN CSV", ErrFormat)
 	}
 
@@ -176,9 +153,11 @@ func ParseDBIPASNCSV(r io.Reader, snap *Snapshot) error {
 }
 
 // ParseDBIPGeoCSV parses both 3-column dbip-country-lite (ip_start,ip_end,country)
-// and 8+-column dbip-city-lite (ip_start,ip_end,continent,country,region,city,...) streams.
+// and 8-column dbip-city-lite (ip_start,ip_end,continent,country,region,city,...) streams.
 func ParseDBIPGeoCSV(r io.Reader, targetCountry string, snap *Snapshot) error {
 	cr := NewStreamingCSVReader(r)
+	cr.FieldsPerRecord = 0
+	observations := snap.Observations
 	rows := 0
 	for {
 		rec, err := cr.Read()
@@ -190,26 +169,28 @@ func ParseDBIPGeoCSV(r io.Reader, targetCountry string, snap *Snapshot) error {
 		}
 		rows++
 		var rawCC string
-		switch {
-		case len(rec) == dbipCountryCols:
+		switch len(rec) {
+		case dbipCountryCols:
 			rawCC = rec[2]
-		case len(rec) >= dbipCityMinCols:
+		case dbipCityCols:
 			rawCC = rec[3]
 		default:
 			return fmt.Errorf("%w: unexpected dbip column count %d at row %d", ErrFormat, len(rec), rows)
 		}
 
-		// Skip unallocated / bogon rows ("ZZ", "OT") before decomposing range into CIDRs.
-		effCC, ok := EffectiveCountry(rawCC, targetCountry)
-		if !ok {
-			continue
-		}
 		ps, pErr := ParseNetworkOrRange("", rec[0], rec[1])
 		if pErr != nil {
 			return pErr
 		}
+		if strings.TrimSpace(rawCC) == provenance.UnallocatedCountry {
+			continue
+		}
+		effCC, ok := EffectiveCountry(rawCC, targetCountry)
+		if !ok {
+			return fmt.Errorf("%w: invalid dbip country at row %d", ErrFormat, rows)
+		}
 		for _, p := range ps {
-			snap.Observations = append(snap.Observations, provenance.Observation{
+			observations = append(observations, provenance.Observation{
 				Prefix:  p,
 				Source:  provenance.SourceDBIP,
 				Country: effCC,
@@ -217,9 +198,10 @@ func ParseDBIPGeoCSV(r io.Reader, targetCountry string, snap *Snapshot) error {
 			})
 		}
 	}
-	if rows == 0 {
+	if len(observations) == len(snap.Observations) {
 		return fmt.Errorf("%w: empty dbip geo CSV", ErrFormat)
 	}
+	snap.Observations = observations
 
 	return nil
 }

@@ -25,6 +25,9 @@ const (
 	ip2locCacheTTL      = 7 * 24 * time.Hour
 	ip2locMinCols       = 4
 	ip2locProxyTypeCols = 5
+	ip2ProxyPX10Cols    = 14
+	ip2ProxyPX11Cols    = 15
+	ip2ProxyPX12Cols    = 16
 	ipv4MappedPrefixHi  = uint64(0)
 	ipv4MappedMinLo     = uint64(0xffff00000000)
 	ipv4MappedMaxLo     = uint64(0xffffffffffff)
@@ -32,7 +35,7 @@ const (
 	half128Bytes        = 8
 )
 
-// IP2LocationConfig configures IP2Location LITE (DB1) and IP2Proxy LITE (PX1/PX2) ingestion.
+// IP2LocationConfig configures IP2Location LITE (DB1) and IP2Proxy (PX1–PX12) ingestion.
 type IP2LocationConfig struct {
 	Token         *ipintel.Token
 	DownloadURL   string
@@ -55,96 +58,107 @@ func FetchIP2Location(ctx context.Context, fetcher *Fetcher, cfg IP2LocationConf
 
 	snap := NewSnapshot()
 	dbSpec := strings.TrimSpace(cfg.DBFileOrCode)
-	if dbSpec == "" && cfg.PXFileOrCode == "" {
+	pxSpec := strings.TrimSpace(cfg.PXFileOrCode)
+	pxSchema, schemaErr := ip2ProxySchema(pxSpec)
+	if schemaErr != nil {
+		return nil, schemaErr
+	}
+	if dbSpec == "" && pxSpec == "" {
 		dbSpec = DefaultIP2LocationDBCode
 	}
-	if dbSpec != "" {
-		r, cleanup, err := openIP2LocationSource(ctx, fetcher, baseURL, dbSpec, cfg.Token, "ip2location-db.zip", ttl)
+	for _, source := range []struct {
+		value  string
+		key    string
+		schema ip2Schema
+	}{
+		{dbSpec, "ip2location", ip2Schema{}},
+		{pxSpec, "ip2proxy", pxSchema},
+	} {
+		if source.value == "" {
+			continue
+		}
+		src, err := ip2LocationSource(baseURL, source.value, cfg.Token)
 		if err != nil {
 			return nil, redactProviderError(err, cfg.Token)
 		}
-		parseErr := ParseIP2LocationCSV(r, cfg.TargetCountry, false, snap)
-		cleanup()
-		if parseErr != nil {
-			return nil, redactProviderError(parseErr, cfg.Token)
-		}
-	}
-
-	pxSpec := strings.TrimSpace(cfg.PXFileOrCode)
-	if pxSpec != "" {
-		r, cleanup, err := openIP2LocationSource(ctx, fetcher, baseURL, pxSpec, cfg.Token, "ip2proxy-px.zip", ttl)
+		spec := RequestSpec{URLOrPath: src, Token: cfg.Token, CacheKey: source.key, CacheTTL: ttl}
+		err = fetchStream(ctx, fetcher, spec, csvOpener(src), func(r io.Reader) error {
+			return parseIP2LocationCSV(r, cfg.TargetCountry, source.schema, snap)
+		})
 		if err != nil {
 			return nil, redactProviderError(err, cfg.Token)
-		}
-		parseErr := ParseIP2LocationCSV(r, cfg.TargetCountry, true, snap)
-		cleanup()
-		if parseErr != nil {
-			return nil, redactProviderError(parseErr, cfg.Token)
 		}
 	}
 
 	return snap, nil
 }
 
-func openIP2LocationSource(
-	ctx context.Context,
-	fetcher *Fetcher,
-	baseURL, fileOrCode string,
-	tok *ipintel.Token,
-	cacheKey string,
-	ttl time.Duration,
-) (io.Reader, func(), error) {
-	src := fileOrCode
-	if !isHTTPURL(fileOrCode) && !looksLikeFilePath(fileOrCode) {
-		if tok == nil {
-			return nil, nil, fmt.Errorf(
-				"%w: ip2location download code %q requires --ip2location-token-file",
-				ErrConfig,
-				fileOrCode,
-			)
-		}
-		u, err := url.Parse(baseURL)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: invalid ip2location base URL", ErrConfig)
-		}
-		q := u.Query()
-		q.Set("file", fileOrCode)
-		u.RawQuery = q.Encode()
-		src, err = attachQueryToken(u.String(), "token", tok)
-		if err != nil {
-			return nil, nil, err
-		}
+type ip2Schema struct {
+	code    string
+	columns int
+	proxy   bool
+	lite    bool
+}
+
+func ip2ProxySchema(fileOrCode string) (ip2Schema, error) {
+	if fileOrCode == "" || isHTTPURL(fileOrCode) || looksLikeFilePath(fileOrCode) {
+		return ip2Schema{proxy: true}, nil
+	}
+	code, ipv6 := strings.CutSuffix(strings.ToUpper(fileOrCode), "IPV6")
+	if !ipv6 {
+		code = strings.TrimSuffix(code, "IPV4")
+	}
+	code, lite := strings.CutSuffix(code, "LITE")
+	// PX10 adds residential coverage without changing the PX9 layout.
+	columns := map[string]int{
+		"PX1": ip2locMinCols, "PX2": ip2locProxyTypeCols, "PX3": 7, "PX4": 8,
+		"PX5": 9, "PX6": 10, "PX7": 12, "PX8": 13,
+		"PX9": ip2ProxyPX10Cols, "PX10": ip2ProxyPX10Cols, "PX11": ip2ProxyPX11Cols, "PX12": ip2ProxyPX12Cols,
+	}
+	width, ok := columns[code]
+	if !ok {
+		return ip2Schema{}, fmt.Errorf("%w: unsupported ip2proxy database code", ErrConfig)
 	}
 
-	path, cleanupFile, err := fetcher.Open(ctx, RequestSpec{
-		URLOrPath: src,
-		Token:     tok,
-		CacheKey:  cacheKey,
-		CacheTTL:  ttl,
-	})
+	return ip2Schema{code: code, columns: width, proxy: true, lite: lite}, nil
+}
+
+func (s ip2Schema) allowsProxyType(kind string, columns int) bool {
+	switch kind {
+	case "PUB", "TOR", "WEB":
+		return true
+	case "VPN", "DCH", "SES":
+		return !s.lite
+	case "RES":
+		return !s.lite && columns >= ip2ProxyPX10Cols && s.code != "PX9"
+	case "EPN", "CPN":
+		return !s.lite && columns >= ip2ProxyPX11Cols
+	case "AIC":
+		return !s.lite && columns == ip2ProxyPX12Cols
+	default:
+		return false
+	}
+}
+
+func ip2LocationSource(baseURL, fileOrCode string, tok *ipintel.Token) (string, error) {
+	if isHTTPURL(fileOrCode) || looksLikeFilePath(fileOrCode) {
+		return fileOrCode, nil
+	}
+	if tok == nil {
+		return "", fmt.Errorf("%w: ip2location download code requires --ip2location-token-file", ErrConfig)
+	}
+	u, err := url.Parse(baseURL)
+	if err != nil || !isHTTPURL(baseURL) {
+		return "", fmt.Errorf("%w: invalid ip2location base URL", ErrConfig)
+	}
+	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return nil, nil, err
+		return "", fmt.Errorf("%w: malformed ip2location query", ErrConfig)
 	}
+	q.Set("file", fileOrCode)
+	u.RawQuery = q.Encode()
 
-	var (
-		r           io.Reader
-		closeStream func()
-	)
-	if strings.HasSuffix(strings.ToLower(path), ".csv") || strings.HasSuffix(strings.ToLower(path), ".csv.gz") {
-		r, closeStream, err = OpenMaybeGzipFile(path)
-	} else {
-		r, closeStream, err = OpenZipSingleCSV(path)
-	}
-	if err != nil {
-		cleanupFile()
-
-		return nil, nil, err
-	}
-
-	return r, func() {
-		closeStream()
-		cleanupFile()
-	}, nil
+	return attachQueryToken(u.String(), tokenQueryParam, tok)
 }
 
 func looksLikeFilePath(s string) bool {
@@ -155,11 +169,17 @@ func looksLikeFilePath(s string) bool {
 }
 
 // ParseIP2LocationCSV parses decimal-integer ip_from,ip_to rows from IP2Location
-// DB1 (country) or IP2Proxy PX1/PX2 (proxy blocklist) CSV streams, automatically
+// DB1 (country) or IP2Proxy PX1–PX12 (proxy blocklist) CSV streams, automatically
 // unmapping ::ffff:0:0/96 IPv4 rows embedded inside *IPV6.CSV archives.
 func ParseIP2LocationCSV(r io.Reader, targetCountry string, isProxyFeed bool, snap *Snapshot) error {
+	return parseIP2LocationCSV(r, targetCountry, ip2Schema{proxy: isProxyFeed}, snap)
+}
+
+func parseIP2LocationCSV(r io.Reader, targetCountry string, schema ip2Schema, snap *Snapshot) error {
 	cr := NewStreamingCSVReader(r)
-	isIPv6File := false
+	cr.FieldsPerRecord = schema.columns
+	candidate := &Snapshot{Observations: snap.Observations}
+	var family int
 	rows := 0
 	for {
 		rec, err := cr.Read()
@@ -172,55 +192,68 @@ func ParseIP2LocationCSV(r io.Reader, targetCountry string, isProxyFeed bool, sn
 		if rows == 0 && len(rec) >= 2 && strings.EqualFold(strings.TrimPrefix(rec[0], "\ufeff"), "ip_from") {
 			continue
 		}
-		if len(rec) < ip2locMinCols {
-			return fmt.Errorf("%w: ip2location row %d has %d columns", ErrFormat, rows+1, len(rec))
-		}
 		rows++
-
-		ccCol := rec[2]
-		if isProxyFeed && len(rec) >= ip2locProxyTypeCols && len(strings.TrimSpace(rec[2])) == 3 {
-			// PX2 schema: ip_from, ip_to, proxy_type (3 chars, e.g. VPN/TOR/PUB), country_code, country_name
-			ccCol = rec[3]
+		ccCol, schemaErr := schema.country(rec)
+		if schemaErr != nil {
+			return fmt.Errorf("ip2location row %d: %w", rows, schemaErr)
 		}
-		ccTrim := strings.TrimSpace(ccCol)
-		if ccTrim == "-" || ccTrim == "" {
-			continue
-		}
-
-		if err := appendIP2LocationRow(rec[0], rec[1], ccTrim, targetCountry, isProxyFeed, &isIPv6File, snap); err != nil {
-			return fmt.Errorf("ip2location row %d: %w", rows, err)
+		rowErr := appendIP2LocationRow(rec[0], rec[1], ccCol, targetCountry, schema.proxy, &family, candidate)
+		if rowErr != nil {
+			return fmt.Errorf("ip2location row %d: %w", rows, rowErr)
 		}
 	}
-	if rows == 0 {
+	if len(candidate.Observations) == len(snap.Observations) {
 		return fmt.Errorf("%w: empty ip2location CSV", ErrFormat)
 	}
+	snap.Observations = candidate.Observations
 
 	return nil
+}
+
+func (s ip2Schema) country(rec []string) (string, error) {
+	if len(rec) < ip2locMinCols {
+		return "", fmt.Errorf("%w: short ip2location row", ErrFormat)
+	}
+	if !s.proxy || len(rec) == ip2locMinCols {
+		return rec[2], nil
+	}
+
+	// PX2 adds proxy_type. PX3 adds region and city together, PX7 adds ASN and AS name.
+	switch len(rec) {
+	case ip2locProxyTypeCols, 7, 8, 9, 10, 12, 13, ip2ProxyPX10Cols, ip2ProxyPX11Cols, ip2ProxyPX12Cols:
+		if !s.allowsProxyType(strings.TrimSpace(rec[2]), len(rec)) {
+			return "", fmt.Errorf("%w: invalid ip2proxy proxy type", ErrFormat)
+		}
+
+		return rec[3], nil
+	default:
+		return "", fmt.Errorf("%w: unexpected ip2proxy column count %d", ErrFormat, len(rec))
+	}
 }
 
 func appendIP2LocationRow(
 	rawStart, rawEnd, ccRaw, targetCountry string,
 	isProxyFeed bool,
-	seenIPv6 *bool,
+	family *int,
 	snap *Snapshot,
 ) error {
-	if !isProxyFeed {
-		if _, ok := EffectiveCountry(ccRaw, targetCountry); !ok {
-			return nil
-		}
-	}
-	startAddr, endAddr, ok, err := decodeIP2LocationRange(rawStart, rawEnd, seenIPv6)
-	if err != nil || !ok {
+	startAddr, endAddr, err := decodeIP2LocationRange(rawStart, rawEnd, family)
+	if err != nil {
 		return err
 	}
-	ps := provenance.RangeToCIDRs(startAddr, endAddr)
-	if len(ps) == 0 {
-		return fmt.Errorf("%w: empty ip2location range %q..%q", ErrFormat, rawStart, rawEnd)
+	ps, err := rangePrefixes(startAddr, endAddr)
+	if err != nil {
+		return err
+	}
+	cc := strings.TrimSpace(ccRaw)
+	effCC, validCC := EffectiveCountry(cc, targetCountry)
+	if cc == "-" {
+		return nil
+	}
+	if !validCC {
+		return fmt.Errorf("%w: invalid ip2location country", ErrFormat)
 	}
 	for _, p := range ps {
-		if p.Bits() == 0 {
-			return fmt.Errorf("%w: default route range forbidden", ErrFormat)
-		}
 		if isProxyFeed {
 			snap.Observations = append(snap.Observations, provenance.Observation{
 				Prefix:   p,
@@ -229,10 +262,6 @@ func appendIP2LocationRow(
 				Provider: provenance.ProviderVPN,
 			})
 
-			continue
-		}
-		effCC, validCC := EffectiveCountry(ccRaw, targetCountry)
-		if !validCC {
 			continue
 		}
 		snap.Observations = append(snap.Observations, provenance.Observation{
@@ -248,48 +277,53 @@ func appendIP2LocationRow(
 
 const maxIPv4U64 = uint64(0xffffffff)
 
-func decodeIP2LocationRange(rawStart, rawEnd string, seenIPv6 *bool) (netip.Addr, netip.Addr, bool, error) {
+func decodeIP2LocationRange(rawStart, rawEnd string, family *int) (netip.Addr, netip.Addr, error) {
 	sHi, sLo, sBig, err := parseDecimalU128(rawStart)
 	if err != nil {
-		return netip.Addr{}, netip.Addr{}, false, err
+		return netip.Addr{}, netip.Addr{}, err
 	}
 	eHi, eLo, eBig, err := parseDecimalU128(rawEnd)
 	if err != nil {
-		return netip.Addr{}, netip.Addr{}, false, err
+		return netip.Addr{}, netip.Addr{}, err
 	}
+	width := 32
 	if sBig || eBig {
-		*seenIPv6 = true
+		width = 128
 	}
+	if *family != 0 && *family != width {
+		return netip.Addr{}, netip.Addr{}, fmt.Errorf("%w: mixed ip2location address families", ErrFormat)
+	}
+	*family = width
 
-	return mapIP2LocationAddrs(sHi, sLo, eHi, eLo, *seenIPv6)
+	return mapIP2LocationAddrs(sHi, sLo, eHi, eLo, sBig || eBig)
 }
 
-func mapIP2LocationAddrs(sHi, sLo, eHi, eLo uint64, isIPv6Stream bool) (netip.Addr, netip.Addr, bool, error) {
+func mapIP2LocationAddrs(sHi, sLo, eHi, eLo uint64, isIPv6Stream bool) (netip.Addr, netip.Addr, error) {
 	if u128Greater(sHi, sLo, eHi, eLo) {
-		return netip.Addr{}, netip.Addr{}, false, fmt.Errorf("%w: inverted ip2location range", ErrFormat)
+		return netip.Addr{}, netip.Addr{}, fmt.Errorf("%w: inverted ip2location range", ErrFormat)
 	}
 	// Unmap ::ffff:0:0/96 (281470681743360..281474976710655) embedded in *IPV6.CSV files.
 	if overlapsIPv4MappedBlock(sHi, sLo, eHi, eLo) {
 		if !isIPv4MappedU128(sHi, sLo) || !isIPv4MappedU128(eHi, eLo) {
-			return netip.Addr{}, netip.Addr{}, false, fmt.Errorf(
+			return netip.Addr{}, netip.Addr{}, fmt.Errorf(
 				"%w: ip2location range spans ::ffff:0:0/96 boundary",
 				ErrFormat,
 			)
 		}
 
-		return u64ToIPv4(sLo - ipv4MappedMinLo), u64ToIPv4(eLo - ipv4MappedMinLo), true, nil
+		return u64ToIPv4(sLo - ipv4MappedMinLo), u64ToIPv4(eLo - ipv4MappedMinLo), nil
 	}
-	if !isIPv6Stream && sHi == 0 && eHi == 0 && eLo <= maxIPv4U64 {
-		return u64ToIPv4(sLo), u64ToIPv4(eLo), true, nil
+	if !isIPv6Stream {
+		return u64ToIPv4(sLo), u64ToIPv4(eLo), nil
 	}
 	if sHi == 0 && eHi == 0 && eLo < ipv4MappedMinLo {
-		return netip.Addr{}, netip.Addr{}, false, fmt.Errorf(
+		return netip.Addr{}, netip.Addr{}, fmt.Errorf(
 			"%w: deprecated ::/96 IPv4-compatible range in IPv6 stream",
 			ErrFormat,
 		)
 	}
 
-	return u128PairToIPv6(sHi, sLo), u128PairToIPv6(eHi, eLo), true, nil
+	return u128PairToIPv6(sHi, sLo), u128PairToIPv6(eHi, eLo), nil
 }
 
 func u128Greater(aHi, aLo, bHi, bLo uint64) bool {
@@ -316,7 +350,11 @@ func u64ToIPv4(v uint64) netip.Addr {
 }
 
 func parseDecimalU128(raw string) (uint64, uint64, bool, error) {
+	const maxDigits = 39
 	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) > maxDigits || strings.HasPrefix(trimmed, "+") || strings.HasPrefix(trimmed, "-") {
+		return 0, 0, false, fmt.Errorf("%w: invalid decimal range endpoint", ErrFormat)
+	}
 	var n big.Int
 	if _, ok := n.SetString(trimmed, asnDecBase); !ok || n.Sign() < 0 || n.BitLen() > 128 {
 		return 0, 0, false, fmt.Errorf("%w: invalid uint128 %q", ErrFormat, raw)

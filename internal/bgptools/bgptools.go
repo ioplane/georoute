@@ -14,18 +14,13 @@ import (
 	"io"
 	"net/http"
 	"net/netip"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/ioplane/georoute/internal/cover"
-	"github.com/ioplane/georoute/internal/fsio"
 	"github.com/ioplane/georoute/internal/provenance"
 	"github.com/ioplane/georoute/internal/providers"
 )
@@ -60,6 +55,7 @@ type Config struct {
 	CacheDir    string
 	OutputPath  string
 	HTTPTimeout time.Duration
+	CacheTTL    time.Duration
 	Merge       bool
 	DryRun      bool
 	AutoASNs    bool
@@ -232,15 +228,15 @@ func ParseTable(r io.Reader, want map[uint32]bool) ([]netip.Prefix, error) {
 	var prefixes []netip.Prefix
 	err := scanBGP(r, maxTable, func(line []byte) error {
 		var row bgpTableRow
-		if json.Unmarshal(line, &row, json.RejectUnknownMembers(true)) != nil || row.ASN == 0 {
+		if json.Unmarshal(line, &row, json.RejectUnknownMembers(true)) != nil || !provenance.ValidDFZASN(row.ASN) {
 			return ErrData
 		}
 		p, parseErr := netip.ParsePrefix(row.CIDR)
 		if parseErr != nil || p != p.Masked() || p.Addr().Is4In6() {
 			return ErrData
 		}
-		if want[row.ASN] {
-			if len(prefixes) >= maxBGPPrefixes || p.Bits() == 0 {
+		if want[row.ASN] && p.Bits() != 0 {
+			if len(prefixes) >= maxBGPPrefixes {
 				return ErrData
 			}
 			prefixes = append(prefixes, p)
@@ -335,89 +331,38 @@ func scanBGP(r io.Reader, limit int64, visit func([]byte) error) error {
 }
 
 func cachedFetch(ctx context.Context, cfg Config, name string, ttl time.Duration, parse func(io.Reader) error) error {
-	path := filepath.Join(cfg.CacheDir, name)
-	fresh, err := tryReadFreshCache(path, ttl, parse)
-	if err != nil || fresh {
-		return err
+	if cfg.CacheTTL > 0 {
+		ttl = cfg.CacheTTL
 	}
-	if cfg.DryRun {
-		return downloadAndParse(ctx, cfg, name, parse, "")
-	}
-
-	return downloadAndParse(ctx, cfg, name, parse, path)
-}
-
-func tryReadFreshCache(path string, ttl time.Duration, parse func(io.Reader) error) (bool, error) {
-	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-
-		return false, fmt.Errorf("open cache: %w", err)
-	}
-	info, statErr := file.Stat()
-	if statErr != nil {
-		fsio.CloseQuietly(file)
-
-		return false, fmt.Errorf("stat cache: %w", statErr)
-	}
-	age := time.Since(info.ModTime())
-	if age < 0 || !info.Mode().IsRegular() {
-		fsio.CloseQuietly(file)
-
-		return false, ErrData
-	}
-	if age >= ttl {
-		fsio.CloseQuietly(file)
-
-		return false, nil
-	}
-
-	return true, errors.Join(parse(file), file.Close())
-}
-
-func downloadAndParse(
-	ctx context.Context,
-	cfg Config,
-	name string,
-	parse func(io.Reader) error,
-	publishPath string,
-) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://bgp.tools/"+name, nil)
-	if err != nil {
-		return ErrOptions
-	}
-	req.Header.Set("User-Agent", cfg.UserAgent)
-	client := http.Client{
+	client := &http.Client{
 		Timeout: cfg.HTTPTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
 	}
-	resp, err := client.Do(req) //nolint:bodyclose // fsio.CloseQuietly closes resp.Body.
+	fetcher := providers.Fetcher{
+		Client:    client,
+		CacheDir:  cfg.CacheDir,
+		UserAgent: cfg.UserAgent,
+		MaxBytes:  maxTable,
+		DryRun:    cfg.DryRun,
+	}
+	if name == "asns.csv" {
+		fetcher.MaxBytes = maxASNs
+	}
+	spec := providers.RequestSpec{
+		URLOrPath: "https://bgp.tools/" + name,
+		CacheKey:  "bgptools",
+		CacheTTL:  ttl,
+		Validate: func(r *io.SectionReader) error {
+			return parse(r)
+		},
+	}
+	_, cleanup, err := fetcher.Open(ctx, spec)
 	if err != nil {
-		return fmt.Errorf("%w: download failed", ErrData)
+		return fmt.Errorf("%w: %s: %w", ErrData, name, err)
 	}
-	defer fsio.CloseQuietly(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%w: HTTP %d", ErrData, resp.StatusCode)
-	}
-	if publishPath == "" {
-		return parse(resp.Body)
-	}
-	tmp, err := os.CreateTemp(cfg.CacheDir, ".download-*")
-	if err != nil {
-		return fmt.Errorf("stage cache: %w", err)
-	}
-	tmpName := tmp.Name()
-
-	if err := errors.Join(parse(io.TeeReader(resp.Body, tmp)), tmp.Sync(), tmp.Close()); err != nil {
-		return errors.Join(fmt.Errorf("validate download: %w", err), fsio.RemoveTemp(os.Remove, tmpName))
-	}
-	if err := os.Rename(tmpName, publishPath); err != nil {
-		return errors.Join(fmt.Errorf("publish cache: %w", err), fsio.RemoveTemp(os.Remove, tmpName))
-	}
+	cleanup()
 
 	return nil
 }

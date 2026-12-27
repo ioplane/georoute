@@ -34,7 +34,12 @@ Before creating the lock or writing files, GeoRoute checks that these paths are 
 - `--frr-conf`, `--lock-file`, `--cache-file`, `--last-success-file`
 - `--extras-v4-file`, `--extras-v6-file`, `--gobgp-exclude-file`, `--manifest-key-file`
 - `--target-output` (except stdout `-`), `--bgptools-output`, `--manifest-out`
-- `asns.csv` and `table.jsonl` under `--bgptools-cache-dir`
+- `.ref`, `.blob` and `.georoute-cache.lock` under both `--sources-cache-dir` and `--bgptools-cache-dir`
+- Legacy `asns.csv` and `table.jsonl` paths under `--bgptools-cache-dir`
+
+Both caches may share a directory. GeoRoute reserves `.georoute-cache.lock` in each cache directory.
+Use a separate file for `--lock-file`. GeoRoute rejects hard links to the cache lock and symbolic links
+in cache directory paths, including a link followed by `..`.
 
 GeoRoute resolves relative paths from the physical working directory and compares absolute paths after
 resolving symbolic links. For a new file, it resolves the nearest existing parent directory and appends
@@ -75,7 +80,9 @@ a single file (`--cache-file`). Other artifacts may share its directory.
 | Flag | Environment variable | Default | Purpose |
 |---|---|---|---|
 | `--cache-file` | `GEOROUTE_CACHE_FILE` | `/var/lib/georoute/feed-<cc>.json.gz` | CRC32-verified gzipped RIPE response cache for `5xx`/`408`/`429` fallback. |
-| `--cache-max-age` | `GEOROUTE_CACHE_MAX_AGE` | `168h` (7d) | Maximum accepted cache age during upstream outage. |
+| `--cache-refresh-ttl` | `GEOROUTE_CACHE_REFRESH_TTL` | `0` | Refresh interval for provider files, including MRT, `bgp.tools` and blocklists. Zero uses each source's default. RPKI VRPs always use `15m`. |
+| `--cache-max-stale-age` | `GEOROUTE_CACHE_MAX_STALE_AGE` | `168h` | Maximum RIPE fallback age after a transient error. Zero selects the default. |
+| `--cache-max-age` | `GEOROUTE_CACHE_MAX_AGE` | unset | Legacy option. A positive duration sets both values. |
 | `--extras-v4-file` | `GEOROUTE_EXTRAS_V4_FILE` | `""` | Operator IPv4 CIDR list (`#` comments, <= 1 MiB, `/0` forbidden). |
 | `--extras-v6-file` | `GEOROUTE_EXTRAS_V6_FILE` | `""` | Operator IPv6 CIDR list (`#` comments, <= 1 MiB, `/0` forbidden). |
 | `--ipintel-url` | `GEOROUTE_IPINTEL_URL` | `""` | HTTPS base URL when `--source=ipintel`. |
@@ -84,13 +91,21 @@ a single file (`--cache-file`). Other artifacts may share its directory.
 | `--ipintel-blocklists` | `GEOROUTE_IPINTEL_BLOCKLISTS` | `""` | Comma-separated blocklist names subtracted from country prefixes. |
 | `--bgptools-asns` | `GEOROUTE_BGPTOOLS_ASNS` | `""` | Comma-separated numeric origin ASNs to cross-check against `bgp.tools`. |
 | `--bgptools-user-agent` | `GEOROUTE_BGPTOOLS_USER_AGENT` | `""` | Contact `User-Agent` (must contain `@` or `https://`). |
-| `--bgptools-cache-dir` | `GEOROUTE_BGPTOOLS_CACHE_DIR` | `""` | Dedicated cache directory for `asns.csv` (24h) and `table.jsonl` (2h). |
+| `--bgptools-cache-dir` | `GEOROUTE_BGPTOOLS_CACHE_DIR` | `""` | Dedicated cache directory for `asns.csv` (default `24h`) and `table.jsonl` (default `2h`). |
 | `--bgptools-output` | `GEOROUTE_BGPTOOLS_OUTPUT` | `""` | Candidate prefix file for single-source mode. |
 | `--bgptools-merge` | `GEOROUTE_BGPTOOLS_MERGE` | `false` | Merge `bgp.tools` ASN candidates directly into the routing cover. |
 
 GeoRoute writes the candidate file only after the main target succeeds. A failed check or `--dry-run`
 leaves the previous file intact. Only `--bgptools-merge` adds candidates to the routing cover.
 If the candidate write fails, the cycle fails and the main target remains updated.
+
+Use either the two independent options or the legacy option.
+Combining the legacy option with either new option causes a startup error, even across CLI and environment settings.
+For the same option, the CLI takes precedence. Negative durations are invalid.
+RIPE requests live data first. If the enabled cache cannot save the response, the cycle fails.
+Expired provider files cannot serve as fallback data.
+The provider cache key includes a SHA-256 fingerprint of the credentials.
+After rotating a token, refresh the cache before using `--dry-run`.
 
 ## Autonomous multi-source, API-key provider, and RPKI flags
 

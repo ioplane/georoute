@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/netip"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -49,29 +51,15 @@ func FetchRIR(ctx context.Context, fetcher *Fetcher, cfg RIRConfig) (*Snapshot, 
 	}
 
 	snap := NewSnapshot()
-	for idx, src := range sources {
-		cacheKey := fmt.Sprintf("rir-%d-%s.txt", idx, sanitizeCacheName(src))
-		path, cleanupFile, openErr := fetcher.Open(ctx, RequestSpec{
-			URLOrPath: src,
-			CacheKey:  cacheKey,
-			CacheTTL:  ttl,
+	for _, src := range sources {
+		spec := RequestSpec{URLOrPath: src, CacheKey: "rir", CacheTTL: ttl}
+		sub, parseErr := fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, func(r io.Reader) (*Snapshot, error) {
+			return ParseRIRDelegated(r, cfg.TargetCountry)
 		})
-		if openErr != nil {
-			return nil, openErr
-		}
-		r, closeStream, gzErr := OpenMaybeGzipFile(path)
-		if gzErr != nil {
-			cleanupFile()
-
-			return nil, gzErr
-		}
-		subSnap, parseErr := ParseRIRDelegated(r, cfg.TargetCountry)
-		closeStream()
-		cleanupFile()
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		snap.Merge(subSnap)
+		snap.Merge(sub)
 	}
 
 	return snap, nil
@@ -110,22 +98,13 @@ func resolveRIRSourceList(cfg RIRConfig) ([]string, error) {
 	return urls, nil
 }
 
-func sanitizeCacheName(src string) string {
-	for _, reg := range AllRIRNames() {
-		if strings.Contains(strings.ToLower(src), reg) {
-			return reg
-		}
-	}
-
-	return "custom"
-}
-
 // ParseRIRDelegated parses an NRO Extended Delegated Statistics stream.
 func ParseRIRDelegated(r io.Reader, targetCountry string) (*Snapshot, error) {
 	snap := NewSnapshot()
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, maxRIRLineLen+2), maxRIRLineLen+2)
 
+	counts := rirCounts{declared: make(map[string]uint64), actual: make(map[string]uint64)}
 	validRecords := 0
 	lineNo := 0
 	for scanner.Scan() {
@@ -134,19 +113,7 @@ func ParseRIRDelegated(r io.Reader, targetCountry string) (*Snapshot, error) {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		parts := strings.Split(line, "|")
-		if len(parts) < rirMinFields {
-			continue
-		}
-		// Skip version header ("2|ripencc|...") and summary lines ("ripencc|*|ipv4|*|73103|summary").
-		if parts[1] == "*" || parts[5] == "summary" || parts[2] == "summary" || parts[6] == "summary" {
-			continue
-		}
-		status := strings.ToLower(strings.TrimSpace(parts[6]))
-		if status != "allocated" && status != "assigned" {
-			continue
-		}
-		matched, err := consumeRIRRecord(parts, targetCountry, snap)
+		matched, err := counts.parseLine(line, targetCountry, snap)
 		if err != nil {
 			return nil, fmt.Errorf("rir line %d: %w", lineNo, err)
 		}
@@ -157,6 +124,9 @@ func ParseRIRDelegated(r io.Reader, targetCountry string) (*Snapshot, error) {
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("%w: scan RIR delegated: %w", ErrFormat, err)
 	}
+	if err := counts.validate(); err != nil {
+		return nil, err
+	}
 	if validRecords == 0 {
 		return nil, fmt.Errorf("%w: zero allocated/assigned RIR records found", ErrFormat)
 	}
@@ -164,38 +134,159 @@ func ParseRIRDelegated(r io.Reader, targetCountry string) (*Snapshot, error) {
 	return snap, nil
 }
 
-func consumeRIRRecord(parts []string, targetCountry string, snap *Snapshot) (bool, error) {
-	rawCC := strings.ToUpper(strings.TrimSpace(parts[1]))
-	if !IsExternalCountryCode(rawCC) {
-		return false, nil
+type rirCounts struct {
+	declared map[string]uint64
+	actual   map[string]uint64
+	registry string
+}
+
+func (c *rirCounts) validate() error {
+	_, header := c.declared["total"]
+	for kind := range c.actual {
+		if _, declared := c.declared[kind]; header && !declared {
+			return fmt.Errorf("%w: missing RIR %s summary", ErrFormat, kind)
+		}
 	}
-	recType := strings.ToLower(strings.TrimSpace(parts[2]))
-	switch recType {
-	case "asn":
-		return true, consumeRIRASN(rawCC, parts[3], parts[4], snap)
-	case "ipv4":
-		effCC, ok := EffectiveCountry(rawCC, targetCountry)
-		if !ok {
-			return false, nil
+	for kind, want := range c.declared {
+		if c.actual[kind] != want {
+			return fmt.Errorf("%w: RIR %s count %d, want %d", ErrFormat, kind, c.actual[kind], want)
 		}
+	}
 
-		return true, consumeRIRIPv4(effCC, parts[3], parts[4], snap)
-	case "ipv6":
-		effCC, ok := EffectiveCountry(rawCC, targetCountry)
-		if !ok {
-			return false, nil
-		}
+	return nil
+}
 
-		return true, consumeRIRIPv6(effCC, parts[3], parts[4], snap)
+func (c *rirCounts) parseLine(line, targetCountry string, snap *Snapshot) (bool, error) {
+	parts := strings.Split(line, "|")
+	for i := range parts {
+		parts[i] = strings.TrimSpace(parts[i])
+	}
+	if parts[0] == "2" || parts[0] == "2.3" {
+		return false, c.parseHeader(parts)
+	}
+	if len(parts) < rirMinFields-1 || !c.validRegistry(parts[0]) {
+		return false, fmt.Errorf("%w: invalid RIR record", ErrFormat)
+	}
+	if parts[5] == "summary" || (len(parts) >= rirMinFields && parts[5] == "" && parts[6] == "summary") {
+		return false, c.parseSummary(parts)
+	}
+	if len(parts) < rirMinFields || !validRIRRecordDate(parts[5]) {
+		return false, fmt.Errorf("%w: invalid RIR record or date", ErrFormat)
+	}
+
+	matched, err := consumeRIRRecord(parts, targetCountry, snap)
+	if err != nil {
+		return false, err
+	}
+	// Each data row counts once, including reserved ranges and multi-ASN allocations.
+	c.actual["total"]++
+	c.actual[parts[2]]++
+
+	return matched, nil
+}
+
+func (c *rirCounts) validRegistry(name string) bool {
+	if c.registry != "" {
+		return strings.EqualFold(name, c.registry)
+	}
+
+	return slices.Contains(AllRIRNames(), strings.ToLower(name))
+}
+
+func validRIRRecordDate(value string) bool {
+	switch value {
+	case "", "00000000", "0000/00/00":
+		return true
 	default:
-		return false, nil
+		return validRIRDate(value)
+	}
+}
+
+func validRIRDate(value string) bool {
+	date, err := time.Parse("20060102", value)
+
+	return err == nil && date.Year() > 0
+}
+
+var rirUTCOffset = regexp.MustCompile(`^[+-]([01][0-9]|2[0-3])[0-5][0-9]$`)
+
+func (c *rirCounts) parseHeader(parts []string) error {
+	if len(c.actual) != 0 || len(c.declared) != 0 || len(parts) != rirMinFields || !c.validRegistry(parts[1]) ||
+		!validRIRDate(parts[4]) || !validRIRDate(parts[5]) || parts[4] > parts[5] || !rirUTCOffset.MatchString(parts[6]) {
+		return fmt.Errorf("%w: invalid RIR header", ErrFormat)
+	}
+	if _, err := strconv.ParseUint(parts[2], asnDecBase, 64); err != nil {
+		return fmt.Errorf("%w: invalid RIR serial", ErrFormat)
+	}
+
+	if err := c.declare("total", parts[3]); err != nil {
+		return err
+	}
+	c.registry = parts[1]
+
+	return nil
+}
+
+func (c *rirCounts) parseSummary(parts []string) error {
+	if (parts[1] != "*" && parts[1] != "") || parts[3] != "*" ||
+		(parts[2] != "asn" && parts[2] != "ipv4" && parts[2] != "ipv6") {
+		return fmt.Errorf("%w: invalid RIR summary", ErrFormat)
+	}
+
+	return c.declare(parts[2], parts[4])
+}
+
+func (c *rirCounts) declare(kind, raw string) error {
+	count, err := strconv.ParseUint(raw, asnDecBase, 64)
+	_, duplicate := c.declared[kind]
+	if err != nil || duplicate {
+		return fmt.Errorf("%w: invalid or duplicate RIR %s count", ErrFormat, kind)
+	}
+	c.declared[kind] = count
+
+	return nil
+}
+
+func consumeRIRRecord(parts []string, targetCountry string, snap *Snapshot) (bool, error) {
+	cc := strings.ToUpper(parts[1])
+	switch strings.ToLower(parts[6]) {
+	case "allocated", "assigned":
+		if !IsExternalCountryCode(cc) {
+			return false, fmt.Errorf("%w: invalid RIR country", ErrFormat)
+		}
+	case "available", "reserved", "legacy":
+		if cc != "" && cc != provenance.UnallocatedCountry && !IsExternalCountryCode(cc) {
+			return false, fmt.Errorf("%w: invalid RIR sentinel country", ErrFormat)
+		}
+		// Validate unallocated ranges without expanding them into the snapshot.
+		cc = ""
+	default:
+		return false, fmt.Errorf("%w: invalid RIR status", ErrFormat)
+	}
+	if parts[2] == "asn" {
+		return cc != "", consumeRIRASN(cc, parts[3], parts[4], snap)
+	}
+	effective, ok := EffectiveCountry(cc, targetCountry)
+	switch parts[2] {
+	case "ipv4":
+		return ok, consumeRIRIPv4(effective, parts[3], parts[4], snap)
+	case "ipv6":
+		return ok, consumeRIRIPv6(effective, parts[3], parts[4], snap)
+	default:
+		return false, fmt.Errorf("%w: invalid RIR resource type", ErrFormat)
 	}
 }
 
 func consumeRIRASN(cc, startStr, countStr string, snap *Snapshot) error {
 	start, err1 := strconv.ParseUint(strings.TrimSpace(startStr), asnDecBase, asnBits32)
 	count, err2 := strconv.ParseUint(strings.TrimSpace(countStr), asnDecBase, asnBits32)
-	if !validRIRASNRange(start, count, err1, err2) {
+	if err1 != nil || err2 != nil || count == 0 || start+count-1 > uint64(^uint32(0)) {
+		return fmt.Errorf("%w: invalid RIR ASN range", ErrFormat)
+	}
+	if cc == "" {
+		return nil
+	}
+	if start == 0 || count > maxRIRASNRange {
 		return fmt.Errorf("%w: invalid RIR ASN range %s+%s", ErrFormat, startStr, countStr)
 	}
 	for n := range count {
@@ -205,14 +296,6 @@ func consumeRIRASN(cc, startStr, countStr string, snap *Snapshot) error {
 	}
 
 	return nil
-}
-
-func validRIRASNRange(start, count uint64, err1, err2 error) bool {
-	if err1 != nil || err2 != nil || start == 0 || count == 0 || count > maxRIRASNRange {
-		return false
-	}
-
-	return start+count-1 <= uint64(^uint32(0))
 }
 
 func consumeRIRIPv4(effCC, startStr, countStr string, snap *Snapshot) error {
@@ -234,6 +317,9 @@ func consumeRIRIPv4(effCC, startStr, countStr string, snap *Snapshot) error {
 	if err != nil {
 		return err
 	}
+	if effCC == "" {
+		return nil
+	}
 	for _, p := range prefixes {
 		snap.Observations = append(snap.Observations, provenance.Observation{
 			Prefix:  p,
@@ -248,16 +334,19 @@ func consumeRIRIPv4(effCC, startStr, countStr string, snap *Snapshot) error {
 
 func consumeRIRIPv6(effCC, startStr, prefixLenStr string, snap *Snapshot) error {
 	addr, err := netip.ParseAddr(strings.TrimSpace(startStr))
-	if err != nil || !addr.Is6() || addr.Is4In6() {
+	if err != nil || !addr.Is6() || addr.Is4In6() || addr.Zone() != "" {
 		return fmt.Errorf("%w: invalid RIR IPv6 start %q", ErrFormat, startStr)
 	}
-	bitsLen, err := strconv.Atoi(strings.TrimSpace(prefixLenStr))
-	if err != nil || bitsLen <= 0 || bitsLen > 128 {
+	bits, err := strconv.ParseUint(strings.TrimSpace(prefixLenStr), asnDecBase, 8)
+	if err != nil || bits == 0 || bits > 128 {
 		return fmt.Errorf("%w: invalid RIR IPv6 length %q", ErrFormat, prefixLenStr)
 	}
-	p := netip.PrefixFrom(addr, bitsLen)
+	p := netip.PrefixFrom(addr, int(bits))
 	if p != p.Masked() {
-		return fmt.Errorf("%w: noncanonical RIR IPv6 %s/%d", ErrFormat, startStr, bitsLen)
+		return fmt.Errorf("%w: noncanonical RIR IPv6 %s/%d", ErrFormat, startStr, bits)
+	}
+	if effCC == "" {
+		return nil
 	}
 	snap.Observations = append(snap.Observations, provenance.Observation{
 		Prefix:  p,

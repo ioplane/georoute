@@ -50,7 +50,7 @@ const (
 	DefaultTargetMode = TargetModeApply
 	// DefaultRunTimeout bounds a single refresh cycle.
 	DefaultRunTimeout = 5 * time.Minute
-	// DefaultCacheMaxAge bounds RIPE/provider disk cache freshness.
+	// DefaultCacheMaxAge bounds RIPE fallback age.
 	DefaultCacheMaxAge = 7 * 24 * time.Hour
 	// DefaultReadyMaxAge bounds /ready last-success freshness.
 	DefaultReadyMaxAge = 24 * time.Hour
@@ -185,6 +185,8 @@ type Flags struct {
 	Multi                   MultiSourceFlags
 	RunTimeout              time.Duration
 	CacheMaxAge             time.Duration
+	CacheRefreshTTL         time.Duration
+	CacheMaxStaleAge        time.Duration
 	ReadyMaxAge             time.Duration
 	HTTPTimeout             time.Duration
 	FRRReloadTimeout        time.Duration
@@ -250,7 +252,7 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 	fs.StringVar(&flags.ExtrasV4File, "extras-v4-file", "", "path to operator-maintained IPv4 prefix list")
 	fs.StringVar(&flags.ExtrasV6File, "extras-v6-file", "", "path to operator-maintained IPv6 prefix list")
 	fs.StringVar(&flags.CacheFile, "cache-file", "", "path to gzipped JSON cache of last valid RIPE response")
-	fs.DurationVar(&flags.CacheMaxAge, "cache-max-age", 0, "maximum age of the cache file (default 7d)")
+	registerCacheDurations(fs, flags)
 	fs.StringVar(&flags.HTTPAddr, "http-addr", "",
 		"daemon address for /live, /ready and /metrics (e.g. 127.0.0.1:9090, empty disables HTTP)")
 	fs.BoolVar(&flags.EnablePprof, "enable-pprof", false,
@@ -381,12 +383,24 @@ func (f *Flags) applyBaseDefaults(cc, ccLower string) {
 	}
 }
 
+func registerCacheDurations(fs *flag.FlagSet, flags *Flags) {
+	fs.DurationVar(&flags.CacheMaxAge, "cache-max-age", 0, "legacy provider refresh TTL and RIPE fallback age")
+	fs.DurationVar(&flags.CacheRefreshTTL, "cache-refresh-ttl", 0, "provider refresh TTL (except VRPs)")
+	fs.DurationVar(&flags.CacheMaxStaleAge, "cache-max-stale-age", 0, "maximum RIPE fallback age (default 168h)")
+}
+
 func (f *Flags) applyRuntimeDefaults(ccLower string) {
 	if f.RunTimeout == 0 {
 		f.RunTimeout = DefaultRunTimeout
 	}
-	if f.CacheMaxAge == 0 {
-		f.CacheMaxAge = DefaultCacheMaxAge
+	if f.CacheRefreshTTL == 0 {
+		f.CacheRefreshTTL = f.CacheMaxAge
+	}
+	if f.CacheMaxStaleAge == 0 {
+		f.CacheMaxStaleAge = f.CacheMaxAge
+	}
+	if f.CacheMaxStaleAge == 0 {
+		f.CacheMaxStaleAge = DefaultCacheMaxAge
 	}
 	if f.LastSuccessFile == "" {
 		f.LastSuccessFile = "/var/lib/georoute/last-success-" + ccLower
@@ -526,6 +540,7 @@ func (f *Flags) BGPToolsConfig() bgptools.Config {
 		CacheDir:    f.BGPToolsCache,
 		OutputPath:  f.BGPToolsOutput,
 		HTTPTimeout: f.HTTPTimeout,
+		CacheTTL:    f.CacheRefreshTTL,
 		Merge:       f.BGPToolsMerge,
 		DryRun:      f.DryRun,
 		AutoASNs:    f.Multi.BGPToolsAutoCountryASNs,
@@ -684,6 +699,14 @@ func rejectMultiSourceGuards(m MultiSourceFlags, fs *flag.FlagSet) error {
 	return nil
 }
 
+func validateCacheDurations(f Flags) error {
+	if f.CacheMaxAge < 0 || f.CacheRefreshTTL < 0 || f.CacheMaxStaleAge < 0 {
+		return fmt.Errorf("%w: cache durations must not be negative", ErrInvalidStartup)
+	}
+
+	return nil
+}
+
 func validateTimingAndReloadFlags(f Flags) error {
 	if f.RunTimeout <= 0 || f.FRRReloadTimeout <= 0 {
 		return fmt.Errorf("%w: run and frr-reload timeouts must be positive", ErrInvalidStartup)
@@ -691,7 +714,10 @@ func validateTimingAndReloadFlags(f Flags) error {
 	if err := frr.ValidateReloadMode(f.FRRReloadMode); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
 	}
-	if f.HTTPTimeout < 0 || f.NftTimeout < 0 || f.CacheMaxAge < 0 || f.ReadyMaxAge < 0 ||
+	if err := validateCacheDurations(f); err != nil {
+		return err
+	}
+	if f.HTTPTimeout < 0 || f.NftTimeout < 0 || f.ReadyMaxAge < 0 ||
 		f.RetryBaseDelay < 0 || f.IOSXESSHTimeout < 0 {
 		return fmt.Errorf("%w: durations must not be negative", ErrInvalidStartup)
 	}

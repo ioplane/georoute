@@ -139,6 +139,25 @@ func IsExternalCountryCode(cc string) bool {
 		cc != provenance.SyntheticForeignCountry
 }
 
+func parseOptionalCountry(raw string) (string, error) {
+	cc := strings.TrimSpace(raw)
+	if cc == "" || cc == "-" {
+		return "", nil
+	}
+	if !isASCIIAlphaPair(cc) {
+		return "", fmt.Errorf("%w: invalid country code", ErrFormat)
+	}
+	cc = strings.ToUpper(cc)
+	if cc == provenance.UnallocatedCountry {
+		return "", nil
+	}
+	if !IsExternalCountryCode(cc) {
+		return "", fmt.Errorf("%w: invalid country code", ErrFormat)
+	}
+
+	return cc, nil
+}
+
 // EffectiveCountry maps foreign countries to a compact synthetic code ("OT")
 // when targetCountry is specified, preserving exact sweep-line carve-out
 // semantics while rejecting untrusted "OT" or "ZZ" inputs.
@@ -200,84 +219,94 @@ func parseASNField(raw string, allowZeroGap bool) (uint32, error) {
 	return uint32(n), nil
 }
 
-// OpenMaybeGzipFile opens path and transparently decompresses gzip streams with
-// a strict decompressed byte cap.
-func OpenMaybeGzipFile(path string) (io.Reader, func(), error) {
-	f, err := OpenReadNoFollow(path)
-	if err != nil {
-		return nil, nil, err
-	}
+// OpenMaybeGzipFile decompresses a verified stream with a strict byte cap.
+func OpenMaybeGzipFile(f *io.SectionReader) (io.Reader, func(), error) {
 	br := bufio.NewReaderSize(f, 64*1024)
 	magic, peekErr := br.Peek(2)
 	if peekErr == nil && len(magic) == 2 && magic[0] == gzipMagic0 && magic[1] == gzipMagic1 {
 		gz, gzErr := gzip.NewReader(br)
 		if gzErr != nil {
-			closeQuietly(f)
-
-			return nil, nil, fmt.Errorf("%w: gzip header in %s: %w", ErrFormat, filepath.Base(path), gzErr)
+			return nil, nil, fmt.Errorf("%w: gzip header: %w", ErrFormat, gzErr)
 		}
 		limited := &boundedReadVerifier{r: gz, limit: maxDecompressedCSVBytes}
 
-		return limited, func() {
-			closeQuietly(gz)
-			closeQuietly(f)
-		}, nil
+		return limited, func() { closeQuietly(gz) }, nil
 	}
 	limited := &boundedReadVerifier{r: br, limit: maxDecompressedCSVBytes}
 
-	return limited, func() { closeQuietly(f) }, nil
+	return limited, func() {}, nil
 }
 
-// OpenZipSingleCSV opens a ZIP archive on disk, selects the first safe .csv
-// entry, and returns a size-bounded reader.
-func OpenZipSingleCSV(path string) (io.Reader, func(), error) {
-	f, err := OpenReadNoFollow(path)
+func csvOpener(src string) streamOpener {
+	name := strings.TrimSuffix(strings.ToLower(stripQuery(src)), ".gz")
+	if strings.HasSuffix(name, ".csv") {
+		return OpenMaybeGzipFile
+	}
+
+	return OpenZipSingleCSV
+}
+
+// OpenZipSingleCSV validates all archive entries and opens the only CSV.
+func OpenZipSingleCSV(f *io.SectionReader) (io.Reader, func(), error) {
+	zr, err := zip.NewReader(f, f.Size())
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: open zip: %w", ErrFormat, err)
+	}
+	entry, err := singleCSV(zr)
 	if err != nil {
 		return nil, nil, err
 	}
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		closeQuietly(f)
-
-		return nil, nil, fmt.Errorf("%w: stat zip %s", ErrFormat, filepath.Base(path))
-	}
-	zr, err := zip.NewReader(f, info.Size())
+	rc, err := entry.Open()
 	if err != nil {
-		closeQuietly(f)
-
-		return nil, nil, fmt.Errorf("%w: open zip %s: %w", ErrFormat, filepath.Base(path), err)
+		return nil, nil, fmt.Errorf("%w: open zip CSV: %w", ErrFormat, err)
 	}
-	for _, entry := range zr.File {
-		cleanName := filepath.Clean(entry.Name)
-		if entry.Mode()&os.ModeSymlink != 0 || strings.HasPrefix(cleanName, "..") || filepath.IsAbs(cleanName) {
-			closeQuietly(f)
+	limited := &boundedReadVerifier{r: rc, limit: maxDecompressedCSVBytes}
 
-			return nil, nil, fmt.Errorf("%w: unsafe zip entry %q", ErrFormat, entry.Name)
+	return limited, func() { closeQuietly(rc) }, nil
+}
+
+func singleCSV(zr *zip.Reader) (*zip.File, error) {
+	var selected *zip.File
+	remaining := uint64(maxDecompressedCSVBytes)
+	for _, entry := range zr.File {
+		name := entry.Name
+		if !filepath.IsLocal(name) || strings.Contains(name, "\\") || entry.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: unsafe zip entry", ErrFormat)
 		}
-		if !strings.HasSuffix(strings.ToLower(cleanName), ".csv") {
+		if entry.UncompressedSize64 > remaining {
+			return nil, fmt.Errorf("%w: zip exceeds %d bytes", ErrFormat, maxDecompressedCSVBytes)
+		}
+		remaining -= entry.UncompressedSize64
+		if !strings.HasSuffix(strings.ToLower(name), ".csv") {
+			if err := verifyZipEntry(entry); err != nil {
+				return nil, err
+			}
+
 			continue
 		}
-		if entry.UncompressedSize64 > uint64(maxDecompressedCSVBytes) {
-			closeQuietly(f)
-
-			return nil, nil, fmt.Errorf("%w: zip entry %q exceeds %d bytes", ErrFormat, entry.Name, maxDecompressedCSVBytes)
+		if selected != nil {
+			return nil, fmt.Errorf("%w: multiple CSV entries in zip", ErrFormat)
 		}
-		rc, openErr := entry.Open()
-		if openErr != nil {
-			closeQuietly(f)
-
-			return nil, nil, fmt.Errorf("%w: open zip entry %q: %w", ErrFormat, entry.Name, openErr)
-		}
-		limited := &boundedReadVerifier{r: rc, limit: maxDecompressedCSVBytes}
-
-		return limited, func() {
-			closeQuietly(rc)
-			closeQuietly(f)
-		}, nil
+		selected = entry
 	}
-	closeQuietly(f)
+	if selected == nil {
+		return nil, fmt.Errorf("%w: no CSV entry in zip", ErrFormat)
+	}
 
-	return nil, nil, fmt.Errorf("%w: no .csv entry in %s", ErrFormat, filepath.Base(path))
+	return selected, nil
+}
+
+func verifyZipEntry(entry *zip.File) error {
+	rc, err := entry.Open()
+	if err != nil {
+		return fmt.Errorf("%w: open zip entry: %w", ErrFormat, err)
+	}
+	defer closeQuietly(rc)
+	if _, err := io.Copy(io.Discard, &boundedReadVerifier{r: rc, limit: maxDecompressedCSVBytes}); err != nil {
+		return fmt.Errorf("%w: read zip entry: %w", ErrFormat, err)
+	}
+
+	return nil
 }
 
 type boundedReadVerifier struct {

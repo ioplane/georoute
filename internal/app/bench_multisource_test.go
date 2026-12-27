@@ -333,7 +333,7 @@ func sampleMemory(tb testing.TB) memorySample {
 			sample[name] = memoryBytes(tb, raw, 1)
 		}
 	}
-	for line := range strings.SplitSeq(kernelFile(tb, "/proc/self/status"), "\n") {
+	for line := range strings.SplitSeq(kernelFile(tb, fmt.Sprintf("/proc/%d/status", os.Getpid())), "\n") {
 		label, value, found := strings.Cut(line, ":")
 		if !found || (label != "VmHWM" && label != "VmRSS") {
 			continue
@@ -420,7 +420,7 @@ func (p *cycleProfile) sample(tb testing.TB, boundary string) {
 
 func (p *cycleProfile) run(tb testing.TB, fetcher *providers.Fetcher) {
 	tb.Helper()
-	f := Flags{Country: "UZ", CacheMaxAge: DefaultCacheMaxAge, Target: TargetFile}
+	f := Flags{Country: "UZ", CacheRefreshTTL: DefaultCacheMaxAge, Target: TargetFile}
 	f.Multi.ASNCatalogSource = feedBase + "asns.json"
 	f.Multi.RIRSources = feedBase + "rir"
 	f.Multi.IPInfoURL = feedBase + "geo.gz"
@@ -451,7 +451,7 @@ func (p *cycleProfile) run(tb testing.TB, fetcher *providers.Fetcher) {
 	}
 
 	start = startPhase(tb)
-	vrps, err := providers.FetchVRPTable(ctx, fetcher, feedBase+"vrps.gz", f.CacheMaxAge)
+	vrps, err := providers.FetchVRPTable(ctx, fetcher, feedBase+"vrps.gz", 0)
 	if err != nil {
 		tb.Fatal(err)
 	}

@@ -241,9 +241,11 @@ func TestStartupSymlinkCollisions(t *testing.T) {
 	assertPathConflict(t, f, "--bgptools-output", "--gobgp-exclude-file")
 	assertMissing(t, filepath.Join(dir, "new"))
 	f.BGPToolsCache = dir
-	f.BGPToolsOutput = filepath.Join(alias, "table.jsonl")
-	assertPathConflict(t, f, "--bgptools-output", "--bgptools-cache-dir")
-	assertMissing(t, f.BGPToolsOutput)
+	for _, name := range []string{"table.jsonl", "cache.ref", "cache.blob", ".georoute-cache.lock"} {
+		f.BGPToolsOutput = filepath.Join(alias, name)
+		assertPathConflict(t, f, "--bgptools-output", "--bgptools-cache-dir")
+		assertMissing(t, f.BGPToolsOutput)
+	}
 }
 
 func TestStartupSymlinkedPWD(t *testing.T) {

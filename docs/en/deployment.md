@@ -94,7 +94,13 @@ Use a real directory that only the service can modify.
 `PrivateTmp=true` isolates `/tmp` and `/var/tmp` and systemd cleans them when the service stops.
 See [systemd.exec(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html).
 For each file download, `georoute` creates a `.staging-*` directory (`0700`) inside the cache.
-It publishes complete downloads by atomic rename on the same filesystem.
+After validation, it publishes the SHA-256 content file (`.blob`) and then atomically replaces the request reference (`.ref`).
+Both files use mode `0600`. The reference timestamp sets the refresh interval.
+GeoRoute ignores legacy cache names, including `asns.csv` and `table.jsonl` in `--bgptools-cache-dir`.
+A new credential fingerprint selects a separate `.ref`. Filenames contain no credentials.
+After an upgrade or credential rotation, populate the cache before using `--dry-run`.
+Monitor disk usage. Older content files remain available to concurrent readers.
+Stop all instances before removing unreferenced files.
 It removes temporary files on failure or after reading an uncached download.
 `--dry-run` creates neither directory and rejects file downloads without a fresh cache entry.
 

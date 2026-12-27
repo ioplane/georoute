@@ -12,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -88,6 +89,44 @@ func OpenParent(path string) (*os.Root, string, error) {
 	}
 
 	return root, base, nil
+}
+
+// CanonicalPath resolves existing ancestors before appending missing components.
+func CanonicalPath(path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", fmt.Errorf("get working directory: %w", err)
+		}
+		// Preserve ".." until EvalSymlinks resolves links in both PWD and path.
+		path = wd + string(filepath.Separator) + path
+	}
+	// Lstat distinguishes dangling links from missing files.
+	var suffix string
+	for {
+		_, err := os.Lstat(path)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", fmt.Errorf("inspect path: %w", err)
+		}
+		dir, base := filepath.Split(path)
+		if base == ".." {
+			return "", fmt.Errorf("cannot resolve .. through a missing directory: %w", err)
+		}
+		suffix = filepath.Join(base, suffix)
+		path = strings.TrimRight(dir, string(filepath.Separator))
+		if path == "" {
+			path = string(filepath.Separator)
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("resolve symlinks: %w", err)
+	}
+
+	return filepath.Join(resolved, suffix), nil
 }
 
 // SplitParent validates the final component without resolving the parent.

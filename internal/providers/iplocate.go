@@ -85,67 +85,29 @@ func resolveIPLocateSources(cfg IPLocateConfig) (string, string, bool) {
 	return DefaultIPLocateOpenCountryURL, aSrc, false
 }
 
-func openIPLocateReader(
+func fetchIPLocateArchive(
 	ctx context.Context,
 	fetcher *Fetcher,
-	src string,
-	tok *ipintel.Token,
-	useAuth bool,
-	cacheKey string,
-	ttl time.Duration,
+	spec RequestSpec,
 	fallbackURL string,
-) (io.Reader, func(), error) {
-	fetchURL := src
-	if useAuth && tok != nil && isHTTPURL(src) {
-		var err error
-		fetchURL, err = attachQueryToken(src, "apikey", tok)
+	parse func(io.Reader) error,
+) error {
+	if spec.Token != nil && isHTTPURL(spec.URLOrPath) {
+		src, err := attachQueryToken(spec.URLOrPath, "apikey", spec.Token)
 		if err != nil {
-			return nil, nil, err
+			return err
 		}
+		spec.URLOrPath = src
 	}
-	primaryKey := "iplocate-open-" + cacheKey
-	if useAuth {
-		primaryKey = "iplocate-auth-" + cacheKey
-	}
-	path, cleanupFile, err := fetcher.Open(ctx, RequestSpec{
-		URLOrPath: fetchURL,
-		Token:     tok,
-		CacheKey:  primaryKey,
-		CacheTTL:  ttl,
-	})
-	if err != nil && fallbackURL != "" && isUnauthorizedDownloadErr(err) {
-		// An IPLocate lookup-API key without a commercial data-feed subscription
-		// receives HTTP 401/403 on /download/; when AllowOpen is enabled, fall back
-		// to IPLocate's official daily CC BY 4.0 archive.
-		path, cleanupFile, err = fetcher.Open(ctx, RequestSpec{
-			URLOrPath: fallbackURL,
-			CacheKey:  "iplocate-open-" + cacheKey,
-			CacheTTL:  ttl,
-		})
-	}
-	if err != nil {
-		return nil, nil, err
+	err := fetchStream(ctx, fetcher, spec, csvOpener(spec.URLOrPath), parse)
+	if fallbackURL != "" && isUnauthorizedDownloadErr(err) {
+		spec.URLOrPath = fallbackURL
+		spec.Token = nil
+
+		return fetchStream(ctx, fetcher, spec, csvOpener(fallbackURL), parse)
 	}
 
-	var (
-		r           io.Reader
-		closeStream func()
-	)
-	if strings.HasSuffix(strings.ToLower(path), ".csv") || strings.HasSuffix(strings.ToLower(path), ".csv.gz") {
-		r, closeStream, err = OpenMaybeGzipFile(path)
-	} else {
-		r, closeStream, err = OpenZipSingleCSV(path)
-	}
-	if err != nil {
-		cleanupFile()
-
-		return nil, nil, err
-	}
-
-	return r, func() {
-		closeStream()
-		cleanupFile()
-	}, nil
+	return err
 }
 
 func loadIPLocateASNArchive(
@@ -162,13 +124,14 @@ func loadIPLocateASNArchive(
 	if useAuth && allowOpenFallback && src == DefaultIPLocateAuthASNURL {
 		fallback = DefaultIPLocateOpenASNURL
 	}
-	r, cleanup, err := openIPLocateReader(ctx, fetcher, src, tok, useAuth, "asn.zip", ttl, fallback)
-	if err != nil {
-		return err
+	spec := RequestSpec{URLOrPath: src, CacheKey: "iplocate-asn", CacheTTL: ttl}
+	if useAuth {
+		spec.Token = tok
 	}
-	defer cleanup()
 
-	return ParseIPLocateASNCSV(r, snap)
+	return fetchIPLocateArchive(ctx, fetcher, spec, fallback, func(r io.Reader) error {
+		return ParseIPLocateASNCSV(r, snap)
+	})
 }
 
 func loadIPLocateCountryArchive(
@@ -186,13 +149,11 @@ func loadIPLocateCountryArchive(
 	if useAuth && allowOpenFallback && src == DefaultIPLocateAuthCountryURL {
 		fallback = DefaultIPLocateOpenCountryURL
 	}
-	r, cleanup, err := openIPLocateReader(ctx, fetcher, src, tok, useAuth, "country.zip", ttl, fallback)
-	if err != nil {
-		return err
-	}
-	defer cleanup()
+	spec := RequestSpec{URLOrPath: src, Token: tok, CacheKey: "iplocate-country", CacheTTL: ttl}
 
-	return ParseIPLocateCountryCSV(r, targetCountry, snap)
+	return fetchIPLocateArchive(ctx, fetcher, spec, fallback, func(r io.Reader) error {
+		return ParseIPLocateCountryCSV(r, targetCountry, snap)
+	})
 }
 
 // ParseIPLocateASNCSV populates snap.ASNs from IPLocate's ip-to-asn CSV stream
@@ -220,7 +181,7 @@ func ParseIPLocateASNCSV(r io.Reader, snap *Snapshot) error {
 			return fmt.Errorf("iplocate asn row %d: %w", rows, err)
 		}
 	}
-	if rows == 0 {
+	if len(snap.ASNs) == 0 {
 		return fmt.Errorf("%w: empty iplocate ASN CSV", ErrFormat)
 	}
 
@@ -231,16 +192,16 @@ func consumeIPLocateASNRow(rec []string, snap *Snapshot) error {
 	if len(rec) < iplocateASNMinCols {
 		return fmt.Errorf("%w: iplocate ASN row has %d columns", ErrFormat, len(rec))
 	}
+	if _, err := ParseNetworkOrRange(rec[0], "", ""); err != nil {
+		return err
+	}
 	asn, err := ParseASNCatalogOptional(rec[1])
 	if err != nil {
 		return err
 	}
-	if asn == 0 {
-		return nil
-	}
-	cc := strings.ToUpper(strings.TrimSpace(rec[2]))
-	if !IsExternalCountryCode(cc) {
-		cc = ""
+	cc, err := ipLocateCountry(rec[2], "")
+	if err != nil || asn == 0 {
+		return err
 	}
 	name := strings.TrimSpace(rec[3])
 	org := strings.TrimSpace(rec[4])
@@ -252,6 +213,19 @@ func consumeIPLocateASNRow(rec []string, snap *Snapshot) error {
 	snap.RecordASNInfo(asn, ASNMeta{Country: cc, Org: org, Domain: domain, Provider: pt})
 
 	return nil
+}
+
+func ipLocateCountry(raw, target string) (string, error) {
+	cc := strings.TrimSpace(raw)
+	if cc == provenance.UnallocatedCountry || cc == "-" {
+		return "", nil
+	}
+	effective, ok := EffectiveCountry(cc, target)
+	if !ok {
+		return "", fmt.Errorf("%w: invalid iplocate country", ErrFormat)
+	}
+
+	return effective, nil
 }
 
 // ParseIPLocateCountryCSV appends country CIDR observations from IPLocate's
@@ -278,28 +252,39 @@ func ParseIPLocateCountryCSV(r io.Reader, targetCountry string, snap *Snapshot) 
 				continue
 			}
 		}
-		if len(rec) < iplocateCountryCols || ccIdx >= len(rec) {
-			return fmt.Errorf("%w: malformed iplocate country row %d", ErrFormat, rows+1)
-		}
 		rows++
-		ps, pErr := ParseNetworkOrRange(rec[0], "", "")
-		if pErr != nil {
-			return pErr
+		if rowErr := consumeIPLocateCountryRow(rec, ccIdx, rows, targetCountry, snap); rowErr != nil {
+			return rowErr
 		}
-		effCC, ok := EffectiveCountry(rec[ccIdx], targetCountry)
-		if !ok {
-			continue
-		}
-		snap.Observations = append(snap.Observations, provenance.Observation{
-			Prefix:  ps[0],
-			Source:  provenance.SourceIPLocate,
-			Country: effCC,
-			Policy:  provenance.Policy201,
-		})
 	}
-	if rows == 0 {
+	if len(snap.Observations) == 0 {
 		return fmt.Errorf("%w: empty iplocate country CSV", ErrFormat)
 	}
+
+	return nil
+}
+
+func consumeIPLocateCountryRow(rec []string, ccIdx, row int, targetCountry string, snap *Snapshot) error {
+	if len(rec) < iplocateCountryCols || ccIdx >= len(rec) {
+		return fmt.Errorf("%w: malformed iplocate country row %d", ErrFormat, row)
+	}
+	ps, err := ParseNetworkOrRange(rec[0], "", "")
+	if err != nil {
+		return err
+	}
+	effCC, err := ipLocateCountry(rec[ccIdx], targetCountry)
+	if err != nil {
+		return fmt.Errorf("iplocate country row %d: %w", row, err)
+	}
+	if effCC == "" {
+		return nil
+	}
+	snap.Observations = append(snap.Observations, provenance.Observation{
+		Prefix:  ps[0],
+		Source:  provenance.SourceIPLocate,
+		Country: effCC,
+		Policy:  provenance.Policy201,
+	})
 
 	return nil
 }

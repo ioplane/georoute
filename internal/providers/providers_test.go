@@ -409,8 +409,10 @@ func TestEmptyRangeRejected(t *testing.T) {
 func TestRIRGeofeedMRTandASNCatalog(t *testing.T) {
 	t.Parallel()
 
-	rirData := "2|ripencc|20261226|4|19830705|20261226|+0000\n" +
-		"ripencc|*|ipv4|*|73103|summary\n" +
+	rirData := "2|ripencc|20261226|3|19830705|20261226|+0000\n" +
+		"ripencc|*|ipv4|*|1|summary\n" +
+		"ripencc|*|ipv6|*|1|summary\n" +
+		"ripencc|*|asn|*|1|summary\n" +
 		"ripencc|UZ|asn|64496|2|20200101|allocated\n" +
 		"ripencc|UZ|ipv4|192.0.2.0|256|20200101|allocated\n" +
 		"ripencc|UZ|ipv6|2001:db8:42::|48|20200101|allocated\n"
@@ -752,8 +754,9 @@ func buildMRTEntries(p netip.Prefix, attributes ...[]byte) []byte {
 		out.Write(body)
 	}
 
-	// Subtype 1: PEER_INDEX_TABLE (collector ID 4B, view len 2B = 0, peer count 2B = 0)
-	writeMRTRecord(mrtSubPeerIndexTable, make([]byte, 8))
+	// One IPv4 peer with a two-octet ASN. Every RIB entry references peer zero.
+	peers := []byte{192, 0, 2, 1, 0, 0, 0, 1, 0, 192, 0, 2, 2, 192, 0, 2, 2}
+	writeMRTRecord(mrtSubPeerIndexTable, binary.BigEndian.AppendUint16(peers, 64496))
 
 	// Subtype 2: RIB_IPV4_UNICAST
 	rib := binary.BigEndian.AppendUint32(nil, 1) // sequence
@@ -852,6 +855,21 @@ func TestMRTCorruptPathDiscardsSnapshot(t *testing.T) {
 				t.Fatalf("corrupt path produced %+v, %v", snap, err)
 			}
 		})
+	}
+}
+
+func TestMRTRequiresIndexedPeer(t *testing.T) {
+	t.Parallel()
+	attr := mrtASPath(64496)
+	data := buildMRTEntries(netip.MustParsePrefix("192.0.2.0/24"), attr)
+	ribOffset := mrtHeaderLen + int(binary.BigEndian.Uint32(data[8:12]))
+	badIndex := slices.Clone(data)
+	binary.BigEndian.PutUint16(badIndex[len(data)-len(attr)-ribEntryFixedHdrLen:], 1)
+	for _, stream := range [][]byte{data[ribOffset:], badIndex} {
+		snap, err := ParseMRTTableDumpV2(bytes.NewReader(stream), "UZ", nil)
+		if !errors.Is(err, ErrFormat) || snap != nil {
+			t.Fatalf("invalid peer reference produced %+v, %v", snap, err)
+		}
 	}
 }
 
@@ -1038,33 +1056,30 @@ func verifyIPLocateEntitlementFallback(t *testing.T) {
 	tok := mustToken(t, "iplocate_key_test")
 
 	// Pre-populate open cache key and ensure an authenticated non-fallback call does not reuse it.
-	_, cleanupOpen, err := openIPLocateReader(
-		t.Context(), fetcher, fallbackSrv.URL+"/open.zip", nil, false, "country.zip", time.Hour, "",
-	)
-	if err != nil {
-		t.Fatalf("openIPLocateReader unauth warm failed: %v", err)
+	fallback := fallbackSrv.URL + "/open.zip"
+	spec := RequestSpec{URLOrPath: fallback, CacheKey: "iplocate-country", CacheTTL: time.Hour}
+	parse := func(r io.Reader) error {
+		return ParseIPLocateCountryCSV(r, "UZ", NewSnapshot())
 	}
-	cleanupOpen()
+	if err := fetchIPLocateArchive(t.Context(), fetcher, spec, "", parse); err != nil {
+		t.Fatalf("open cache warm failed: %v", err)
+	}
 	fallbackHits.Store(0)
 
 	// HTTP 500 must fail closed without falling back to the open archive or open cache key.
-	_, _, err = openIPLocateReader(
-		t.Context(), fetcher, authSrv.URL+"/country.zip", tok, true, "country.zip", time.Hour, fallbackSrv.URL+"/open.zip",
-	)
+	spec.URLOrPath = authSrv.URL + "/country.zip"
+	spec.Token = tok
+	err := fetchIPLocateArchive(t.Context(), fetcher, spec, fallback, parse)
 	if err == nil || fallbackHits.Load() != 0 {
 		t.Fatalf("HTTP 500 triggered open fallback (hits=%d, err=%v)", fallbackHits.Load(), err)
 	}
 
 	// HTTP 401/403 entitlement denial must invoke fallbackURL.
 	statusCode.Store(http.StatusUnauthorized)
-	r, cleanup, err := openIPLocateReader(
-		t.Context(), fetcher, authSrv.URL+"/country.zip", tok, true, "country.zip", time.Hour, fallbackSrv.URL+"/open.zip",
-	)
-	if err != nil {
-		t.Fatalf("HTTP 401 did not resolve open fallback: %v", err)
+	err = fetchIPLocateArchive(t.Context(), fetcher, spec, fallback, parse)
+	if err != nil || fallbackHits.Load() != 0 {
+		t.Fatalf("HTTP 401 did not reuse open cache: %v", err)
 	}
-	cleanup()
-	_ = r
 }
 
 func verifyReflectedSecretRedaction(t *testing.T) {

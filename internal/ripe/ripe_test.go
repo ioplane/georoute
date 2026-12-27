@@ -5,11 +5,13 @@ import (
 	"compress/gzip"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -65,8 +67,12 @@ func TestCacheRoundTripStaleCorruptAndSymlink(t *testing.T) {
 	// Corrupt gzip CRC32 trailer must fail closed.
 	var gzBuf bytes.Buffer
 	gz := gzip.NewWriter(&gzBuf)
-	_, _ = gz.Write([]byte(minimalRipeBody))
-	_ = gz.Close()
+	if _, err := gz.Write([]byte(minimalRipeBody)); err != nil {
+		t.Fatal(err)
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
 	rawGz := gzBuf.Bytes()
 	rawGz[len(rawGz)-5] ^= 0xff
 	if err := os.WriteFile(path, rawGz, 0o600); err != nil {
@@ -90,10 +96,164 @@ func TestCacheRoundTripStaleCorruptAndSymlink(t *testing.T) {
 	}
 }
 
+func TestFetchWithCacheWriteFailure(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
+			t.Errorf("response: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	const unsafePath = "https:/example.org/cache?token=confidential"
+	if _, _, err := ReadCached(unsafePath, time.Hour); !errors.Is(err, ErrCacheCorrupt) ||
+		strings.Contains(err.Error(), "confidential") {
+		t.Fatal("unsafe cache read error")
+	}
+	if err := WriteCached(unsafePath, nil); !errors.Is(err, ErrCacheCorrupt) ||
+		strings.Contains(err.Error(), "confidential") {
+		t.Fatal("unsafe cache write error")
+	}
+	opts := FetchOpts{URL: srv.URL, CachePath: t.TempDir(), HTTPTimeout: time.Second}
+	resp, src, _, err := FetchWithCache(t.Context(), opts)
+	if err == nil || resp != nil || src != 0 || !strings.Contains(err.Error(), "write RIPE cache") {
+		t.Fatalf("cache write: response=%v source=%v error=%v", resp, src, err)
+	}
+	opts.ReadOnly = true
+	resp, src, _, err = FetchWithCache(t.Context(), opts)
+	if err != nil || src != SourceFresh || resp == nil {
+		t.Fatalf("read-only fetch: response=%v source=%v error=%v", resp, src, err)
+	}
+}
+
+func TestRetryRedactsCredentials(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			http.Error(w, "confidential", http.StatusServiceUnavailable)
+		case "/redirect":
+			w.Header().Set("Location", "https://%zz/?key=confidential")
+			w.WriteHeader(http.StatusFound)
+		default:
+			if _, err := io.WriteString(w, `{"status":"confidential"}`); err != nil {
+				t.Errorf("response: %v", err)
+			}
+		}
+	}))
+	t.Cleanup(srv.Close)
+	for _, src := range []string{
+		"https://user:confidential@%zz/feed",
+		"https:/example.org/feed?token=confidential",
+		srv.URL + "/status?key=confidential",
+		srv.URL + "/redirect?key=confidential",
+		srv.URL + "/resource?token=confidential",
+	} {
+		_, err := FetchWithRetry(t.Context(), src, "", 2, time.Millisecond, time.Second)
+		if err == nil {
+			t.Fatal("expected a failed request")
+		}
+		for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+			if strings.Contains(cause.Error(), "confidential") {
+				t.Fatal("credential retained by request error")
+			}
+		}
+	}
+	if !strings.Contains(logs.String(), "fetch retry") || strings.Contains(logs.String(), "confidential") {
+		t.Fatal("missing or unsafe retry log")
+	}
+}
+
+func TestRIPECacheRequestIdentity(t *testing.T) {
+	t.Parallel()
+	if _, err := requestIdentity("https://user:p@ss@example.org/feed"); !errors.Is(err, ErrHTTP) {
+		t.Fatalf("unescaped userinfo accepted: %v", err)
+	}
+	if _, err := requestIdentity("https://user:p%40ss@example.org/@feed?key=@"); err != nil {
+		t.Fatalf("escaped userinfo rejected: %v", err)
+	}
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) > 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+
+			return
+		}
+		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
+			t.Errorf("response: %v", err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	base := strings.Replace(srv.URL, "://", "://user:confidential%40ss@", 1)
+	const query = "?resource=UZ&token=confidential"
+	opts := FetchOpts{
+		URL:         base + "/feed" + query,
+		CachePath:   filepath.Join(t.TempDir(), "feed.json.gz"),
+		CacheMaxAge: time.Hour,
+		HTTPTimeout: time.Second,
+	}
+	fresh, freshSrc, _, freshErr := FetchWithCache(t.Context(), opts)
+	if freshErr != nil || freshSrc != SourceFresh {
+		t.Fatalf("populate cache: %v, %v", freshSrc, freshErr)
+	}
+	raw, err := os.ReadFile(opts.CachePath)
+	if err != nil || bytes.Contains(raw, []byte("confidential")) {
+		t.Fatal("unreadable cache or plaintext credential")
+	}
+	opts.ReadOnly = true
+	for _, changed := range []string{
+		base + "/other" + query,
+		base + "/feed?resource=UZ&token=changed",
+		strings.Replace(base, "confidential", "changed", 1) + "/feed" + query,
+	} {
+		opts.URL = changed
+		resp, src, _, fetchErr := FetchWithCache(t.Context(), opts)
+		if !errors.Is(fetchErr, ErrCacheCorrupt) || src != 0 || resp != nil ||
+			strings.Contains(fetchErr.Error(), "confidential") {
+			t.Fatal("fallback accepted another request or exposed credentials")
+		}
+	}
+	before := hits.Load()
+	for _, bad := range []string{
+		"://invalid", "https:/feed", "file:///feed", "https://example.org:65536/feed",
+		base + ":80/feed" + query, "https://[invalid]/feed",
+		strings.Replace(base, "%40", "@", 1) + "/feed" + query,
+		base + "/feed?resource=UZ&token=confidential&bad=%zz",
+	} {
+		opts.URL = bad
+		resp, src, _, fetchErr := FetchWithCache(t.Context(), opts)
+		if !errors.Is(fetchErr, ErrHTTP) || src != 0 || resp != nil || hits.Load() != before ||
+			strings.Contains(fetchErr.Error(), "cache") || strings.Contains(fetchErr.Error(), "confidential") {
+			t.Fatal("invalid request reached transport or cache, or exposed credentials")
+		}
+	}
+	opts.URL = base + "/feed?token=confidential&resource=UZ"
+	if _, src, _, fetchErr := FetchWithCache(t.Context(), opts); fetchErr != nil || src != SourceCache {
+		t.Fatalf("equivalent request: %v, %v", src, fetchErr)
+	}
+	if writeErr := WriteCached(opts.CachePath, fresh); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	if _, _, fetchErr := ReadCached(opts.CachePath, time.Hour); fetchErr != nil {
+		t.Fatal(fetchErr)
+	}
+	if _, _, _, fetchErr := FetchWithCache(t.Context(), opts); !errors.Is(fetchErr, ErrCacheCorrupt) {
+		t.Fatalf("unbound cache accepted for fallback: %v", fetchErr)
+	}
+}
+
 func TestFetchWithCacheFallbackAndValidation(t *testing.T) {
 	t.Parallel()
 
+	var status atomic.Int32
 	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if code := status.Load(); code != 0 {
+			w.WriteHeader(int(code))
+
+			return
+		}
 		_, _ = io.WriteString(w, minimalRipeBody)
 	}))
 	t.Cleanup(okSrv.Close)
@@ -114,13 +274,10 @@ func TestFetchWithCacheFallbackAndValidation(t *testing.T) {
 
 	// 503, 429, and 408 fall back to fresh cache.
 	for _, code := range []int{http.StatusServiceUnavailable, http.StatusTooManyRequests, http.StatusRequestTimeout} {
-		failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			http.Error(w, "transient", code)
-		}))
-		t.Cleanup(failSrv.Close)
+		status.Store(int32(code))
 
 		_, fbSrc, _, fbErr := FetchWithCache(t.Context(), FetchOpts{
-			URL:            failSrv.URL,
+			URL:            okSrv.URL,
 			CachePath:      cachePath,
 			CacheMaxAge:    time.Hour,
 			RetryAttempts:  2,
@@ -133,12 +290,9 @@ func TestFetchWithCacheFallbackAndValidation(t *testing.T) {
 	}
 
 	// 400 permanent client error does NOT fall back to cache.
-	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "bad request", http.StatusBadRequest)
-	}))
-	t.Cleanup(badSrv.Close)
+	status.Store(http.StatusBadRequest)
 	_, _, _, badErr := FetchWithCache(t.Context(), FetchOpts{
-		URL:           badSrv.URL,
+		URL:           okSrv.URL,
 		CachePath:     cachePath,
 		CacheMaxAge:   time.Hour,
 		RetryAttempts: 1,

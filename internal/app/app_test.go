@@ -160,7 +160,7 @@ func TestApplyDefaults(t *testing.T) {
 				FeedURL:                 "https://stat.ripe.net/data/country-resource-list/data.json?resource=RU&v4_format=prefix&sourceapp=ioplane-georoute",
 				LockFile:                "/run/georoute-ru.lock",
 				CacheFile:               "/var/lib/georoute/feed-ru.json.gz",
-				CacheMaxAge:             7 * 24 * time.Hour,
+				CacheMaxStaleAge:        7 * 24 * time.Hour,
 				LastSuccessFile:         "/var/lib/georoute/last-success-ru",
 				ReadyMaxAge:             24 * time.Hour,
 				LogFormat:               telemetry.LogFormatText,
@@ -202,7 +202,7 @@ func TestApplyDefaults(t *testing.T) {
 				FeedURL:                 "https://stat.ripe.net/data/country-resource-list/data.json?resource=KZ&v4_format=prefix&sourceapp=ioplane-georoute",
 				LockFile:                "/run/georoute-kz.lock",
 				CacheFile:               "/var/lib/georoute/feed-kz.json.gz",
-				CacheMaxAge:             7 * 24 * time.Hour,
+				CacheMaxStaleAge:        7 * 24 * time.Hour,
 				LastSuccessFile:         "/var/lib/georoute/last-success-kz",
 				ReadyMaxAge:             24 * time.Hour,
 				LogFormat:               telemetry.LogFormatText,
@@ -893,14 +893,10 @@ func seedBGPTools(t *testing.T, f *Flags) {
 	f.BGPToolsASNs = "64496"
 	f.BGPToolsAgent = "test ops@example.org"
 	f.BGPToolsOutput = filepath.Join(t.TempDir(), "candidates")
-	for name, data := range map[string]string{
+	seedBGPFiles(t, f.BGPToolsCache, map[string]string{
 		"asns.csv":    "asn,name,class\nAS64496,Test,Unknown\n",
 		"table.jsonl": `{"CIDR":"203.0.113.0/24","ASN":64496}`,
-	} {
-		if err := os.WriteFile(filepath.Join(f.BGPToolsCache, name), []byte(data), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	})
 }
 
 func TestBGPToolsPublishAfterTarget(t *testing.T) {

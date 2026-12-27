@@ -68,6 +68,33 @@ GeoRoute rejects the feed if the CIDR cover is empty or contains a default route
 
 Use `--gobgp-policy-filter=201` (or `201,203`) to emit only selected routing policies into the target adapter.
 
+## Provider file cache
+
+GeoRoute checks the URL before any cache lookup.
+The request key includes the adapter, database, canonical origin and path, data selectors such as `file` and `variant`, and authentication mode.
+GeoRoute hashes the bearer token, `Authorization` header and authentication query parameters with SHA-256.
+The request key includes this fingerprint. GeoRoute rejects URLs with user credentials before lookup.
+Open and authenticated IPLocate feeds have separate keys. Rotating a token changes the key. Reordering sources preserves it.
+Custom query selectors also distinguish feeds that share a path.
+
+GeoRoute parses the entire download before publishing it. It checks archive integrity, record validity and nonempty results.
+IP2Location and IP2Proxy reject mixed IPv4 and IPv6 decimal streams, even for rows without a country.
+An IPv6 database may contain mapped IPv4 ranges.
+If validation fails, the refresh fails and the previous reference stays intact.
+On a hit, GeoRoute verifies the content SHA-256 and parses the same open file.
+The `bgp.tools` cache uses the same `.blob` and `.ref` format.
+During DFZ ingestion, GeoRoute skips IPv4 and IPv6 default routes and keeps valid non-default routes.
+
+Default refresh intervals apply when `--cache-refresh-ttl` is zero.
+
+| Files | Interval |
+|---|---|
+| RPKI VRPs (fixed) | `15m` |
+| MRT, `bgp.tools` `table.jsonl` | `2h` |
+| Geofeeds | `6h` |
+| RIR, IPinfo, IPLocate, ASN catalog, blocklists, `bgp.tools` `asns.csv` | `24h` |
+| DB-IP, IP2Location, IP2Proxy | `168h` |
+
 ## Configuring API-key providers
 
 All credentials load from regular mode-`0600` files opened with `O_NOFOLLOW`. Tokens are never accepted on the command line, never written into cache filenames, stripped across cross-origin redirects, redacted from transport errors, and zeroed in memory (`tok.Zero()`) after each cycle.

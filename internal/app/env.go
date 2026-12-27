@@ -47,9 +47,18 @@ func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error 
 		if setErr := fs.Set(fl.Name, trimmed); setErr != nil {
 			applyErr = fmt.Errorf("%w: %s: %w", ErrInvalidEnv, envName, setErr)
 		}
+		visited[fl.Name] = true
 	})
 
-	return applyErr
+	if applyErr != nil {
+		return applyErr
+	}
+	if visited["cache-max-age"] && (visited["cache-refresh-ttl"] || visited["cache-max-stale-age"]) {
+		return fmt.Errorf("%w: --cache-max-age conflicts with --cache-refresh-ttl or --cache-max-stale-age",
+			ErrInvalidStartup)
+	}
+
+	return nil
 }
 
 // FlagEnvName converts a kebab-case flag name into its GEOROUTE_<UPPER_SNAKE> variable name.

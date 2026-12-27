@@ -77,7 +77,7 @@ func allowedInternalImports() map[string][]string {
 		pkgIPIntel:     {pkgCover},
 		pkgManifest:    {},
 		pkgProvenance:  {pkgCover},
-		pkgProviders:   {pkgCover, pkgIPIntel, pkgProvenance},
+		pkgProviders:   {pkgCover, pkgFSIO, pkgIPIntel, pkgProvenance},
 		pkgRepoQuality: {},
 		pkgRIPE:        {pkgCover, pkgFSIO},
 		pkgTelemetry:   {pkgFSIO},

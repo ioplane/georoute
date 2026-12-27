@@ -35,28 +35,15 @@ func FetchGeofeeds(ctx context.Context, fetcher *Fetcher, cfg GeofeedConfig) (*S
 	}
 	snap := NewSnapshot()
 	loaded := 0
-	for idx, rawSrc := range cfg.Sources {
+	for _, rawSrc := range cfg.Sources {
 		src := strings.TrimSpace(rawSrc)
 		if src == "" {
 			continue
 		}
-		path, cleanupFile, err := fetcher.Open(ctx, RequestSpec{
-			URLOrPath: src,
-			CacheKey:  fmt.Sprintf("geofeed-%d.csv", idx),
-			CacheTTL:  ttl,
+		spec := RequestSpec{URLOrPath: src, CacheKey: "geofeed", CacheTTL: ttl}
+		sub, parseErr := fetchParsed(ctx, fetcher, spec, OpenMaybeGzipFile, func(r io.Reader) (*Snapshot, error) {
+			return ParseGeofeedCSV(r, cfg.TargetCountry)
 		})
-		if err != nil {
-			return nil, err
-		}
-		r, closeStream, gzErr := OpenMaybeGzipFile(path)
-		if gzErr != nil {
-			cleanupFile()
-
-			return nil, gzErr
-		}
-		sub, parseErr := ParseGeofeedCSV(r, cfg.TargetCountry)
-		closeStream()
-		cleanupFile()
 		if parseErr != nil {
 			return nil, parseErr
 		}
