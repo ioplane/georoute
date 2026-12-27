@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -104,5 +106,59 @@ func TestAuthentication(t *testing.T) {
 	k.Zero()
 	if !bytes.Equal(buf, make([]byte, 32)) || k.Verify(feed, raw) == nil {
 		t.Fatal("key still active")
+	}
+}
+
+func TestVerifyPairRequiresStableManifest(t *testing.T) {
+	t.Parallel()
+	key, err := ParseKey([]byte(strings.Repeat("ab", 32)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(key.Zero)
+	feed := []byte(`{"prefix":"203.0.113.0/24"}`)
+	first, err := key.Sign(feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := key.Sign(feed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		want   error
+		name   string
+		second []byte
+		failAt int
+		reads  int
+	}{
+		{nil, "stable", first, 0, 3},
+		{ErrInvalid, "new signature for identical payload", next, 0, 3},
+		{io.ErrUnexpectedEOF, "first manifest", first, 1, 1},
+		{io.ErrUnexpectedEOF, "feed", first, 2, 2},
+		{io.ErrUnexpectedEOF, "second manifest", first, 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			reads := 0
+			read := func(kind string) ([]byte, error) {
+				reads++
+				if reads > tc.reads || kind != []string{"manifest", "feed", "manifest"}[reads-1] {
+					t.Fatalf("unexpected read %d of %s", reads, kind)
+				}
+				if reads == tc.failAt {
+					return nil, io.ErrUnexpectedEOF
+				}
+
+				return [][]byte{first, feed, tc.second}[reads-1], nil
+			}
+			got := key.VerifyPair(
+				func() ([]byte, error) { return read("manifest") },
+				func() ([]byte, error) { return read("feed") },
+			)
+			if !errors.Is(got, tc.want) || reads != tc.reads {
+				t.Fatalf("reads=%d, err=%v, want %v", reads, got, tc.want)
+			}
+		})
 	}
 }

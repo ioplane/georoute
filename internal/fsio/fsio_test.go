@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -14,6 +15,95 @@ import (
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
+}
+
+func TestStageFileUsesDestinationDirectory(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	child := filepath.Join(dir, "child")
+	if err := os.Mkdir(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(child, link); err != nil {
+		t.Fatal(err)
+	}
+	path := link + "/../feed"
+	if err := os.WriteFile(path, []byte("old"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	root, base, err := OpenParent(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer CloseQuietly(root)
+	staged, err := StageFile(root, base, []byte("new"), (*os.File).Sync)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, readErr := os.ReadFile(path); readErr != nil || string(data) != "old" {
+		t.Fatalf("live file changed: %q, err=%v", data, readErr)
+	}
+	sibling := filepath.Join(dir, filepath.Base(staged))
+	if data, readErr := ReadRegularBounded(sibling, 3, true); readErr != nil || string(data) != "new" {
+		t.Fatalf("staged sibling: %q, err=%v", data, readErr)
+	}
+	if syncErr := SyncParent(root); syncErr != nil {
+		t.Fatal(syncErr)
+	}
+	if _, _, openErr := OpenParent(filepath.Join(dir, "missing", "feed")); !errors.Is(openErr, os.ErrNotExist) {
+		t.Fatalf("missing parent: %v", openErr)
+	}
+}
+
+func TestOpenParentRejectsNonFileNames(t *testing.T) {
+	t.Parallel()
+	for _, path := range []string{"", ".", "..", t.TempDir() + "/"} {
+		if _, _, err := OpenParent(path); !errors.Is(err, ErrArtifact) {
+			t.Fatalf("expected invalid file name for %q: %v", path, err)
+		}
+	}
+}
+
+func TestAtomicWriteLongName(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), strings.Repeat("a", 240))
+	if err := AtomicWrite(path, []byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "payload" {
+		t.Fatalf("long file name: got %q, err=%v", got, err)
+	}
+}
+
+func TestAtomicWriteJoinsCleanupFailure(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	target := filepath.Join(dir, "feed")
+	if err := os.WriteFile(target, []byte("original"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	deny := func(tmp *os.File, _, _ int) error {
+		name := filepath.Join(dir, filepath.Base(tmp.Name()))
+		if err := os.Remove(name); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Mkdir(name, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(name, "child"), nil, SecretFileMode); err != nil {
+			t.Fatal(err)
+		}
+
+		return syscall.EPERM
+	}
+	err := atomicWriteInternal(target, []byte("replacement"), DefaultConfigMode, deny)
+	if !errors.Is(err, ErrPreserveOwner) || !errors.Is(err, syscall.EPERM) || !errors.Is(err, syscall.ENOTEMPTY) {
+		t.Fatalf("missing metadata or cleanup failure: %v", err)
+	}
+	if got, readErr := os.ReadFile(target); readErr != nil || string(got) != "original" {
+		t.Fatalf("target = %q, err=%v", got, readErr)
+	}
 }
 
 func TestAtomicWriteChownFailure(t *testing.T) {

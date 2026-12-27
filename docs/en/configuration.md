@@ -41,6 +41,12 @@ resolving symbolic links. For a new file, it resolves the nearest existing paren
 the missing components. GeoRoute rejects `..` after a missing directory. A collision reports both flags and exits
 with code `2`. Broken links and resolution errors also stop startup.
 
+If two or more artifacts share a physical directory, use ASCII file names that differ even when
+compared without regard to case. This rule also applies through directory aliases. Keep
+`--target-output`, `--manifest-out`, `--manifest-key-file`, `--last-success-file` and `--bgptools-output`
+outside `--sources-cache-dir`, `--bgptools-cache-dir` and their subdirectories. The RIPE cache uses
+a single file (`--cache-file`). Other artifacts may share its directory.
+
 ## Core, country, and FRR/nftables flags
 
 | Flag | Environment variable | Default | Purpose |
@@ -153,7 +159,7 @@ Invalid combinations exit with code `2` before the first cycle.
 |---|---|---|---|
 | `--target` | `frr` | `frr`, `file`, `gobgp-feed`, `iosxe` | Output adapter selection. |
 | `--mode` / `--target-mode` | `apply` | `frr`: `apply`; `file`/`gobgp-feed`: `render`; `iosxe`: `render\|apply` | Execution mode validated fail-closed at startup. |
-| `--target-output` | `-` | `render` targets | Output file path (atomic write) or `-` for stdout. |
+| `--target-output` | `-` | `render` targets | File path. Use `-` for stdout only without `--manifest-out`. |
 | `--gobgp-community` | `""` | `gobgp-feed` | Comma-separated canonical `uint16:uint16` communities. |
 | `--gobgp-local-pref` | `""` | `gobgp-feed` | Decimal `uint32` BGP local preference. |
 | `--gobgp-next-hop` | `""` | `gobgp-feed` | IPv4 or IPv6 next-hop matching `--gobgp-family`. |
@@ -173,6 +179,16 @@ Invalid combinations exit with code `2` before the first cycle.
 | `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` (`apply`) | Router SSH endpoint and username. |
 | `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Mandatory `0600` private key and `known_hosts` verification file. |
 | `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | SSH session timeout and post-check `write memory` toggle. |
+
+### Signed GoBGP output
+
+With `--manifest-out`, set `--target-output` to a separate file. If you omit the path or specify `-`,
+GeoRoute exits with code `2` before writing files or stdout. Use one writer per pair or share `--lock-file`.
+The feed directory must support hard links for rollback. The two files may reside in different directories.
+
+Run `--verify-manifest` with `--verify-feed` before import. If verification fails during an update,
+discard the read and verify the entire pair again after publication. Import only the verified snapshot.
+See [publication and recovery](security/threat-model.md).
 
 ### IOS XE apply and verification
 

@@ -411,13 +411,12 @@ func downloadAndParse(
 		return fmt.Errorf("stage cache: %w", err)
 	}
 	tmpName := tmp.Name()
-	defer fsio.RemoveQuietly(tmpName)
 
 	if err := errors.Join(parse(io.TeeReader(resp.Body, tmp)), tmp.Sync(), tmp.Close()); err != nil {
-		return fmt.Errorf("validate download: %w", err)
+		return errors.Join(fmt.Errorf("validate download: %w", err), fsio.RemoveTemp(os.Remove, tmpName))
 	}
 	if err := os.Rename(tmpName, publishPath); err != nil {
-		return fmt.Errorf("publish cache: %w", err)
+		return errors.Join(fmt.Errorf("publish cache: %w", err), fsio.RemoveTemp(os.Remove, tmpName))
 	}
 
 	return nil

@@ -4,6 +4,7 @@ package fsio
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -55,71 +57,140 @@ func atomicWriteInternal(
 	defaultMode os.FileMode,
 	chown func(*os.File, int, int) error,
 ) error {
-	mode, owner, err := detectExistingFileMeta(path, defaultMode)
+	root, base, err := OpenParent(path)
 	if err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*")
+	tmpName, err := stageFile(root, base, data, defaultMode, chown, (*os.File).Sync)
 	if err != nil {
-		return fmt.Errorf("create temp: %w", err)
+		return errors.Join(err, root.Close())
 	}
-	tmpName := tmp.Name()
-	cleanup := func() {
-		CloseQuietly(tmp)
-		RemoveQuietly(tmpName)
+	if renameErr := root.Rename(tmpName, base); renameErr != nil {
+		return errors.Join(fmt.Errorf("rename: %w", renameErr), RemoveTemp(root.Remove, tmpName), root.Close())
 	}
 
-	if _, err := tmp.Write(data); err != nil {
-		cleanup()
-
-		return fmt.Errorf("write tmp: %w", err)
-	}
-	if err := tmp.Chmod(mode); err != nil {
-		cleanup()
-
-		return fmt.Errorf("chmod tmp: %w", err)
-	}
-	if owner != nil {
-		if chownErr := chown(tmp, int(owner.Uid), int(owner.Gid)); chownErr != nil {
-			cleanup()
-
-			return fmt.Errorf("%w: chown %s: %w", ErrPreserveOwner, path, chownErr)
-		}
-	}
-	if err := tmp.Sync(); err != nil {
-		cleanup()
-
-		return fmt.Errorf("sync tmp: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		RemoveQuietly(tmpName)
-
-		return fmt.Errorf("close tmp: %w", err)
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		RemoveQuietly(tmpName)
-
-		return fmt.Errorf("rename: %w", err)
+	if err = root.Close(); err != nil {
+		return fmt.Errorf("close parent of %s: %w", path, err)
 	}
 
 	return nil
 }
 
-func detectExistingFileMeta(path string, fallback os.FileMode) (os.FileMode, *unix.Stat_t, error) {
-	var stat unix.Stat_t
-	err := unix.Lstat(path, &stat)
+// OpenParent pins the destination directory and returns the final component separately.
+func OpenParent(path string) (*os.Root, string, error) {
+	dir, base, err := SplitParent(path)
+	if err != nil {
+		return nil, "", err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, "", fmt.Errorf("%w: open parent of %s: %w", ErrPreserveOwner, path, err)
+	}
+
+	return root, base, nil
+}
+
+// SplitParent validates the final component without resolving the parent.
+func SplitParent(path string) (string, string, error) {
+	// Preserve ".." after symlinks until the kernel resolves the parent.
+	dir, base := filepath.Split(path)
+	if base == "" || base == "." || base == ".." {
+		return "", "", fmt.Errorf("%w: expected a file name at %s", ErrArtifact, path)
+	}
+	if dir == "" {
+		dir = "."
+	}
+
+	return dir, base, nil
+}
+
+// StageFile prepares a synced sibling with AtomicWrite's metadata policy.
+// The caller must rename or remove the returned name relative to root.
+func StageFile(root *os.Root, base string, data []byte, syncFile func(*os.File) error) (string, error) {
+	return stageFile(root, base, data, DefaultConfigMode, (*os.File).Chown, syncFile)
+}
+
+func stageFile(
+	root *os.Root,
+	base string,
+	data []byte,
+	defaultMode os.FileMode,
+	chown func(*os.File, int, int) error,
+	syncFile func(*os.File) error,
+) (string, error) {
+	mode, owner, err := detectExistingFileMeta(root, base, defaultMode)
+	if err != nil {
+		return "", err
+	}
+	name := ".georoute-tmp-" + rand.Text()
+	tmp, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, SecretFileMode)
+	if err != nil {
+		return "", fmt.Errorf("create temp: %w", err)
+	}
+	writeErr := writeStaged(tmp, data, mode, owner, chown, syncFile)
+	if err = errors.Join(writeErr, tmp.Close()); err != nil {
+		return "", errors.Join(err, RemoveTemp(root.Remove, name))
+	}
+
+	return name, nil
+}
+
+func writeStaged(
+	tmp *os.File,
+	data []byte,
+	mode os.FileMode,
+	owner *syscall.Stat_t,
+	chown func(*os.File, int, int) error,
+	syncFile func(*os.File) error,
+) error {
+	if _, err := tmp.Write(data); err != nil {
+		return fmt.Errorf("write tmp: %w", err)
+	}
+	if err := tmp.Chmod(mode); err != nil {
+		return fmt.Errorf("chmod tmp: %w", err)
+	}
+	if owner != nil {
+		if err := chown(tmp, int(owner.Uid), int(owner.Gid)); err != nil {
+			return fmt.Errorf("%w: chown %s: %w", ErrPreserveOwner, tmp.Name(), err)
+		}
+	}
+	if err := syncFile(tmp); err != nil {
+		return fmt.Errorf("sync tmp: %w", err)
+	}
+
+	return nil
+}
+
+// SyncParent persists directory entries after publication or rollback.
+func SyncParent(root *os.Root) error {
+	dir, err := root.Open(".")
+	if err != nil {
+		return fmt.Errorf("open pinned directory %s: %w", root.Name(), err)
+	}
+	if err = errors.Join(dir.Sync(), dir.Close()); err != nil {
+		return fmt.Errorf("sync directory %s: %w", root.Name(), err)
+	}
+
+	return nil
+}
+
+func detectExistingFileMeta(root *os.Root, base string, fallback os.FileMode) (os.FileMode, *syscall.Stat_t, error) {
+	info, err := root.Lstat(base)
 	if errors.Is(err, os.ErrNotExist) {
 		return fallback, nil, nil
 	}
 	if err != nil {
-		return 0, nil, fmt.Errorf("%w: lstat %s: %w", ErrPreserveOwner, path, err)
+		return 0, nil, fmt.Errorf("%w: lstat %s: %w", ErrPreserveOwner, base, err)
 	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
-		return 0, nil, fmt.Errorf("%w: expected regular file at %s", ErrArtifact, path)
+	if !info.Mode().IsRegular() {
+		return 0, nil, fmt.Errorf("%w: expected regular file at %s", ErrArtifact, base)
+	}
+	owner, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, nil, fmt.Errorf("%w: stat %s", ErrPreserveOwner, base)
 	}
 
-	return os.FileMode(stat.Mode).Perm(), &stat, nil
+	return info.Mode().Perm(), owner, nil
 }
 
 // ReadRegularBounded opens path with O_NOFOLLOW | O_NONBLOCK, verifies it is a
@@ -224,11 +295,14 @@ func CloseQuietly(c io.Closer) {
 	}
 }
 
-// RemoveQuietly removes path on best-effort temp cleanup paths.
-func RemoveQuietly(path string) {
-	if path != "" {
-		if err := os.Remove(path); err != nil {
-			return // fail-silent-ok: best-effort temp file cleanup on error or post-rename path
-		}
+// RemoveTemp removes an unpublished file or snapshot if it still exists.
+func RemoveTemp(remove func(string) error, name string) error {
+	if name == "" {
+		return nil
 	}
+	if err := remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove temporary file %s: %w", name, err)
+	}
+
+	return nil
 }

@@ -29,8 +29,9 @@ const (
 )
 
 var (
+	// ErrInvalid reports an invalid envelope, mismatched feed or unstable manifest.
+	ErrInvalid = errors.New("invalid manifest")
 	errKey     = errors.New("expected a 32-byte manifest key in hex")
-	errInvalid = errors.New("invalid manifest")
 	errNumber  = errors.New("expected a safe JSON integer")
 )
 
@@ -135,6 +136,31 @@ func (k Key) Sign(feed []byte) ([]byte, error) {
 	}.encode()
 }
 
+// VerifyPair authenticates a feed between two reads of the same manifest.
+// Each read must return an independent snapshot.
+func (k Key) VerifyPair(readManifest, readFeed func() ([]byte, error)) error {
+	first, err := readManifest()
+	if err != nil {
+		return fmt.Errorf("read manifest: %w", err)
+	}
+	feed, err := readFeed()
+	if err != nil {
+		return fmt.Errorf("read feed: %w", err)
+	}
+	if err = k.Verify(feed, first); err != nil {
+		return fmt.Errorf("verify: %w", err)
+	}
+	last, err := readManifest()
+	if err != nil {
+		return fmt.Errorf("reread manifest: %w", err)
+	}
+	if !bytes.Equal(first, last) {
+		return fmt.Errorf("%w: manifest changed during verification", ErrInvalid)
+	}
+
+	return nil
+}
+
 // Verify authenticates the complete canonical payload and strict envelope.
 func (k Key) Verify(feed, raw []byte) error {
 	canonical, err := Canonical(raw)
@@ -144,18 +170,18 @@ func (k Key) Verify(feed, raw []byte) error {
 	var e envelope
 	err = json.Unmarshal(canonical, &e)
 	if err != nil {
-		return errInvalid
+		return ErrInvalid
 	}
 	expected, err := e.encode()
 	if err != nil {
 		return err
 	}
 	if !bytes.Equal(expected, canonical) {
-		return errInvalid
+		return ErrInvalid
 	}
 	salt, err := hex.DecodeString(e.Salt)
 	if err != nil || len(salt) != manifestSaltBytes || hex.EncodeToString(salt) != e.Salt {
-		return errInvalid
+		return ErrInvalid
 	}
 	payload, err := Canonical(feed)
 	if err != nil {
@@ -163,14 +189,14 @@ func (k Key) Verify(feed, raw []byte) error {
 	}
 	digest := sha256.Sum256(payload)
 	if hex.EncodeToString(digest[:]) != e.Digest {
-		return errInvalid
+		return ErrInvalid
 	}
 	tag, err := k.tag(digest, salt, domain)
 	if err != nil {
 		return err
 	}
 	if subtle.ConstantTimeCompare([]byte(e.MAC), []byte(hex.EncodeToString(tag))) != 1 {
-		return errInvalid
+		return ErrInvalid
 	}
 
 	return nil

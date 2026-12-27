@@ -270,7 +270,7 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 	fs.StringVar(&flags.NftBinary, "nft-binary", "", "path to nft binary (default /usr/sbin/nft)")
 	fs.StringVar(&flags.Target, "target", "", "prefix-loader target: frr|file|iosxe|gobgp-feed (default frr)")
 	RegisterFeedFlags(fs, flags)
-	fs.StringVar(&flags.TargetOutput, "target-output", "", "rendered target artifact path; '-' writes to stdout")
+	fs.StringVar(&flags.TargetOutput, "target-output", "", "output path; '-' writes to stdout without --manifest-out")
 	registerIOSXEFlags(fs, flags)
 	fs.DurationVar(&flags.RefreshInterval, "refresh-interval", 0,
 		"when >0, re-run the work pipeline on an internal ticker (daemon mode); 0 runs once")
@@ -541,6 +541,14 @@ func ValidateCountry(country string) error {
 	if strings.EqualFold(country, provenance.SyntheticForeignCountry) ||
 		strings.EqualFold(country, provenance.UnallocatedCountry) {
 		return fmt.Errorf("%w: reserved country code %q is not routable", ErrInvalidCountry, country)
+	}
+
+	return nil
+}
+
+func (f *Flags) validateSignedDestination() error {
+	if f.ManifestOut != "" && (f.TargetOutput == "" || f.TargetOutput == TargetOutputStdout) {
+		return fmt.Errorf("%w: --manifest-out requires a file for --target-output", ErrInvalidStartup)
 	}
 
 	return nil

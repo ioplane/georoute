@@ -354,41 +354,28 @@ func WriteCached(path string, resp *Response) error {
 		return fmt.Errorf("create temp cache: %w", err)
 	}
 	tmpName := tmp.Name()
-	cleanup := func() {
-		fsio.CloseQuietly(tmp)
-		fsio.RemoveQuietly(tmpName)
+	cleanup := func(cause error) error {
+		return errors.Join(cause, tmp.Close(), fsio.RemoveTemp(os.Remove, tmpName))
 	}
 
 	gz := gzip.NewWriter(tmp)
 	if err := json.NewEncoder(gz).Encode(resp); err != nil {
-		cleanup()
-
-		return fmt.Errorf("encode cache: %w", err)
+		return cleanup(fmt.Errorf("encode cache: %w", err))
 	}
 	if err := gz.Close(); err != nil {
-		cleanup()
-
-		return fmt.Errorf("close gzip: %w", err)
+		return cleanup(fmt.Errorf("close gzip: %w", err))
 	}
 	if err := tmp.Chmod(fsio.DefaultConfigMode); err != nil {
-		cleanup()
-
-		return fmt.Errorf("chmod cache: %w", err)
+		return cleanup(fmt.Errorf("chmod cache: %w", err))
 	}
 	if err := tmp.Sync(); err != nil {
-		cleanup()
-
-		return fmt.Errorf("sync cache: %w", err)
+		return cleanup(fmt.Errorf("sync cache: %w", err))
 	}
 	if err := tmp.Close(); err != nil {
-		fsio.RemoveQuietly(tmpName)
-
-		return fmt.Errorf("close cache: %w", err)
+		return errors.Join(fmt.Errorf("close cache: %w", err), fsio.RemoveTemp(os.Remove, tmpName))
 	}
 	if err := os.Rename(tmpName, path); err != nil {
-		fsio.RemoveQuietly(tmpName)
-
-		return fmt.Errorf("rename cache: %w", err)
+		return errors.Join(fmt.Errorf("rename cache: %w", err), fsio.RemoveTemp(os.Remove, tmpName))
 	}
 
 	return nil

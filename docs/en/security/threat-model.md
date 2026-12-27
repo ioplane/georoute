@@ -35,6 +35,40 @@ flowchart TD
     CIDR --> IOSXE
 ```
 
+## Signed feed publication and recovery
+
+The v1 manifest authenticates the SHA-256 digest of the RFC 8785 canonical feed with HMAC-SHA-256.
+The digest identifies the content. Signing the same content again changes the salt and the manifest.
+
+1. Before loading sources, GeoRoute rejects outputs and signing keys inside the provider and
+   bgp.tools cache directories. In a shared physical directory, artifact file names must use only
+   ASCII and differ without regard to case. This prevents collisions from Unicode normalization.
+2. After signing, GeoRoute shares a directory handle only for identical parent paths. It preserves
+   `..` after symbolic links. Before staging, it checks both open directories against their paths
+   and both destinations against the other artifacts, including the key and the last-success file.
+   It uses the same handles through cleanup and rollback. It preserves ownership and permissions
+   and calls `fsync` on both staged files before replacing either one.
+3. GeoRoute saves the previous feed with a hard link and renames the feed. Before renaming the
+   manifest, it checks that the manifest path does not identify the new feed. After both renames,
+   it removes the snapshot and syncs both parent directories.
+4. If this check or the manifest rename fails, GeoRoute restores the previous feed by atomic rename or removes the
+   new feed on first publication. It reports both errors if rollback fails and stops the refresh loop.
+
+Each rename is atomic. A process crash between renames can leave a mixed pair. A system crash or power
+loss before both directory syncs complete can lose either rename. If a directory sync fails after both
+renames, GeoRoute reports the error and leaves the new pair in place. Its durability is uncertain.
+
+Readers can see different generations between renames. `--verify-manifest` reads the manifest,
+authenticates the feed and reads the manifest again. A digest or MAC mismatch, a read error or any change in
+manifest bytes fails verification. Verification covers only the bytes read. A later open can see another feed.
+
+After a crash, power loss, failed rollback or directory sync error, stop imports and verify the pair.
+If verification fails, restore a known valid pair or republish both files before retrying.
+
+Parent directories and symlink targets of all configured output and cache paths must remain stable
+throughout each refresh cycle. This applies to paths set by `--target-output`, `--manifest-out`,
+`--last-success-file` and `--bgptools-output`, and to cache directories.
+
 ## Threats and fail-closed mitigations
 
 | Threat | Consequence if unmitigated | Implemented control |

@@ -46,15 +46,24 @@ func RunCLI(sigCtx context.Context, args []string, version string) int {
 	if parseErr := fs.Parse(args); parseErr != nil {
 		return 2
 	}
-	if showVersion {
-		_, _ = fmt.Fprintln(os.Stdout, version)
+	if !showVersion {
+		if envErr := ApplyEnv(fs); envErr != nil {
+			_, _ = fmt.Fprintln(os.Stderr, envErr) // fail-silent-ok: exits with failure
 
-		return 0
+			return 2
+		}
 	}
-	if envErr := ApplyEnv(fs); envErr != nil {
-		_, _ = fmt.Fprintln(os.Stderr, envErr) // fail-silent-ok: exits with failure
+	if err := flags.validateSignedDestination(); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
 
 		return 2
+	}
+	if showVersion {
+		if _, err := fmt.Fprintln(os.Stdout, version); err != nil {
+			return 1
+		}
+
+		return 0
 	}
 	if err := validateHTTPFlags(sigCtx, flags); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
@@ -231,7 +240,7 @@ func buildCycleWork(
 				m.ObserveRun(telemetry.ResultError, time.Since(runStart))
 			}
 			lastRunOK.Store(false)
-			if errors.Is(runErr, frr.ErrRollbackFailed) {
+			if errors.Is(runErr, frr.ErrRollbackFailed) || errors.Is(runErr, errFeedRollback) {
 				onRollbackFailure()
 			}
 
