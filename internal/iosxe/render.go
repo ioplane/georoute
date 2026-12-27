@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -43,6 +44,7 @@ const (
 	StaticRouteNameBase = "GEOROUTE_%s"
 
 	iosxeDenyTailSeq = 999999
+	iosxeDenyTail    = "deny 0.0.0.0/0 le 32"
 	maxTCPPort       = 65535
 	ipv4Bits         = 32
 	asnDecimalBase   = 10
@@ -212,9 +214,9 @@ func RenderPrefixList(name string, prefixes []netip.Prefix, seqStep int) string 
 	for i, p := range prefixes {
 		_, _ = fmt.Fprintf(&sb, "ip prefix-list %s seq %d permit %s\n", name, (i+1)*seqStep, p.String())
 	}
-	_, _ = fmt.Fprintf(&sb, "ip prefix-list %s seq %d deny 0.0.0.0/0 le 32\n", name, iosxeDenyTailSeq)
+	sb.WriteString("ip prefix-list " + name + " seq " + strconv.Itoa(iosxeDenyTailSeq) + " " + iosxeDenyTail)
 
-	return strings.TrimRight(sb.String(), "\n")
+	return sb.String()
 }
 
 // RenderRouteMap renders an IOS XE permit + explicit deny route-map stanza matching prefixList.
@@ -290,12 +292,17 @@ func ipv4MaskDotted(bits int) string {
 	return net.IP(net.CIDRMask(clamped, ipv4Bits)).String()
 }
 
+func (cfg Config) renderedStaticMap() string {
+	if cfg.StaticNextHop != "" || cfg.BGPAS != "" {
+		return cfg.StaticRouteMap
+	}
+
+	return ""
+}
+
 // RenderCandidate assembles the complete Cisco IOS XE configuration candidate.
 func RenderCandidate(cfg Config, prefixes []netip.Prefix) string {
-	staticRouteMap := ""
-	if cfg.StaticNextHop != "" || cfg.BGPAS != "" {
-		staticRouteMap = cfg.StaticRouteMap
-	}
+	staticRouteMap := cfg.renderedStaticMap()
 	parts := []string{
 		RenderPrefixList(cfg.PrefixList, prefixes, DefaultSeqStep),
 		RenderStaticRoutes(prefixes, cfg.StaticNextHop, cfg.StaticRouteName, cfg.StaticTag),
@@ -315,4 +322,29 @@ func RenderCandidate(cfg Config, prefixes []netip.Prefix) string {
 	}
 
 	return strings.Join(out, "\n")
+}
+
+func buildApplyScript(cfg Config, candidate string, current, want ManagedState) string {
+	commands := []string{"terminal length 0", "configure terminal"}
+	if !cfg.ReplacePrefixList {
+		for seq, entry := range current.prefixes {
+			if want.prefixes[seq] != entry {
+				commands = append(commands, "no ip prefix-list "+cfg.PrefixList)
+
+				break
+			}
+		}
+	}
+
+	var removals []string
+	for route := range current.routes {
+		if _, keep := want.routes[route]; !keep {
+			removals = append(removals, "no "+route)
+		}
+	}
+	slices.Sort(removals)
+	commands = append(commands, removals...)
+	commands = append(commands, candidate, "end", "exit")
+
+	return strings.Join(commands, "\n") + "\n"
 }

@@ -133,70 +133,39 @@ func TestValidateAndApplyGuards(t *testing.T) {
 	}
 }
 
-func TestBuildAndVerifyApplyAndSaveOutput(t *testing.T) {
+func TestVerifySaveOutput(t *testing.T) {
 	t.Parallel()
-	cfg := Config{
-		PrefixList:      iosxeRUPrefixListTest,
-		RouteMap:        iosxeRUOutRouteMapTest,
-		VRFLeakRouteMap: iosxeGlobalToTransitTest,
-		StaticRouteMap:  iosxeRUStaticRouteMapTest,
-		StaticRouteName: iosxeRUStaticRouteNameTest,
-		BGPAS:           docBGPASN,
-	}
-	candidate := "ip prefix-list " + iosxeRUPrefixListTest + " seq 10 permit 203.0.113.0/24\n" +
-		"ip route 203.0.113.0 255.255.255.0 192.0.2.1 name " + iosxeRUStaticRouteNameTest + "\n" +
-		"route-map " + iosxeRUStaticRouteMapTest + " permit 10\n" +
-		" match ip address prefix-list " + iosxeRUPrefixListTest
-	gotScript := BuildApplyScript(cfg, candidate)
-	for _, marker := range []string{
-		"terminal length 0\nconfigure terminal\n",
-		"ip route 203.0.113.0 255.255.255.0 192.0.2.1 name " + iosxeRUStaticRouteNameTest,
-		"\nend\nshow ip prefix-list " + iosxeRUPrefixListTest,
-		"\nshow route-map " + iosxeRUOutRouteMapTest,
-		"\nshow route-map " + iosxeGlobalToTransitTest,
-		"\nshow route-map " + iosxeRUStaticRouteMapTest,
-		"\nshow running-config | section ^router bgp\nexit\n",
+	for _, out := range []string{
+		"Building configuration...\n",
+		"write memory\nexit\n",
+		"edge#[OK]\n",
+		"[OK]\nedge#write memory\nexit\n",
+		"[OK]\nedge# write memory\nedge#exit",
+		"[OK]\nedge#exit",
+		"terminal length 0\n[OK]\nexit",
+		"edge# terminal length 0\n[OK]\nedge#exit",
+		"edge#write memory\nedge#[OK]\n",
+		"edge#write memory\nedge# [Failed]\n[OK]\n",
+		"edge#write memory\nBuilding configuration...[Failed]\n[OK]\n",
+		"edge#write memory\n[OK]\nedge# %Error saving configuration",
+		"not saved [OK]\n",
+		"[OK]\nBuilding configuration...\n",
+		"[OK]\n% Error writing startup-config\n",
+		"Failed\n[OK]\n",
 	} {
-		if !strings.Contains(gotScript, marker) {
-			t.Fatalf("BuildApplyScript() missing %q in %q", marker, gotScript)
+		if err := VerifySaveOutput(out); !errors.Is(err, ErrSaveRejected) {
+			t.Errorf("VerifySaveOutput(%q) = %v, want ErrSaveRejected", out, err)
 		}
 	}
 
-	validOut := strings.Join([]string{
-		"edge-rtr#show ip prefix-list " + iosxeRUPrefixListTest,
-		"ip prefix-list " + iosxeRUPrefixListTest + ": 2 entries",
-		"   seq 10 permit 203.0.113.0/24",
-		"edge-rtr#show route-map " + iosxeRUOutRouteMapTest,
-		"route-map " + iosxeRUOutRouteMapTest + ", permit, sequence 20",
-		"route-map " + iosxeGlobalToTransitTest + ", permit, sequence 20",
-		"route-map " + iosxeRUStaticRouteMapTest + ", permit, sequence 10",
-		"router bgp " + docBGPASN,
-		" redistribute static route-map " + iosxeRUStaticRouteMapTest,
-	}, "\n")
-	if err := VerifyApplyOutput(cfg, validOut); err != nil {
-		t.Fatalf("VerifyApplyOutput() error = %v", err)
-	}
-
-	echoOnly := strings.Join([]string{
-		"show ip prefix-list " + iosxeRUPrefixListTest,
-		"show route-map " + iosxeRUOutRouteMapTest,
-		"show route-map " + iosxeGlobalToTransitTest,
-		"show route-map " + iosxeRUStaticRouteMapTest,
-	}, "\n")
-	if err := VerifyApplyOutput(cfg, echoOnly); !errors.Is(err, ErrPostcheckFailed) {
-		t.Fatalf("echo-only output got %v, want ErrPostcheckFailed", err)
-	}
-
-	rawSecret := "% Invalid input detected\n neighbor 192.0.2.2 password 7 01100F175804"
-	err := VerifyApplyOutput(Config{PrefixList: iosxeRUPrefixListTest, RouteMap: iosxeRUOutRouteMapTest}, rawSecret)
-	if !errors.Is(err, ErrApplyRejected) || strings.Contains(err.Error(), "01100F175804") {
-		t.Fatalf("VerifyApplyOutput(secret) = %v", err)
-	}
-
-	if err := VerifySaveOutput("Building configuration...\n[OK]\n"); err != nil {
-		t.Fatalf("valid save output rejected: %v", err)
-	}
-	if err := VerifySaveOutput("write memory\nexit\n"); !errors.Is(err, ErrSaveRejected) {
-		t.Fatalf("unconfirmed save output got %v, want ErrSaveRejected", err)
+	for _, out := range []string{
+		"edge#write memory\r\nBuilding configuration...\r\n[OK]\r\nedge#exit\r\n",
+		"edge#  write memory\n[OK]\nedge# exit",
+		"write memory\n[OK]\nexit",
+		"Building configuration...\n[OK]",
+	} {
+		if err := VerifySaveOutput(out); err != nil {
+			t.Errorf("valid save output %q rejected: %v", out, err)
+		}
 	}
 }

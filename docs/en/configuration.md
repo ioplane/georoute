@@ -169,6 +169,30 @@ Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk 
 | `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Mandatory `0600` private key and `known_hosts` verification file. |
 | `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | SSH session timeout and post-check `write memory` toggle. |
 
+### IOS XE apply and verification
+
+Reserve the prefix-list and static route name for one feed. Apply removes obsolete routes with that exact name,
+including the last routes when you disable the static next hop. A different name leaves the old routes unmanaged.
+Use a maintenance window. A failed apply can change the running configuration without saving it.
+
+1. GeoRoute reads the running configuration over SSH. It rejects malformed entries in the managed list before any change.
+   Each entry needs a unique positive sequence number, `permit` or `deny`, and an IPv4 network.
+   Only the generated tail deny allows `le 32`. GeoRoute rebuilds the list if it finds obsolete entries.
+   The replacement flag forces a rebuild. Offline render has no device state and cannot remove obsolete routes.
+2. GeoRoute removes obsolete named routes and applies the candidate. A separate SSH session reads the configuration again.
+   Command echoes cannot confirm an update. The response must include the final `end`.
+3. Every prefix, sequence number, tail deny, named route, next hop and tag must match the candidate.
+   For a static next hop or BGP, the entire static route-map must match, including all clauses and subcommands.
+   GeoRoute checks the required outbound and VRF clauses and allows other clauses in those maps.
+   With BGP, the configured ASN must redistribute static routes through the static route-map in the IPv4 address family.
+4. Only a successful check allows `--iosxe-save-config` to run `write memory`.
+   The final response must be `[OK]`. If the router shows prompts or echoes commands, `write memory` must precede `[OK]`.
+   A diagnostic line starting with `%` stops the operation. A `%` inside a description is allowed.
+
+Each SSH session shares an 8 MiB limit across stdout and stderr. Overflow fails the operation.
+The 30s default timeout covers each connection, channel open, PTY request, shell startup and command run.
+An earlier cycle deadline takes precedence.
+
 ## Prometheus metrics and exit codes
 
 When `--http-addr` is set, `/metrics` exports:
