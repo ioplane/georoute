@@ -149,6 +149,8 @@ jobs:
     permissions:
       contents: write
       packages: write
+      id-token: write
+      attestations: write
     env:
       GOCACHEPROG: ""
       GOENV: "off"
@@ -256,3 +258,38 @@ jobs:
           GOCACHE: ${{ runner.temp }}/go-build-release
           GOMODCACHE: ${{ runner.temp }}/go-mod-release
         run: go run ./cmd/cimetadata helm-publish -chart deploy/helm/georoute
+
+      - name: Install Cosign v3.1.7 for keyless OIDC signing
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+
+      - name: Attest SLSA build provenance for release archives, packages, and SBOMs
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ./dist/SHA256SUMS
+
+      - name: Attest SLSA build provenance for multi-arch OCI images
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ./dist/digests.txt
+
+      - name: Attest SLSA build provenance for Helm chart archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: ./dist/helm/georoute-*.tgz
+
+      - name: Attest SLSA build provenance for Helm OCI chart
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: ./dist/helm-digests.txt
+
+      - name: Sign release checksums and OCI images and Helm chart with Cosign
+        env:
+          EXPECTED_TAG: ${{ needs.release-please.outputs.tag_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GOCACHEPROG: ""
+          GOENV: "off"
+          GOCACHE: ${{ runner.temp }}/go-build-release
+          GOMODCACHE: ${{ runner.temp }}/go-mod-release
+        run: go run ./cmd/cimetadata cosign-sign -checksums dist/SHA256SUMS -oci-digests dist/digests.txt -helm-digests dist/helm-digests.txt -helm-dir dist/helm

@@ -66,6 +66,32 @@ flowchart TD
 docker pull ghcr.io/ioplane/georoute:latest
 ```
 
+### Проверка релиза перед установкой
+
+Скачайте `SHA256SUMS`, `SHA256SUMS.sigstore.json` и все файлы из списка для выбранной версии.
+В примере используется `v2.3.0`. Проверьте подпись Cosign с OIDC GitHub Actions, затем контрольные суммы
+и аттестацию SLSA Build Provenance для нужного архива. При любой ошибке остановите установку.
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$' \
+  SHA256SUMS
+sha256sum -c SHA256SUMS
+gh attestation verify georoute_2.3.0_linux_amd64.tar.gz --repo ioplane/georoute
+```
+
+Для образа OCI проверьте дайджест до развёртывания.
+
+```bash
+gh attestation verify oci://ghcr.io/ioplane/georoute:v2.3.0 --repo ioplane/georoute
+cosign verify ghcr.io/ioplane/georoute:v2.3.0 \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$'
+```
+
+См. [проверку пакетов и SBOM](docs/ru/releasing.md) и [проверку чарта Helm](docs/ru/helm.md).
+
 ### FreeBSD и OpenBSD
 
 На FreeBSD и OpenBSD используйте `--target=file` или `--target=gobgp-feed` с `--mode=render`,

@@ -371,7 +371,8 @@ func TestUploadChartRelease(t *testing.T) {
 				}
 			}))
 			client := releaseAssets{api: srv.URL, uploads: srv.URL, repo: "ioplane/georoute", token: "test"}
-			err := client.upload(t.Context(), chartTag, chartName, []byte(chartName), []byte(chartName+".sha256"))
+			err := client.upload(t.Context(), chartTag, releaseFile{chartName, []byte(chartName)},
+				releaseFile{chartName + ".sha256", []byte(chartName + ".sha256")})
 			srv.Close()
 			wantOK := tc.name == "create" || tc.name == "replace"
 			if (err == nil) != wantOK {

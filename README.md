@@ -66,6 +66,32 @@ Pull the multi-arch OCI image for `linux/amd64` and `linux/arm64`.
 docker pull ghcr.io/ioplane/georoute:latest
 ```
 
+### Verify a release before installation
+
+Download `SHA256SUMS`, `SHA256SUMS.sigstore.json` and all listed files for your version.
+The example uses `v2.3.0`. Verify the keyless Cosign signature with GitHub Actions OIDC,
+then the checksums and the SLSA Build Provenance attestation for your archive. Stop if any check fails.
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$' \
+  SHA256SUMS
+sha256sum -c SHA256SUMS
+gh attestation verify georoute_2.3.0_linux_amd64.tar.gz --repo ioplane/georoute
+```
+
+For an OCI image, verify the digest before deployment.
+
+```bash
+gh attestation verify oci://ghcr.io/ioplane/georoute:v2.3.0 --repo ioplane/georoute
+cosign verify ghcr.io/ioplane/georoute:v2.3.0 \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$'
+```
+
+See [package and SBOM verification](docs/en/releasing.md) and [Helm chart verification](docs/en/helm.md).
+
 ### FreeBSD and OpenBSD
 
 On FreeBSD and OpenBSD, use `--target=file` or `--target=gobgp-feed` with `--mode=render`,

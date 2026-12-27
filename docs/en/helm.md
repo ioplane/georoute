@@ -10,6 +10,30 @@ Use a Deployment for periodic updates and HTTP probes. Use a CronJob for one run
 The chart renders prefix files, GoBGP feeds and IOS XE configurations. Only IOS XE supports remote apply.
 For local FRR and nftables, follow the [node deployment guide](deployment.md).
 
+## Verify the chart before installation
+
+Download the archive `georoute-2.3.0.tgz`, checksum `georoute-2.3.0.tgz.sha256`
+and bundle `georoute-2.3.0.tgz.sha256.sigstore.json` from GitHub Releases. Substitute your version.
+Verify the keyless Cosign signature with GitHub Actions OIDC before checking the checksum.
+Verify SLSA Build Provenance separately for the archive and the OCI manifest.
+They have different digests. Stop if any check fails.
+
+```bash
+cosign verify-blob --bundle georoute-2.3.0.tgz.sha256.sigstore.json \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$' \
+  georoute-2.3.0.tgz.sha256
+sha256sum -c georoute-2.3.0.tgz.sha256
+gh attestation verify georoute-2.3.0.tgz --repo ioplane/georoute
+gh attestation verify oci://ghcr.io/ioplane/charts/georoute:2.3.0 --repo ioplane/georoute
+cosign verify ghcr.io/ioplane/charts/georoute:2.3.0 \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$'
+```
+
+To install the verified archive, run `helm install georoute ./georoute-2.3.0.tgz`.
+[Verify the GeoRoute image](releasing.md) separately before deployment.
+
 ## Install the OCI chart
 
 The examples use release `2.3.0`. Choose a published version. The image tag defaults to the chart's `appVersion`.

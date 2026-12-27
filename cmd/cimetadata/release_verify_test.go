@@ -364,6 +364,54 @@ func TestPaginatedPendingAutoreleasePRsAndNullDraftGuards(t *testing.T) {
 	}
 }
 
+func TestRecoveryWorkflowSHA(t *testing.T) {
+	dir := t.TempDir()
+	gitExecInDir(t, dir, "init", "-b", "main")
+	gitExecInDir(t, dir, "commit", "--allow-empty", "-m", "chore: release")
+	gitExecInDir(t, dir, "tag", "-a", chartTag, "-m", "release")
+	tagSHA := gitExecInDir(t, dir, "rev-parse", "HEAD")
+	gitExecInDir(t, dir, "commit", "--allow-empty", "-m", "feat: after release")
+	mainSHA := gitExecInDir(t, dir, "rev-parse", "HEAD")
+	t.Setenv("RECOVERY_TAG", chartTag)
+	t.Setenv("MAIN_BRANCH_REF", "refs/heads/main")
+	t.Setenv("GITHUB_REPOSITORY", "")
+	t.Setenv("EXPECTED_COMMIT_SHA", tagSHA)
+	t.Setenv("REQUIRE_EXPECTED_SHA", "true")
+	t.Setenv("REQUIRE_WORKFLOW_SHA_MATCH", "invalid")
+	t.Setenv("GITHUB_OUTPUT", "")
+	if err := verifyRecoveryTagFromEnv(t.Context(), dir); err == nil || !strings.Contains(err.Error(), "REQUIRE_WORKFLOW_SHA_MATCH") {
+		t.Fatalf("expected invalid workflow SHA setting to fail, got %v", err)
+	}
+	t.Setenv("REQUIRE_WORKFLOW_SHA_MATCH", "true")
+
+	for _, tc := range []struct{ name, sha string }{
+		{"matching", tagSHA}, {"main", mainSHA}, {"missing", ""}, {"padded", tagSHA + " "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "output")
+			t.Setenv("GITHUB_OUTPUT", out)
+			t.Setenv("WORKFLOW_SHA", tc.sha)
+			err := verifyRecoveryTagFromEnv(t.Context(), dir)
+			if tc.sha == tagSHA {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := string(packageBytes(t, out)); got != "resolved_sha="+tagSHA+"\nhas_helm=false\n" {
+					t.Fatalf("unexpected recovery outputs: %q", got)
+				}
+				return
+			}
+			want := "gh workflow run release.yml --ref " + chartTag + " -f tag=" + chartTag
+			if !errors.Is(err, errReleaseSHAMismatch) || !strings.Contains(err.Error(), want) {
+				t.Fatalf("expected SHA mismatch with dispatch instructions, got %v", err)
+			}
+			if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("expected no recovery outputs, got %v", err)
+			}
+		})
+	}
+}
+
 func TestVerifyRecoveryTagHelmOutput(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

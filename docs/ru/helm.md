@@ -10,6 +10,30 @@ status: "active"
 Чарт поддерживает вывод префиксов в файл, ленты GoBGP и конфигурации IOS XE. Удалённое применение доступно только для IOS XE.
 Для локальных FRR и nftables используйте [руководство по развёртыванию на узле](deployment.md).
 
+## Проверка чарта перед установкой
+
+Скачайте из GitHub Release архив `georoute-2.3.0.tgz`, контрольную сумму `georoute-2.3.0.tgz.sha256`
+и подпись `georoute-2.3.0.tgz.sha256.sigstore.json`. Подставьте версию своего релиза.
+Проверьте подпись Cosign с OIDC GitHub Actions до проверки контрольной суммы.
+Проверьте аттестации SLSA Build Provenance отдельно для архива и манифеста OCI.
+У них разные дайджесты. При любой ошибке остановите установку.
+
+```bash
+cosign verify-blob --bundle georoute-2.3.0.tgz.sha256.sigstore.json \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$' \
+  georoute-2.3.0.tgz.sha256
+sha256sum -c georoute-2.3.0.tgz.sha256
+gh attestation verify georoute-2.3.0.tgz --repo ioplane/georoute
+gh attestation verify oci://ghcr.io/ioplane/charts/georoute:2.3.0 --repo ioplane/georoute
+cosign verify ghcr.io/ioplane/charts/georoute:2.3.0 \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$'
+```
+
+Чтобы установить проверенный архив, выполните `helm install georoute ./georoute-2.3.0.tgz`.
+Отдельно [проверьте образ GeoRoute](releasing.md) перед развёртыванием.
+
 ## Установка чарта из OCI
 
 В примерах указана версия `2.3.0`. Выберите опубликованную версию. По умолчанию тег образа совпадает с `appVersion` чарта.

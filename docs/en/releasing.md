@@ -20,6 +20,7 @@ flowchart LR
     PRChecks -->|"Changelog dedup + Ready + Merge"| Tag["Tag vX.Y.Z + GitHub Release (SHA-bound)"]
     Tag --> GoReleaser["Single Publisher: GoReleaser Archives, deb/rpm/apk/archlinux/pkg, SHA256SUMS, SBOMs, GHCR OCI"]
     GoReleaser --> Helm["cmd/cimetadata helm-publish"]
+    Helm --> Attest["SLSA Build Provenance"] --> Sign["cmd/cimetadata cosign-sign"]
     GoReleaser -.->|"On partial failure: release.yml workflow_dispatch"| Recovery["Verified Recovery & Post-Publish Asset Audit"]
 ```
 
@@ -102,6 +103,41 @@ Every archive and package includes `georoute.1.gz`. GitHub Releases also provide
 
 In the [GoReleaser configuration](../../.goreleaser.yml), only `.deb` and `.rpm` depend on systemd. Linux archives place the manual under `usr/share/man/man1/`. Other archives use `share/man/man1/`. FreeBSD packages install under `/usr/local`. Check that both `georoute_<ver>_freebsd_amd64.pkg` and `georoute_<ver>_freebsd_arm64.pkg` appear in the GitHub Release and `SHA256SUMS`.
 
+### Verify SLSA Build Provenance and Cosign signatures
+
+After publication, both workflows run `actions/attest` for the files in `dist/SHA256SUMS`
+and the images in `dist/digests.txt`. [GoReleaser](https://goreleaser.com/customization/package/docker_digests/)
+creates the second file when it publishes images. For Helm, the workflows also attest
+the `.tgz` archive and the manifest listed in `dist/helm-digests.txt`.
+
+The `cmd/cimetadata cosign-sign` command uses GitHub Actions OIDC without a persistent key.
+It signs each OCI digest once per repository and attaches checksum signature bundles
+to the GitHub Release. Recovery builds the signer from the same revision of `main`
+as the validator.
+
+Download `SHA256SUMS`, `SHA256SUMS.sigstore.json` and all listed files into one directory.
+Replace `2.3.0` with your release version. Verify the list signature before checking file contents.
+Repeat the attestation check for each archive, package and SBOM. Stop the release if any check fails.
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$' \
+  SHA256SUMS
+sha256sum -c SHA256SUMS
+gh attestation verify georoute_2.3.0_linux_amd64.tar.gz --repo ioplane/georoute
+```
+
+For the multi-arch image, replace `<digest>` in both commands with the same 64 hexadecimal
+digits of the OCI index's SHA-256 digest. Deploy that digest only if both checks pass.
+
+```bash
+gh attestation verify 'oci://ghcr.io/ioplane/georoute@sha256:<digest>' --repo ioplane/georoute
+cosign verify 'ghcr.io/ioplane/georoute@sha256:<digest>' \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$'
+```
+
 ### Helm chart
 
 For releases that include `deploy/helm/georoute/Chart.yaml`, both workflows run
@@ -111,10 +147,10 @@ For tag `vX.Y.Z`, the command sets both `version` and `appVersion` to `X.Y.Z`.
 It pushes the [Kubernetes chart](helm.md) to `oci://ghcr.io/ioplane/charts/georoute`
 and writes the OCI manifest digest to `dist/helm-digests.txt`.
 
-Check the GitHub Release for both `georoute-X.Y.Z.tgz` and `georoute-X.Y.Z.tgz.sha256`.
-Run `sha256sum -c georoute-X.Y.Z.tgz.sha256` in the download directory.
-The chart archive has its own checksum. Recovery replaces one asset at a time.
-After an interruption, rerun `release.yml` for the same tag and verify both files.
+Download `georoute-X.Y.Z.tgz`, `georoute-X.Y.Z.tgz.sha256` and `georoute-X.Y.Z.tgz.sha256.sigstore.json`.
+Follow the [Helm verification steps](helm.md) for the archive and the OCI chart.
+Recovery replaces one asset at a time. After an interruption, rerun `release.yml` for the same tag
+and repeat all signature, checksum and provenance checks.
 
 ### FreeBSD and OpenBSD
 
@@ -155,8 +191,14 @@ If `release-please` created tag `vX.Y.Z` and `goreleaser` failed partway through
 1. Dispatch the recovery workflow for the confirmed SemVer tag:
 
    ```bash
-   gh workflow run release.yml -f tag=v2.2.0
+   gh workflow run release.yml --ref v2.3.0 -f tag=v2.3.0
    ```
+
+   Use the same tag for `--ref` and `-f tag`. `--ref` selects the workflow file and commit
+   for the run. The `tag` input alone does not set `github.sha`.
+   SLSA provenance records the GitHub OIDC claim `claims.sha` as the source commit.
+   Both `verify` and `publish` stop if `github.sha` differs from the tag's commit (`resolved_sha`).
+   Older tags run their own version of `release.yml` and may lack these checks.
 
    In `release.yml`, the `verify` job runs `cmd/cimetadata verify-recovery-tag` from trusted `main`.
    It checks that `inputs.tag` follows SemVer 2.0.0, belongs to the history of `origin/main` and has a non-draft GitHub Release.
@@ -164,20 +206,21 @@ If `release-please` created tag `vX.Y.Z` and `goreleaser` failed partway through
    The job runs all applicable verification gates on the resolved commit SHA.
    Before `goreleaser release --clean`, `publish` checks that the tag still resolves to the same 40-character SHA (`REQUIRE_EXPECTED_SHA=true`).
 2. Verify the complete published artifact bundle before closing the release gate:
+   - Verify the Cosign bundles and SLSA Build Provenance as described above. Skip Helm only for tags without a chart.
    - Download `SHA256SUMS`, all eight `.tar.gz` archives, eight Linux packages, both FreeBSD packages and all other files listed in `SHA256SUMS` from the GitHub Release and verify `sha256sum -c SHA256SUMS`.
    - Confirm that CycloneDX (`.cdx.json`) and SPDX (`.spdx.json`) SBOMs are attached and non-empty for every archive.
-   - Inspect the GHCR multi-arch OCI manifest (`docker buildx imagetools inspect ghcr.io/ioplane/georoute:v2.2.0`) to confirm both `linux/amd64` and `linux/arm64` digests.
+   - Inspect the verified OCI index with `docker buildx imagetools inspect 'ghcr.io/ioplane/georoute@sha256:<digest>'`. Confirm the digests for `linux/amd64` and `linux/arm64`.
 3. Mirror `main` and tag `vX.Y.Z` back to `origin` and verify branch and tag SHA parity inside the pinned container:
 
    ```bash
-   git fetch github main refs/tags/v2.2.0:refs/remotes/github/tags/v2.2.0
-   git push origin github/main:refs/heads/main refs/remotes/github/tags/v2.2.0:refs/tags/v2.2.0
-   git fetch origin main refs/tags/v2.2.0:refs/remotes/origin/tags/v2.2.0
-   git tag -f v2.2.0 refs/remotes/github/tags/v2.2.0
+   git fetch github main refs/tags/v2.3.0:refs/remotes/github/tags/v2.3.0
+   git push origin github/main:refs/heads/main refs/remotes/github/tags/v2.3.0:refs/tags/v2.3.0
+   git fetch origin main refs/tags/v2.3.0:refs/remotes/origin/tags/v2.3.0
+   git tag -f v2.3.0 refs/remotes/github/tags/v2.3.0
    podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
      -v "$(pwd):/workspace" -w /workspace \
      localhost/georoute-dev:go1.27.5-trixie \
-     go run ./cmd/repoquality --require-equal-refs="origin/main,github/main;refs/remotes/origin/tags/v2.2.0,refs/remotes/github/tags/v2.2.0;refs/tags/v2.2.0,refs/remotes/github/tags/v2.2.0"
+     go run ./cmd/repoquality --require-equal-refs="origin/main,github/main;refs/remotes/origin/tags/v2.3.0,refs/remotes/github/tags/v2.3.0;refs/tags/v2.3.0,refs/remotes/github/tags/v2.3.0"
    ```
 
 ## 5. Final in-place changelog cleanup before release merge

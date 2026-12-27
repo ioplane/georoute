@@ -20,6 +20,7 @@ flowchart LR
     PRChecks -->|"Очистка CHANGELOG + Ready + Merge"| Tag["Тег vX.Y.Z + GitHub Release (связанный по SHA)"]
     Tag --> GoReleaser["Единственный издатель: GoReleaser архивы, deb/rpm/apk/archlinux/pkg, SHA256SUMS, SBOM, GHCR OCI"]
     GoReleaser --> Helm["cmd/cimetadata helm-publish"]
+    Helm --> Attest["SLSA Build Provenance"] --> Sign["cmd/cimetadata cosign-sign"]
     GoReleaser -.->|"При частичном сбое: release.yml workflow_dispatch"| Recovery["Проверенное восстановление и аудит комплекта артефактов"]
 ```
 
@@ -102,6 +103,41 @@ podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
 
 В [конфигурации GoReleaser](../../.goreleaser.yml) только пакеты `.deb` и `.rpm` зависят от systemd. В архивах Linux руководство находится в `usr/share/man/man1/`, в остальных архивах — в `share/man/man1/`. Пакеты FreeBSD устанавливают файлы в `/usr/local`. Проверьте наличие обоих файлов `georoute_<ver>_freebsd_amd64.pkg` и `georoute_<ver>_freebsd_arm64.pkg` в GitHub Release и `SHA256SUMS`.
 
+### Проверка SLSA Build Provenance и подписей Cosign
+
+После публикации оба процесса запускают `actions/attest` для файлов из `dist/SHA256SUMS`
+и образов из `dist/digests.txt`. [GoReleaser](https://goreleaser.com/customization/package/docker_digests/)
+создаёт второй файл при публикации образов. Для Helm процессы также создают аттестации
+для архива `.tgz` и манифеста из `dist/helm-digests.txt`.
+
+Команда `cmd/cimetadata cosign-sign` использует OIDC GitHub Actions без постоянного ключа.
+Она подписывает каждый дайджест OCI один раз для каждого репозитория и прикрепляет
+подписи файлов контрольных сумм к GitHub Release. При восстановлении процесс собирает
+утилиту из того же коммита `main`, что и валидатор.
+
+Скачайте `SHA256SUMS`, `SHA256SUMS.sigstore.json` и все файлы из списка в один каталог.
+Замените `2.3.0` на версию релиза. Сначала проверьте подпись списка, затем содержимое файлов.
+Проверяйте аттестацию каждого архива, пакета и SBOM по образцу ниже. При ошибке остановите выпуск.
+
+```bash
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$' \
+  SHA256SUMS
+sha256sum -c SHA256SUMS
+gh attestation verify georoute_2.3.0_linux_amd64.tar.gz --repo ioplane/georoute
+```
+
+Для мультиархитектурного образа замените `<digest>` в обеих командах на одни и те же 64 шестнадцатеричные
+цифры дайджеста SHA-256 индекса OCI. Развёртывайте образ по этому дайджесту только после обеих успешных проверок.
+
+```bash
+gh attestation verify 'oci://ghcr.io/ioplane/georoute@sha256:<digest>' --repo ioplane/georoute
+cosign verify 'ghcr.io/ioplane/georoute@sha256:<digest>' \
+  --certificate-oidc-issuer=https://token.actions.githubusercontent.com \
+  --certificate-identity-regexp='^https://github\.com/ioplane/georoute/\.github/workflows/(release-please|release)\.yml@refs/(heads/main|tags/v.*)$'
+```
+
 ### Чарт Helm
 
 Если в коммите релиза есть `deploy/helm/georoute/Chart.yaml`, оба процесса выпуска запускают
@@ -111,10 +147,10 @@ podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
 Она публикует [чарт Kubernetes](helm.md) в `oci://ghcr.io/ioplane/charts/georoute`
 и записывает дайджест манифеста OCI в `dist/helm-digests.txt`.
 
-Проверьте в GitHub Release оба файла, `georoute-X.Y.Z.tgz` и `georoute-X.Y.Z.tgz.sha256`.
-В каталоге загрузки выполните `sha256sum -c georoute-X.Y.Z.tgz.sha256`.
-У архива чарта отдельная контрольная сумма. При восстановлении команда заменяет файлы по одному.
-После прерывания повторите `release.yml` для того же тега и проверьте оба файла.
+Скачайте `georoute-X.Y.Z.tgz`, `georoute-X.Y.Z.tgz.sha256` и `georoute-X.Y.Z.tgz.sha256.sigstore.json`.
+Выполните [проверку Helm](helm.md) для архива и чарта OCI.
+При восстановлении команда заменяет файлы по одному. После прерывания повторите `release.yml` для того же тега
+и снова проверьте все подписи, контрольные суммы и аттестации.
 
 ### FreeBSD и OpenBSD
 
@@ -155,8 +191,14 @@ daemon -o /var/db/georoute/log /usr/local/bin/georoute --country=UZ --target=fil
 1. Запустите конвейер восстановления для подтверждённого SemVer-тега:
 
    ```bash
-   gh workflow run release.yml -f tag=v2.2.0
+   gh workflow run release.yml --ref v2.3.0 -f tag=v2.3.0
    ```
+
+   Укажите один и тот же тег в `--ref` и `-f tag`. Параметр `--ref` выбирает файл конвейера и коммит
+   для запуска. Сам по себе параметр `tag` не задаёт `github.sha`.
+   В аттестации SLSA поле `claims.sha` токена GitHub OIDC указывает на коммит исходного кода.
+   Задания `verify` и `publish` останавливаются, если `github.sha` отличается от SHA коммита тега (`resolved_sha`).
+   Для старых тегов запускается их версия `release.yml`, в которой этих проверок может не быть.
 
    В `release.yml` задание `verify` запускает `cmd/cimetadata verify-recovery-tag` из доверенной ветки `main`.
    Оно проверяет, что `inputs.tag` соответствует SemVer 2.0.0, входит в историю `origin/main` и имеет опубликованный GitHub Release.
@@ -164,20 +206,21 @@ daemon -o /var/db/georoute/log /usr/local/bin/georoute --country=UZ --target=fil
    Задание выполняет все применимые проверки на коммите с полученным SHA.
    Перед `goreleaser release --clean` задание `publish` проверяет, что тег по-прежнему указывает на тот же 40-символьный SHA (`REQUIRE_EXPECTED_SHA=true`).
 2. Проверьте полноту опубликованного комплекта артефактов перед закрытием релизного гейта:
+   - Проверьте подписи Cosign и аттестации SLSA Build Provenance по инструкции выше. Пропускайте Helm только для тегов без чарта.
    - Скачайте `SHA256SUMS`, восемь архивов `.tar.gz`, восемь пакетов Linux, оба пакета FreeBSD и остальные файлы из `SHA256SUMS` из GitHub Release и выполните `sha256sum -c SHA256SUMS`.
    - Убедитесь, что для каждого архива приложены непустые CycloneDX (`.cdx.json`) и SPDX (`.spdx.json`) SBOM.
-   - Проверьте мультиархитектурный OCI-манифест в GHCR (`docker buildx imagetools inspect ghcr.io/ioplane/georoute:v2.2.0`) для платформ `linux/amd64` и `linux/arm64`.
+   - Откройте проверенный индекс OCI командой `docker buildx imagetools inspect 'ghcr.io/ioplane/georoute@sha256:<digest>'`. Подтвердите дайджесты для `linux/amd64` и `linux/arm64`.
 3. Синхронизируйте ветку `main` и тег `vX.Y.Z` обратно в `origin` и проверьте совпадение SHA ветки и тега в закреплённом контейнере:
 
    ```bash
-   git fetch github main refs/tags/v2.2.0:refs/remotes/github/tags/v2.2.0
-   git push origin github/main:refs/heads/main refs/remotes/github/tags/v2.2.0:refs/tags/v2.2.0
-   git fetch origin main refs/tags/v2.2.0:refs/remotes/origin/tags/v2.2.0
-   git tag -f v2.2.0 refs/remotes/github/tags/v2.2.0
+   git fetch github main refs/tags/v2.3.0:refs/remotes/github/tags/v2.3.0
+   git push origin github/main:refs/heads/main refs/remotes/github/tags/v2.3.0:refs/tags/v2.3.0
+   git fetch origin main refs/tags/v2.3.0:refs/remotes/origin/tags/v2.3.0
+   git tag -f v2.3.0 refs/remotes/github/tags/v2.3.0
    podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
      -v "$(pwd):/workspace" -w /workspace \
      localhost/georoute-dev:go1.27.5-trixie \
-     go run ./cmd/repoquality --require-equal-refs="origin/main,github/main;refs/remotes/origin/tags/v2.2.0,refs/remotes/github/tags/v2.2.0;refs/tags/v2.2.0,refs/remotes/github/tags/v2.2.0"
+     go run ./cmd/repoquality --require-equal-refs="origin/main,github/main;refs/remotes/origin/tags/v2.3.0,refs/remotes/github/tags/v2.3.0;refs/tags/v2.3.0,refs/remotes/github/tags/v2.3.0"
    ```
 
 ## 5. Финальная очистка CHANGELOG на месте перед слиянием релиза

@@ -585,12 +585,14 @@ type recoveryCheckOpts struct {
 	tag                string
 	mainRef            string
 	expectedSHA        string
+	workflowSHA        string
 	githubOutput       string
 	githubRepo         string
 	githubToken        string
 	githubAPIBase      string
 	requireRelease     bool
 	requireExpectedSHA bool
+	requireWorkflowSHA bool
 }
 
 func verifyRecoveryTagFromEnv(ctx context.Context, repoDir string) error {
@@ -603,18 +605,24 @@ func verifyRecoveryTagFromEnv(ctx context.Context, repoDir string) error {
 		apiBase = defaultGitHubAPI
 	}
 	ghRepo := strings.TrimSpace(os.Getenv("GITHUB_REPOSITORY"))
+	requireWorkflowSHA, err := strconv.ParseBool(cmp.Or(os.Getenv("REQUIRE_WORKFLOW_SHA_MATCH"), "false"))
+	if err != nil {
+		return fmt.Errorf("parse REQUIRE_WORKFLOW_SHA_MATCH: %w", err)
+	}
 
 	return verifyRecoveryTag(ctx, recoveryCheckOpts{
 		repoDir:            repoDir,
 		tag:                os.Getenv("RECOVERY_TAG"),
 		mainRef:            mainRef,
 		expectedSHA:        os.Getenv("EXPECTED_COMMIT_SHA"),
+		workflowSHA:        os.Getenv("WORKFLOW_SHA"),
 		githubOutput:       os.Getenv("GITHUB_OUTPUT"),
 		githubRepo:         ghRepo,
 		githubToken:        os.Getenv("GITHUB_TOKEN"),
 		githubAPIBase:      apiBase,
 		requireRelease:     ghRepo != "",
 		requireExpectedSHA: strings.EqualFold(strings.TrimSpace(os.Getenv("REQUIRE_EXPECTED_SHA")), "true"),
+		requireWorkflowSHA: requireWorkflowSHA,
 	})
 }
 
@@ -626,6 +634,11 @@ func verifyRecoveryTag(ctx context.Context, opts recoveryCheckOpts) error {
 	tagSHA, err := gitResolveCommit(ctx, opts.repoDir, "refs/tags/"+parsedTag.raw)
 	if err != nil {
 		return fmt.Errorf("resolve tag %s: %w", parsedTag.raw, err)
+	}
+	if opts.requireWorkflowSHA && opts.workflowSHA != tagSHA {
+		return fmt.Errorf("%w: WORKFLOW_SHA=%q, tag %s resolves to %s. "+
+			"To bind SLSA provenance to this commit, run gh workflow run release.yml --ref %s -f tag=%s",
+			errReleaseSHAMismatch, opts.workflowSHA, parsedTag.raw, tagSHA, parsedTag.raw, parsedTag.raw)
 	}
 	mainSHA, err := gitResolveCommit(ctx, opts.repoDir, opts.mainRef)
 	if err != nil {
@@ -763,10 +776,8 @@ func getGitHubJSONWithLinks(ctx context.Context, endpoint, token string) ([]byte
 	if err != nil {
 		return nil, 0, nil, fmt.Errorf("execute GitHub API request: %w", err)
 	}
-	defer closeQuietly(resp.Body)
-
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxGitHubRespBytes))
-	if err != nil {
+	if err = errors.Join(err, resp.Body.Close()); err != nil {
 		return nil, 0, nil, fmt.Errorf("read GitHub API response: %w", err)
 	}
 

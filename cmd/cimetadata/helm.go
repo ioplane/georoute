@@ -201,10 +201,7 @@ func (o helmOptions) publish(ctx context.Context) error {
 	if tag.raw != o.tag || !helmRegistryURL.MatchString(o.registry) {
 		return fmt.Errorf("%w: invalid tag or OCI registry", errHelm)
 	}
-	client := releaseAssets{
-		api: defaultGitHubAPI, uploads: "https://uploads.github.com",
-		repo: os.Getenv("GITHUB_REPOSITORY"), token: os.Getenv("GITHUB_TOKEN"),
-	}
+	client := releaseAssetsFromEnv()
 	if o.upload {
 		if err = client.validate(); err != nil {
 			return err
@@ -233,7 +230,7 @@ func (o helmOptions) publish(ctx context.Context) error {
 	if !o.upload {
 		return nil
 	}
-	return client.upload(ctx, o.tag, name, archive, checksum)
+	return client.upload(ctx, o.tag, releaseFile{name, archive}, releaseFile{name + ".sha256", checksum})
 }
 
 func (o helmOptions) openDigestDir(name string) (*os.Root, error) {
@@ -366,6 +363,18 @@ type releaseAssets struct {
 	api, uploads, repo, token string
 }
 
+func releaseAssetsFromEnv() releaseAssets {
+	return releaseAssets{
+		api: defaultGitHubAPI, uploads: "https://uploads.github.com",
+		repo: os.Getenv("GITHUB_REPOSITORY"), token: os.Getenv("GITHUB_TOKEN"),
+	}
+}
+
+type releaseFile struct {
+	name string
+	data []byte
+}
+
 type chartRelease struct {
 	githubReleaseSummary
 
@@ -391,7 +400,7 @@ func (c releaseAssets) validate() error {
 	return nil
 }
 
-func (c releaseAssets) upload(ctx context.Context, tag, name string, archive, checksum []byte) error {
+func (c releaseAssets) upload(ctx context.Context, tag string, files ...releaseFile) error {
 	path := "/repos/" + c.repo + "/releases/"
 	body, status, err := getGitHubJSON(ctx, c.api+path+"tags/"+url.PathEscape(tag), c.token)
 	if err != nil {
@@ -402,17 +411,12 @@ func (c releaseAssets) upload(ctx context.Context, tag, name string, archive, ch
 	}
 	var rel chartRelease
 	if err := json.Unmarshal(body, &rel); err != nil {
-		return fmt.Errorf("decode chart release: %w", err)
+		return fmt.Errorf("decode release: %w", err)
 	}
 	if rel.ID <= 0 || rel.TagName != tag || rel.Draft == nil || *rel.Draft {
 		return errReleaseNotConfirmed
 	}
-	for _, file := range []struct {
-		name string
-		data []byte
-	}{
-		{name, archive}, {name + ".sha256", checksum},
-	} {
+	for _, file := range files {
 		if err := c.removeExisting(ctx, path, file.name, rel); err != nil {
 			return err
 		}

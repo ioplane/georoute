@@ -124,13 +124,20 @@ func writeAtomicOutputAt(root *os.Root, name string, data []byte, mode os.FileMo
 	return nil
 }
 
-func publishOutput(root *os.Root, stage, name string) error {
+func checkOutput(root *os.Root, name string) error {
 	info, err := root.Lstat(name)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("inspect output: %w", err)
 	}
 	if err == nil && !info.Mode().IsRegular() {
 		return fmt.Errorf("%w: expected regular output: %s", errPackageInput, name)
+	}
+	return nil
+}
+
+func publishOutput(root *os.Root, stage, name string) error {
+	if err := checkOutput(root, name); err != nil {
+		return err
 	}
 	if err := root.Rename(stage, name); err != nil {
 		return fmt.Errorf("rename output: %w", err)
