@@ -135,12 +135,17 @@ Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk 
 | `--retry-attempts` | `GEOROUTE_RETRY_ATTEMPTS` | `3` | RIPE Stat fetch attempts before cache fallback. |
 | `--retry-base-delay` | `GEOROUTE_RETRY_BASE_DELAY` | `2s` | Linear retry backoff base (`(attempt-1) * delay`). |
 | `--refresh-interval` | `GEOROUTE_REFRESH_INTERVAL` | `0` | Internal daemon ticker (`>0` runs continuously; `0` runs once). |
-| `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Listen address for `/live`, `/ready`, `/metrics` (use `127.0.0.1:<port>`). |
-| `--enable-pprof` | `GEOROUTE_ENABLE_PPROF` | `false` | Mount `/debug/pprof/*` on `--http-addr` (disabled by default). |
+| `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Daemon only. Use `127.0.0.1:9090`. Empty disables HTTP. |
+| `--enable-pprof` | `GEOROUTE_ENABLE_PPROF` | `false` | Serve `/debug/pprof/` only on a loopback `--http-addr`. |
 | `--last-success-file` | `GEOROUTE_LAST_SUCCESS_FILE` | `/var/lib/georoute/last-success-<cc>` | Atomic timestamp marker checked by `/ready`. |
 | `--ready-max-age` | `GEOROUTE_READY_MAX_AGE` | `24h` | Maximum `last-success` age before `/ready` returns HTTP `503`. |
 | `--log-format` | `GEOROUTE_LOG_FORMAT` | `text` | Log encoding on stderr: `text` or `json`. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Minimum level: `debug`, `info`, `warn`, or `error`. |
+
+A nonempty `--http-addr` requires a port and a positive `--refresh-interval`. Omit the address for a oneshot run.
+With `--enable-pprof`, specify an address in `127.0.0.0/8`, `[::1]` or the literal `localhost` with a numeric port.
+GeoRoute binds `localhost` to `127.0.0.1` without DNS. It rejects empty addresses, wildcards and other names.
+Invalid combinations exit with code `2` before the first cycle.
 
 ## Target adapters, GoBGP manifests, diffing, and IOS XE flags
 
@@ -195,7 +200,12 @@ An earlier cycle deadline takes precedence.
 
 ## Prometheus metrics and exit codes
 
-When `--http-addr` is set, `/metrics` exports:
+If the HTTP server cannot bind or stops unexpectedly, GeoRoute cancels work and exits with code `1`.
+If writing `last-success` fails, the cycle fails and `georoute_last_success_unixtime` does not advance.
+A oneshot run exits with code `1`. The daemon retries on the next tick.
+Until a write succeeds, both `/ready` and its alias `/readyz` return HTTP `503` even if the previous marker is fresh.
+
+With `--http-addr`, the daemon serves `/live`, `/ready` and the following Prometheus metrics at `/metrics`.
 
 - `georoute_runs_total{country, result}` (`success` | `error`)
 - `georoute_fetches_total{country, source, result}` (`fresh` | `cache` | `ipintel`)

@@ -130,7 +130,7 @@ func TestMetricsAndHealthServer(t *testing.T) {
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("default /debug/pprof/ = %d, want 404", rec.Code)
 	}
-	optInHS, err := NewServerOpts(":0", markerPath, "ru", 24*time.Hour, true)
+	optInHS, err := NewServerOpts("127.0.0.1:0", markerPath, "ru", 24*time.Hour, true)
 	if err != nil {
 		t.Fatalf("NewServerOpts: %v", err)
 	}
@@ -142,17 +142,165 @@ func TestMetricsAndHealthServer(t *testing.T) {
 	}
 }
 
+func TestPprofRequiresLoopback(t *testing.T) {
+	t.Parallel()
+	marker := filepath.Join(t.TempDir(), "last-success")
+	for _, addr := range []string{
+		"", ":9100", "0.0.0.0:9100", "[::]:9100", "192.0.2.1:9100", "example.invalid:9100",
+		"localhost", "localhost:", "localhost:http", "127.0.0.1:65536", "[::1%lo]:0", "[::ffff:127.0.0.1]:0",
+		"[localhost]:0", "[127.0.0.1]:0", "localhost:" + strings.Repeat("0", 64),
+	} {
+		hs, err := NewServerOpts(addr, marker, "ru", time.Hour, true)
+		if hs != nil || !errors.Is(err, ErrPprofAddress) {
+			t.Fatalf("NewServerOpts(%q) = %v, %v", addr, hs, err)
+		}
+	}
+	for _, addr := range []string{
+		"localhost:0", "127.0.0.1:0", "[::1]:0", "[0000:0000:0000:0000:0000:0000:0000:0001]:65535",
+	} {
+		hs, err := NewServerOpts(addr, marker, "ru", time.Hour, true)
+		if err != nil {
+			t.Fatalf("NewServerOpts(%q): %v", addr, err)
+		}
+		t.Cleanup(hs.stopBackgroundLoop)
+		if addr == "localhost:0" && hs.addr != "127.0.0.1:0" {
+			t.Fatalf("localhost resolved to %q", hs.addr)
+		}
+	}
+}
+
+func TestHealthServerServeFailure(t *testing.T) {
+	t.Parallel()
+	hs := newTestHealthServer(t, filepath.Join(t.TempDir(), "missing"), time.Hour)
+	if err := hs.PreBind(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.Start(t.Context()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Start on closed listener: %v", err)
+	}
+	if err := hs.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestShutdownBeforeStart(t *testing.T) {
+	t.Parallel()
+	hs := newTestHealthServer(t, filepath.Join(t.TempDir(), "missing"), time.Hour)
+	if err := hs.PreBind(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.ln.Close(); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("listener still open after Shutdown: %v", err)
+	}
+	if err := hs.Start(t.Context()); err != nil {
+		t.Fatalf("late Start: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/live", http.NoBody))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("late request: HTTP %d", rec.Code)
+	}
+}
+
+func TestInterruptedShutdownClosesActiveRequest(t *testing.T) {
+	t.Parallel()
+	hs := newTestHealthServer(t, filepath.Join(t.TempDir(), "missing"), time.Hour)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	finished := make(chan struct{})
+	hs.srv.Handler = http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		defer close(finished)
+		close(started)
+		select {
+		case <-r.Context().Done():
+			close(canceled)
+		case <-ctx.Done():
+			return
+		}
+		select {
+		case <-release:
+		case <-ctx.Done():
+		}
+	})
+	if err := hs.PreBind(ctx); err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- hs.Start(ctx) }()
+	defer func() {
+		if err := hs.Shutdown(ctx); err != nil {
+			t.Error(err)
+		}
+		if err := <-served; err != nil {
+			t.Error(err)
+		}
+	}()
+	openLiveRequest(t, hs.Addr())
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	shutdownCtx, stop := context.WithCancel(ctx)
+	stop()
+	shutdown := make(chan error, 1)
+	go func() {
+		shutdownErr := hs.Shutdown(shutdownCtx)
+		select {
+		case <-finished:
+		default:
+			t.Error("Shutdown returned before the handler finished")
+		}
+		shutdown <- shutdownErr
+	}()
+	select {
+	case <-canceled:
+	case err := <-shutdown:
+		close(release)
+		t.Fatalf("Shutdown returned before handler cancellation: %v", err)
+	case <-ctx.Done():
+		t.Error("handler did not observe cancellation")
+	}
+	close(release)
+	if err := <-shutdown; !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted shutdown: %v", err)
+	}
+}
+
+func openLiveRequest(t *testing.T, addr string) {
+	t.Helper()
+	dialer := net.Dialer{Timeout: 5 * time.Second}
+	conn, err := dialer.DialContext(t.Context(), "tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if closeErr := conn.Close(); closeErr != nil {
+			t.Error(closeErr)
+		}
+	})
+	if _, err = io.WriteString(conn, "GET /live HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHealthServerStartShutdownLifecycle(t *testing.T) {
 	t.Parallel()
 	hs := newTestHealthServer(t, filepath.Join(t.TempDir(), "missing"), 24*time.Hour)
 
-	lc := &net.ListenConfig{}
-	ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listener: %v", err)
+	if err := hs.PreBind(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	hs.ln = ln
-	addr := "http://" + ln.Addr().String()
+	addr := "http://" + hs.ln.Addr().String()
 
 	doneCh := make(chan error, 1)
 	go func() {
@@ -257,7 +405,7 @@ func TestRefreshLoopSemantics(t *testing.T) {
 
 func newTestHealthServer(t *testing.T, lastSuccessPath string, maxAge time.Duration) *Server {
 	t.Helper()
-	hs, err := NewServer(":0", lastSuccessPath, "ru", maxAge)
+	hs, err := NewServer("127.0.0.1:0", lastSuccessPath, "ru", maxAge)
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}

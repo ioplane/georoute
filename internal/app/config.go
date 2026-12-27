@@ -1,9 +1,11 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"net"
 	"regexp"
 	"strings"
 	"time"
@@ -250,9 +252,9 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 	fs.StringVar(&flags.CacheFile, "cache-file", "", "path to gzipped JSON cache of last valid RIPE response")
 	fs.DurationVar(&flags.CacheMaxAge, "cache-max-age", 0, "maximum age of the cache file (default 7d)")
 	fs.StringVar(&flags.HTTPAddr, "http-addr", "",
-		"listen address for /live, /ready and /metrics HTTP server; empty disables it")
+		"daemon address for /live, /ready and /metrics (e.g. 127.0.0.1:9090, empty disables HTTP)")
 	fs.BoolVar(&flags.EnablePprof, "enable-pprof", false,
-		"expose /debug/pprof/ on --http-addr (restrict --http-addr to loopback)")
+		"expose /debug/pprof/ only on a loopback --http-addr with a positive --refresh-interval")
 	fs.StringVar(&flags.LastSuccessFile, "last-success-file", "",
 		"timestamp marker written after each successful run (default /var/lib/georoute/last-success-<cc>)")
 	fs.DurationVar(&flags.ReadyMaxAge, "ready-max-age", 0,
@@ -546,7 +548,53 @@ func ValidateCountry(country string) error {
 
 // ValidateStartup checks country, source, timeout, and target flag invariants before runtime starts.
 func ValidateStartup(f Flags) error {
+	if err := validateHTTPFlags(context.Background(), f); err != nil {
+		return err
+	}
+
 	return validateStartup(f, nil)
+}
+
+func validateHTTPFlags(ctx context.Context, f Flags) error {
+	if err := validateDaemonMode(f); err != nil {
+		return err
+	}
+	if f.EnablePprof {
+		if _, err := telemetry.ParsePprofAddr(f.HTTPAddr); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
+		}
+
+		return nil
+	}
+	if f.HTTPAddr == "" {
+		return nil
+	}
+	_, port, err := net.SplitHostPort(f.HTTPAddr)
+	if err != nil {
+		return fmt.Errorf("%w: --http-addr: %w", ErrInvalidStartup, err)
+	}
+	if port == "" {
+		return fmt.Errorf("%w: --http-addr requires a port", ErrInvalidStartup)
+	}
+	if _, err = net.DefaultResolver.LookupPort(ctx, "tcp", port); err != nil {
+		return fmt.Errorf("%w: --http-addr: %w", ErrInvalidStartup, err)
+	}
+
+	return nil
+}
+
+func validateDaemonMode(f Flags) error {
+	if f.RefreshInterval < 0 {
+		return fmt.Errorf("%w: --refresh-interval must not be negative", ErrInvalidStartup)
+	}
+	if f.HTTPAddr != "" && f.RefreshInterval == 0 {
+		return fmt.Errorf("%w: --http-addr requires a positive --refresh-interval", ErrInvalidStartup)
+	}
+	if f.EnablePprof && f.HTTPAddr == "" {
+		return fmt.Errorf("%w: %w", ErrInvalidStartup, telemetry.ErrPprofAddress)
+	}
+
+	return nil
 }
 
 func validateStartup(f Flags, fs *flag.FlagSet) error {
@@ -636,7 +684,7 @@ func validateTimingAndReloadFlags(f Flags) error {
 		return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
 	}
 	if f.HTTPTimeout < 0 || f.NftTimeout < 0 || f.CacheMaxAge < 0 || f.ReadyMaxAge < 0 ||
-		f.RetryBaseDelay < 0 || f.RefreshInterval < 0 || f.IOSXESSHTimeout < 0 {
+		f.RetryBaseDelay < 0 || f.IOSXESSHTimeout < 0 {
 		return fmt.Errorf("%w: durations must not be negative", ErrInvalidStartup)
 	}
 	if f.RetryAttempts < 0 || f.IOSXEApplyMaxPrefixes < 0 || f.IOSXEStaticTag < 0 {

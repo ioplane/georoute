@@ -26,7 +26,9 @@
 - **Make-before-break safety:** pre-validates FRR candidates (`vtysh -C`) before touching `nftables`, updates `nft -f -` atomically before BGP origination, serializes multi-country instances (`georoute@ru`, `georoute@uz`) via `.georoute-frr.lock`, and supports incremental `vtysh -f` delta batches.
 - **Fail-closed feed pipeline:** rejects empty feeds, `/0` default routes, unmasked CIDRs, symlinks (`O_NOFOLLOW`), and oversized streams; falls back to a CRC-verified gzipped cache on transient upstream failures (`5xx`, `408`, `429`).
 - **Authenticated multi-target rendering:** emits deterministic GoBGP JSON feeds with RFC 8785 JCS + HKDF-SHA-256 manifests, arbitrary-precision CIDR set diffs (`--max-drop-ratio`), and Cisco IOS XE prefix-list/route-map candidates with `known_hosts`-verified SSH apply.
-- **Production observability:** optional daemon ticker (`--refresh-interval`) and loopback HTTP server (`--http-addr`) serving `/live`, `/ready`, and Prometheus `/metrics` with per-cycle `run_id` structured JSON logs.
+- **Observability:** HTTP is off by default. Use `--refresh-interval=12h --http-addr=127.0.0.1:9090` for
+  `/live`, `/ready`, and Prometheus `/metrics`. Each cycle has a `run_id` in JSON logs.
+  Only daemon mode supports HTTP. The optional `--enable-pprof` flag requires a loopback address.
 
 ## Architecture overview
 

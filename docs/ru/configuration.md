@@ -136,12 +136,18 @@ GeoRoute записывает файл кандидатов только пос�
 | `--retry-attempts` | `GEOROUTE_RETRY_ATTEMPTS` | `3` | Число попыток загрузки RIPE Stat перед переходом на кэш. |
 | `--retry-base-delay` | `GEOROUTE_RETRY_BASE_DELAY` | `2s` | Базовая пауза линейного повтора (`(attempt-1) * delay`). |
 | `--refresh-interval` | `GEOROUTE_REFRESH_INTERVAL` | `0` | Интервал внутреннего тикера демона (`0` — однократный запуск). |
-| `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Адрес HTTP-сервера `/live`, `/ready`, `/metrics` (рекомендуется `127.0.0.1:<port>`). |
-| `--enable-pprof` | `GEOROUTE_ENABLE_PPROF` | `false` | Включить `/debug/pprof/*` на `--http-addr` (по умолчанию выключено). |
+| `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Адрес демона, например `127.0.0.1:9090`. По умолчанию HTTP выключен. |
+| `--enable-pprof` | `GEOROUTE_ENABLE_PPROF` | `false` | Открыть `/debug/pprof/` только на loopback. |
 | `--last-success-file` | `GEOROUTE_LAST_SUCCESS_FILE` | `/var/lib/georoute/last-success-<cc>` | Маркер времени успешного цикла для пробы `/ready`. |
 | `--ready-max-age` | `GEOROUTE_READY_MAX_AGE` | `24h` | Максимальный возраст `last-success`, после которого `/ready` отдаёт `503`. |
 | `--log-format` | `GEOROUTE_LOG_FORMAT` | `text` | Формат логов в stderr: `text` или `json`. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Уровень логирования: `debug`, `info`, `warn` или `error`. |
+
+Для непустого `--http-addr` укажите порт и положительный `--refresh-interval`. При разовом запуске опустите адрес.
+Для `--enable-pprof` укажите адрес из `127.0.0.0/8`, `[::1]` или точное имя `localhost` с числовым портом.
+GeoRoute заменяет `localhost` на `127.0.0.1` без DNS.
+Пустой адрес, привязка ко всем интерфейсам и другие имена запрещены.
+При неверном сочетании флагов процесс завершается с кодом `2` до первого цикла.
 
 ## Целевые адаптеры, манифесты GoBGP, сравнение CIDR и Cisco IOS XE
 
@@ -199,7 +205,12 @@ GeoRoute удаляет устаревшие маршруты с этим име
 
 ## Метрики Prometheus и коды возврата
 
-При заданном `--http-addr` эндпоинт `/metrics` публикует:
+Если HTTP-сервер не может открыть порт или аварийно останавливается, GeoRoute отменяет работу и завершается с кодом `1`.
+При ошибке записи `last-success` цикл завершается с ошибкой, а значение `georoute_last_success_unixtime` не меняется.
+Разовый запуск завершается с кодом `1`. Демон повторяет цикл по расписанию.
+До успешной записи `/ready` и `/readyz` возвращают HTTP `503`, даже если предыдущий маркер ещё действителен.
+
+С `--http-addr` демон обслуживает `/live`, `/ready` и `/metrics`. В Prometheus доступны следующие метрики.
 
 - `georoute_runs_total{country, result}` (`success` | `error`)
 - `georoute_fetches_total{country, source, result}` (`fresh` | `cache` | `ipintel`)

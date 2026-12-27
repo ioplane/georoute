@@ -7,9 +7,12 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/AOzhogin/healthcheck"
@@ -31,7 +34,37 @@ var (
 	ErrLastSuccessMissing = errors.New("last-success file missing")
 	// ErrLastSuccessStale reports a last-success marker older than ready-max-age.
 	ErrLastSuccessStale = errors.New("last-success older than max age")
+	// ErrPprofAddress reports an unsafe or malformed profiling listener address.
+	ErrPprofAddress = errors.New("--enable-pprof requires a loopback --http-addr with a numeric port")
+	errMarkerWrite  = errors.New("last-success write failed")
 )
+
+// ParsePprofAddr pins localhost to IPv4 loopback without consulting a resolver.
+func ParsePprofAddr(addr string) (netip.AddrPort, error) {
+	if len(addr) == 0 || len(addr) > len("[0000:0000:0000:0000:0000:0000:0000:0001]:65535") {
+		return netip.AddrPort{}, ErrPprofAddress
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("%w: %w", ErrPprofAddress, err)
+	}
+	if host == "localhost" {
+		host = "127.0.0.1"
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("%w: %w", ErrPprofAddress, err)
+	}
+	if !ip.IsLoopback() || ip.Is4In6() || ip.Zone() != "" || (ip.Is4() && addr[0] == '[') {
+		return netip.AddrPort{}, ErrPprofAddress
+	}
+	number, err := strconv.ParseUint(port, 10, 16)
+	if err != nil {
+		return netip.AddrPort{}, fmt.Errorf("%w: %w", ErrPprofAddress, err)
+	}
+
+	return netip.AddrPortFrom(ip, uint16(number)), nil
+}
 
 // WriteLastSuccess atomically records the current UTC RFC3339 timestamp to path.
 func WriteLastSuccess(path string) error {
@@ -49,7 +82,7 @@ func WriteLastSuccess(path string) error {
 
 // LastSuccessAge returns how long ago the last-success marker was updated.
 func LastSuccessAge(path string) (time.Duration, error) {
-	info, err := os.Stat(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return 0, fmt.Errorf("%w: %s", ErrLastSuccessMissing, path)
@@ -58,21 +91,30 @@ func LastSuccessAge(path string) (time.Duration, error) {
 		return 0, fmt.Errorf("stat last-success %s: %w", path, err)
 	}
 
+	if !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("%w: expected regular last-success file at %s", fsio.ErrArtifact, path)
+	}
+
 	return time.Since(info.ModTime()), nil
 }
 
-// Server hosts /live, /ready, /health, /metrics, and optional /debug/pprof/*.
+// Server hosts /live, /ready, /readyz, /health, /metrics, and optional /debug/pprof/*.
 type Server struct {
 	hc              healthcheck.HealthCheck
 	srv             *http.Server
 	registry        *prometheus.Registry
 	metrics         *Metrics
+	cancel          context.CancelFunc
 	ln              net.Listener
 	lastSuccessPath string
 	addr            string
 	maxAge          time.Duration
+	active          sync.WaitGroup
 	stopBgOnce      sync.Once
+	mu              sync.Mutex
+	markerFailed    atomic.Bool
 	enablePprof     bool
+	stopping        bool
 }
 
 // NewServer constructs a Server with pprof disabled.
@@ -86,6 +128,13 @@ func NewServerOpts(
 	maxAge time.Duration,
 	enablePprof bool,
 ) (*Server, error) {
+	if enablePprof {
+		endpoint, err := ParsePprofAddr(addr)
+		if err != nil {
+			return nil, err
+		}
+		addr = endpoint.String()
+	}
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector())
 	reg.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
@@ -98,32 +147,16 @@ func NewServerOpts(
 		healthcheck.WithMetricsRegistry(reg),
 	)
 
-	checkErr := hc.Add("last-success", lastSuccessPath, func(_ context.Context) error {
-		age, err := LastSuccessAge(lastSuccessPath)
-		if err != nil {
-			return err
-		}
-		if age < 0 || age > maxAge {
-			return fmt.Errorf("%w: %s ago (max %s)", ErrLastSuccessStale, age.Round(time.Second), maxAge)
-		}
-
-		return nil
-	})
-	if checkErr != nil {
-		return nil, fmt.Errorf("register last-success check: %w", checkErr)
-	}
-
-	mux := buildHealthMux(hc, reg, enablePprof)
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           mux,
+		Handler:           buildHealthMux(hc, reg, enablePprof),
 		ReadHeaderTimeout: httpReadHdrTimeout,
 		ReadTimeout:       httpRWTimeout,
 		WriteTimeout:      httpRWTimeout,
 		IdleTimeout:       httpIdleTimeout,
 	}
 
-	return &Server{
+	h := &Server{
 		hc:              hc,
 		srv:             srv,
 		registry:        reg,
@@ -132,7 +165,37 @@ func NewServerOpts(
 		addr:            addr,
 		maxAge:          maxAge,
 		enablePprof:     enablePprof,
-	}, nil
+	}
+	if err := hc.Add("last-success", lastSuccessPath, h.checkLastSuccess); err != nil {
+		h.stopBackgroundLoop()
+
+		return nil, fmt.Errorf("register last-success check: %w", err)
+	}
+
+	return h, nil
+}
+
+func (h *Server) checkLastSuccess(_ context.Context) error {
+	if h.markerFailed.Load() {
+		return errMarkerWrite
+	}
+	age, err := LastSuccessAge(h.lastSuccessPath)
+	if err != nil {
+		return err
+	}
+	if age < 0 || age > h.maxAge {
+		return fmt.Errorf("%w: %s ago (max %s)", ErrLastSuccessStale, age.Round(time.Second), h.maxAge)
+	}
+
+	return nil
+}
+
+// WriteLastSuccess keeps readiness down after a failed write even if the previous marker is fresh.
+func (h *Server) WriteLastSuccess() error {
+	err := WriteLastSuccess(h.lastSuccessPath)
+	h.markerFailed.Store(err != nil)
+
+	return err
 }
 
 func buildHealthMux(hc healthcheck.HealthCheck, reg *prometheus.Registry, enablePprof bool) *http.ServeMux {
@@ -141,6 +204,7 @@ func buildHealthMux(hc healthcheck.HealthCheck, reg *prometheus.Registry, enable
 		w.WriteHeader(http.StatusOK)
 	})
 	mux.HandleFunc(healthcheck.HandlerReady, hc.HandlerHealth)
+	mux.HandleFunc("/readyz", hc.HandlerHealth)
 	mux.HandleFunc(healthcheck.HandlerStartup, hc.HandlerHealth)
 	mux.HandleFunc(healthcheck.HandlerHealthCheck, hc.HandlerHealth)
 	if enablePprof {
@@ -153,27 +217,50 @@ func buildHealthMux(hc healthcheck.HealthCheck, reg *prometheus.Registry, enable
 	return mux
 }
 
-// Metrics returns the Prometheus Metrics collector owned by the server.
+// Metrics returns the server's collector, or nil when the server is disabled.
 func (h *Server) Metrics() *Metrics {
+	if h == nil {
+		return nil
+	}
+
 	return h.metrics
 }
 
 // EndpointsSummary lists the mounted HTTP endpoints for startup logging.
 func (h *Server) EndpointsSummary() string {
 	if h.enablePprof {
-		return "/live /ready /metrics /debug/pprof/"
+		return "/live /ready /readyz /metrics /debug/pprof/"
 	}
 
-	return "/live /ready /metrics"
+	return "/live /ready /readyz /metrics"
 }
 
 // Handler returns the underlying HTTP handler.
 func (h *Server) Handler() http.Handler {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+
 	return h.srv.Handler
 }
 
-// PreBind binds the TCP listener synchronously before background serving starts.
+// Addr returns the bound address, including the port assigned by the kernel.
+func (h *Server) Addr() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.ln == nil {
+		return h.addr
+	}
+
+	return h.ln.Addr().String()
+}
+
+// PreBind binds the listener and starts probes before serving and shutdown can race.
 func (h *Server) PreBind(ctx context.Context) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopping {
+		return http.ErrServerClosed
+	}
 	if h.ln != nil {
 		return nil
 	}
@@ -183,24 +270,51 @@ func (h *Server) PreBind(ctx context.Context) error {
 		return fmt.Errorf("listen %s: %w", h.addr, err)
 	}
 	h.ln = ln
+	// The bind timeout ends before the server starts accepting requests.
+	base, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	h.cancel = cancel
+	h.srv.BaseContext = func(net.Listener) context.Context { return base }
+	next := h.srv.Handler
+	h.srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !h.begin() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+
+			return
+		}
+		defer h.active.Done()
+		next.ServeHTTP(w, r)
+	})
+	h.hc.Start()
 
 	return nil
 }
 
-// Start begins background health checking and serves HTTP requests until Shutdown.
-func (h *Server) Start(ctx context.Context) error {
-	if h.ln == nil {
-		if err := h.PreBind(ctx); err != nil {
-			return err
-		}
+// Serialize admission with shutdown so Wait cannot race a new Add at zero.
+func (h *Server) begin() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.stopping {
+		return false
 	}
-	h.hc.Start()
+	h.active.Add(1)
 
-	return h.serve(h.ln)
+	return true
 }
 
-func (h *Server) serve(ln net.Listener) error {
-	err := h.srv.Serve(ln)
+// Start serves HTTP requests until Shutdown or a listener failure.
+func (h *Server) Start(ctx context.Context) error {
+	if err := h.PreBind(ctx); err != nil {
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+
+		return err
+	}
+	if !h.begin() {
+		return nil
+	}
+	defer h.active.Done()
+	err := h.srv.Serve(h.ln)
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve: %w", err)
 	}
@@ -208,9 +322,26 @@ func (h *Server) serve(ln net.Listener) error {
 	return nil
 }
 
-// Shutdown drains active HTTP connections and stops background health probes.
+// Shutdown waits for Serve and all active handlers before stopping health probes.
 func (h *Server) Shutdown(ctx context.Context) error {
+	h.mu.Lock()
+	h.stopping = true
+	h.mu.Unlock()
 	err := h.srv.Shutdown(ctx)
+	if h.cancel != nil {
+		h.cancel()
+	}
+	if err != nil {
+		err = errors.Join(err, h.srv.Close())
+	}
+
+	h.active.Wait()
+	// Shutdown can win the race between PreBind and Serve taking ownership.
+	if h.ln != nil {
+		if closeErr := h.ln.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+			err = errors.Join(err, closeErr)
+		}
+	}
 	h.stopBackgroundLoop()
 	if err != nil {
 		return fmt.Errorf("http shutdown: %w", err)

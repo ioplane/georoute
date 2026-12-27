@@ -48,4 +48,9 @@ flowchart TD
 | Symlink swap or permissive secret files | Discloses private keys or overwrites arbitrary host files | Secret readers (`readArtifact`, `LoadTokenFile`) enforce `O_NOFOLLOW`, regular files, exact `0600` mode, and `clear()` memory zeroization |
 | Concurrent multi-country `frr.conf` clobber or partial reload | Loses sibling country routes or leaves FRR and disk diverged | Shared `.georoute-frr.lock` serializes read-splice-apply; `vtysh -C` runs before `nft`; detached rollback restores byte-exact backups |
 | Unverified IOS XE host or echoed commands | Credential theft or undetected partial apply | Require `known_hosts`, compare a separate running-config read with the candidate, and omit SSH output from errors |
-| Exposed runtime profiler on `--http-addr` | Leaks heap/goroutine metadata to adjacent network | `/debug/pprof/` is unmounted unless `--enable-pprof` is explicitly enabled |
+| Remote profiling | Heap data leak | `--enable-pprof` requires a loopback `--http-addr` in daemon mode. |
+| Lost probes | Missed failures | The daemon exits on bind or HTTP serving failure. |
+| Stale readiness | False success | A failed `last-success` write blocks readiness until the next successful write. |
+
+HTTP and pprof default to off. The CLI and HTTP server both validate the profiling address.
+GeoRoute binds `localhost` to `127.0.0.1` without DNS.

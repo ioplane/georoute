@@ -111,6 +111,8 @@ sudo systemctl enable --now georoute@ru.timer
 
 Для запуска второй страны (`UZ`) на том же узле создайте `/etc/georoute/uz.env` со строкой `GEOROUTE_COUNTRY=UZ`, добавьте сеты `uz_v4`/`uz_v6` и маркеры `UZ-FEED` и выполните `sudo systemctl enable --now georoute@uz.timer`.
 
+Для разового запуска по таймеру не задавайте `--http-addr`. Процесс завершится без ожидания сигнала.
+
 ### Вариант Б: Постоянный демон с метриками Prometheus
 
 1. Отключите таймер для выбранной страны:
@@ -128,6 +130,10 @@ sudo systemctl enable --now georoute@ru.timer
    GEOROUTE_LOG_FORMAT=json
    ```
 
+   Назначьте каждому экземпляру свой порт. Для HTTP требуется положительный `--refresh-interval`.
+   Для профилирования задайте `GEOROUTE_ENABLE_PPROF=true` (`--enable-pprof`) только с `--http-addr` на loopback.
+   Для IPv6 укажите `[::1]:9090`. При неверном сочетании параметров процесс завершается с кодом `2`.
+
 3. Переключите сервис в `Type=simple` через override (`sudo systemctl edit georoute@ru.service`):
 
    ```ini
@@ -144,3 +150,6 @@ sudo systemctl enable --now georoute@ru.timer
    sudo systemctl enable --now georoute@ru.service
    curl -fsS http://127.0.0.1:9090/ready
    ```
+
+   Если демон завершился с кодом `1` после ошибки HTTP-сервера, проверьте адрес и порт.
+   Если `/ready` возвращает `503`, проверьте возраст маркера `last-success` и права на запись в его каталог.

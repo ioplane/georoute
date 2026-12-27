@@ -1,6 +1,8 @@
 package app
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
@@ -43,6 +45,47 @@ func TestDiffCLI(t *testing.T) {
 	}
 	if handled, code := f.HandleArtifacts(fs); !handled || code != 1 {
 		t.Errorf("unexpected positional args: handled=%v code=%d, want true/1", handled, code)
+	}
+}
+
+func TestCancelAfterSigningPreservesOutputs(t *testing.T) {
+	t.Parallel()
+	f := testFeedFlags(t)
+	f.ManifestOut = f.TargetOutput + ".manifest"
+	f.KeyFile = f.TargetOutput + ".key"
+	for path, data := range map[string]string{
+		f.KeyFile:      strings.Repeat("12", 32),
+		f.TargetOutput: "old feed",
+		f.ManifestOut:  "old manifest",
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, err := f.LoadKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer key.Zero()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = f.signAndPublish(ctx, `["192.0.2.0/24"]`, func(feed []byte) ([]byte, error) {
+		raw, signErr := key.Sign(feed)
+		if signErr != nil {
+			t.Fatal(signErr)
+		}
+		cancel()
+
+		return raw, nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancel after signing: %v", err)
+	}
+	for path, want := range map[string]string{f.TargetOutput: "old feed", f.ManifestOut: "old manifest"} {
+		if got, readErr := os.ReadFile(path); readErr != nil || string(got) != want {
+			t.Errorf("%s after cancellation: %q, err=%v", path, got, readErr)
+		}
 	}
 }
 

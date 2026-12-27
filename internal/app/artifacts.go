@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -240,8 +241,8 @@ func (f *ArtifactFlags) VerifySignedFeed() error {
 	return nil
 }
 
-// WriteSignedOutput signs candidate and writes both TargetOutput and ManifestOut atomically.
-func (f *Flags) WriteSignedOutput(candidate string) error {
+// WriteSignedOutput signs candidate and checks cancellation before publishing the feed and manifest.
+func (f *Flags) WriteSignedOutput(ctx context.Context, candidate string) error {
 	if len(candidate) >= ripe.MaxBodyBytes {
 		return fmt.Errorf("%w: signed feed exceeds size limit", gobgp.ErrFeed)
 	}
@@ -251,11 +252,18 @@ func (f *Flags) WriteSignedOutput(candidate string) error {
 	}
 	defer k.Zero()
 
-	raw, err := k.Sign([]byte(candidate))
+	return f.signAndPublish(ctx, candidate, k.Sign)
+}
+
+func (f *Flags) signAndPublish(ctx context.Context, candidate string, sign func([]byte) ([]byte, error)) error {
+	raw, err := sign([]byte(candidate))
 	if err != nil {
 		return fmt.Errorf("sign: %w", err)
 	}
-	if err := WriteTargetOutput(f.TargetOutput, candidate); err != nil {
+	if err = ctx.Err(); err != nil {
+		return fmt.Errorf("publish signed output: %w", err)
+	}
+	if err = WriteTargetOutput(f.TargetOutput, candidate); err != nil {
 		return err
 	}
 

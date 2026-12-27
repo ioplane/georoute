@@ -1,12 +1,14 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func assertConfigRejected(t *testing.T, args ...string) {
@@ -19,11 +21,55 @@ func assertConfigRejected(t *testing.T, args ...string) {
 		"--feed-url=://invalid",
 		"--retry-attempts=1",
 	)
-	if code := RunCLI(t.Context(), args, "test"); code != 2 {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if code := RunCLI(ctx, args, "test"); code != 2 {
 		t.Errorf("RunCLI(%v) = %d, want configuration error 2", args, code)
 	}
 	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
 		t.Fatalf("startup wrote files: %v, err=%v", files, err)
+	}
+}
+
+func TestRejectInvalidHTTPFlags(t *testing.T) {
+	t.Setenv("GEOROUTE_HTTP_ADDR", "")
+	assertConfigRejected(t, "--enable-pprof", "--refresh-interval=1m")
+	for _, addr := range []string{
+		":9100", "0.0.0.0:9100", "[::]:9100", "192.0.2.1:9100", "[2001:db8::1]:9100",
+		"example.invalid:9100", "localhost.:9100", "127.0.0.1", "localhost:", "[::1]:65536",
+	} {
+		assertConfigRejected(t, "--enable-pprof", "--refresh-interval=1m", "--http-addr="+addr)
+	}
+	for _, interval := range []string{"0", "-1m"} {
+		assertConfigRejected(t, "--http-addr=127.0.0.1:0", "--refresh-interval="+interval)
+	}
+	t.Setenv("GEOROUTE_ENABLE_PPROF", "true")
+	t.Setenv("GEOROUTE_HTTP_ADDR", "192.0.2.1:9100")
+	assertConfigRejected(t, "--refresh-interval=1m")
+}
+
+func TestDaemonHTTPFlags(t *testing.T) {
+	t.Parallel()
+	metricsOnly := Flags{Country: "RU", RefreshInterval: time.Minute, HTTPAddr: "192.0.2.1:9100"}
+	metricsOnly.ApplyDefaults()
+	if err := ValidateStartup(metricsOnly); err != nil {
+		t.Fatalf("metrics without pprof: %v", err)
+	}
+	metricsOnly.EnablePprof = true
+	if err := ValidateStartup(metricsOnly); !errors.Is(err, ErrInvalidStartup) {
+		t.Fatalf("pprof on non-loopback address: %v", err)
+	}
+	for _, addr := range []string{"127.0.0.1:0", "127.0.0.2:0", "[::1]:0", "localhost:0"} {
+		var f Flags
+		fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+		RegisterMainFlags(fs, &f, new(bool))
+		if err := fs.Parse([]string{"--http-addr=" + addr, "--enable-pprof", "--refresh-interval=1m"}); err != nil {
+			t.Fatal(err)
+		}
+		f.ApplyDefaults()
+		if err := ValidateStartup(f); err != nil {
+			t.Fatalf("valid pprof address %q: %v", addr, err)
+		}
 	}
 }
 

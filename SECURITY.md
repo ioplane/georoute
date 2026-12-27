@@ -33,7 +33,7 @@ Built-in controls:
 
 - **Strict input caps and `/0` guards:** HTTP bodies (32 MiB RIPE, 4 MiB IP intelligence), gzip cache decompression (32 MiB + CRC32 verification), extras/exclusion lists (1 MiB), and `bgp.tools` streams are size-capped and reject `/0` default routes, unmasked host bits, and IPv4-mapped IPv6 prefixes.
 - **Symlink and permission enforcement:** Secret files (`--ipintel-token-file`, `--manifest-key-file`, `--iosxe-ssh-key-file`) require regular mode-`0600` files opened with `O_NOFOLLOW`, and key buffers are zeroized after use.
-- **Minimal debug surface:** `/debug/pprof/` is disabled by default and requires explicit `--enable-pprof`.
+- **Profiling:** `/debug/pprof/` requires daemon mode, `--enable-pprof` and a loopback `--http-addr`.
 - **Authenticated artifacts:** GoBGP JSON feeds support RFC 8785 canonicalization and HKDF-SHA-256 + HMAC-SHA-256 manifests (`georoute-gobgp-manifest-v1`).
 
 See [docs/en/security/threat-model.md](docs/en/security/threat-model.md) for the complete threat model.

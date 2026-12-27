@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 
 	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/frr"
+	"github.com/ioplane/georoute/internal/fsio"
 	"github.com/ioplane/georoute/internal/gobgp"
 	"github.com/ioplane/georoute/internal/iosxe"
 	"github.com/ioplane/georoute/internal/telemetry"
@@ -489,6 +492,281 @@ func TestIncrementalRun(t *testing.T) {
 	f.VtyshBinary = vtysh
 	if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func telemetryFlags(t *testing.T) Flags {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	f := Flags{
+		Country:         "RU",
+		FeedURL:         srv.URL,
+		Target:          TargetFile,
+		TargetMode:      TargetModeRender,
+		TargetOutput:    filepath.Join(dir, "feed"),
+		LockFile:        filepath.Join(dir, "lock"),
+		CacheFile:       filepath.Join(dir, "cache"),
+		LastSuccessFile: filepath.Join(dir, "last-success"),
+	}
+	f.ApplyDefaults()
+
+	return f
+}
+
+func TestRuntimeRejectsInvalidDaemonMode(t *testing.T) {
+	t.Parallel()
+	for _, f := range []*Flags{
+		{HTTPAddr: "127.0.0.1:0"},
+		{RefreshInterval: time.Minute, HTTPAddr: "192.0.2.1"},
+		{RefreshInterval: time.Minute, HTTPAddr: "localhost:"},
+		{RefreshInterval: time.Minute, HTTPAddr: "localhost:65536"},
+		{EnablePprof: true, RefreshInterval: time.Minute},
+		{EnablePprof: true, RefreshInterval: time.Minute, HTTPAddr: "192.0.2.1:9100"},
+		{EnablePprof: true, RefreshInterval: time.Minute, HTTPAddr: "[2001:db8::1]:9100"},
+		{EnablePprof: true, RefreshInterval: time.Minute, HTTPAddr: "localhost:65536"},
+		{EnablePprof: true, RefreshInterval: time.Minute, HTTPAddr: "localhost"},
+		{RefreshInterval: -time.Minute},
+	} {
+		f.LockFile = filepath.Join(t.TempDir(), "lock")
+		if code := ExecuteRuntime(t.Context(), *f, "test", discardLogger()); code != 2 {
+			t.Errorf("invalid daemon mode with address %q: exit %d, want 2", f.HTTPAddr, code)
+		}
+		assertMissing(t, f.LockFile)
+	}
+}
+
+func TestHealthServerFailureCancelsCycles(t *testing.T) {
+	t.Parallel()
+	f := telemetryFlags(t)
+	f.RefreshInterval = time.Hour
+	f.HTTPAddr = strings.TrimPrefix(f.FeedURL, "http://")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if code := ExecuteRuntime(ctx, f, "test", discardLogger()); code != 1 || ctx.Err() != nil {
+		t.Fatalf("occupied port: code=%d, parent=%v", code, ctx.Err())
+	}
+	assertMissing(t, f.TargetOutput)
+	assertMissing(t, f.CacheFile)
+	assertMissing(t, f.LastSuccessFile)
+
+	// Skip PreBind to exercise a fatal Start error inside the serving goroutine.
+	hs, err := telemetry.NewServer(f.HTTPAddr, f.LastSuccessFile, "ru", f.ReadyMaxAge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, stop := context.WithCancel(ctx)
+	defer stop()
+	var drained atomic.Bool
+	work := func(cycleCtx context.Context) {
+		<-cycleCtx.Done()
+		drained.Store(true)
+	}
+	err = runCycles(runCtx, stop, f.RefreshInterval, work, discardLogger(), hs)
+	if !errors.Is(err, syscall.EADDRINUSE) || !errors.Is(runCtx.Err(), context.Canceled) || !drained.Load() {
+		t.Fatalf("Start: err=%v, context=%v, drained=%v", err, runCtx.Err(), drained.Load())
+	}
+	assertMissing(t, f.LastSuccessFile)
+}
+
+func TestHealthServerNormalCancellation(t *testing.T) {
+	t.Parallel()
+	f := telemetryFlags(t)
+	f.HTTPAddr = "127.0.0.1:0"
+	f.EnablePprof = true
+	f.RefreshInterval = time.Minute
+	ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
+	defer stop()
+	hs, err := bindOptionalHealthServer(ctx, f, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := func(context.Context) { stop() }
+	if err = runCycles(ctx, stop, f.RefreshInterval, work, discardLogger(), hs); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("expected normal cancellation, got %v", ctx.Err())
+	}
+}
+
+func TestCanceledCycleSkipsMarker(t *testing.T) {
+	t.Parallel()
+	f := Flags{LastSuccessFile: filepath.Join(t.TempDir(), "last-success")}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := finishCycle(ctx, f, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("finish canceled cycle: %v", err)
+	}
+	assertMissing(t, f.LastSuccessFile)
+}
+
+func TestCanceledRenderPreservesOutputs(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []string{"plain", "signed"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+			f := testFeedFlags(t)
+			seedBGPTools(t, &f)
+			f.ApplyDefaults()
+			if err := os.WriteFile(f.GoBGPExcludeFile, []byte(testPrefix2), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			paths := []string{f.TargetOutput, f.BGPToolsOutput}
+			if mode == "signed" {
+				f.ManifestOut = f.TargetOutput + ".manifest"
+				f.KeyFile = f.TargetOutput + ".key"
+				if err := os.WriteFile(f.KeyFile, bytes.Repeat([]byte("12"), 32), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				paths = append(paths, f.ManifestOut)
+			}
+			for _, path := range paths {
+				if err := os.WriteFile(path, []byte("previous"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			logger := slog.New(slog.NewTextHandler(new(bytes.Buffer), &slog.HandlerOptions{
+				ReplaceAttr: func(_ []string, attr slog.Attr) slog.Attr {
+					if attr.Key == "candidate_hash" {
+						cancel()
+					}
+
+					return attr
+				},
+			}))
+			snap := sourceSnapshot{v4: feedPrefixes(t, testPrefix1)}
+			if err := runSingleSource(ctx, f, logger, nil, snap); !errors.Is(err, context.Canceled) {
+				t.Fatalf("cancel after rendering: %v", err)
+			}
+			for _, path := range paths {
+				if got, err := os.ReadFile(path); err != nil || string(got) != "previous" {
+					t.Errorf("%s after cancellation: %q, err=%v", path, got, err)
+				}
+			}
+		})
+	}
+}
+
+func TestCanceledBGPToolsWrite(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "candidates")
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if err := writeBGPToolsOutput(ctx, path, feedPrefixes(t, testPrefix1)); !errors.Is(err, context.Canceled) {
+		t.Fatalf("write canceled candidates: %v", err)
+	}
+	assertMissing(t, path)
+}
+
+func startReadinessServer(t *testing.T, f Flags) *telemetry.Server {
+	t.Helper()
+	f.HTTPAddr = "localhost:0"
+	f.RefreshInterval = time.Minute
+	ctx := t.Context()
+	hs, err := bindOptionalHealthServer(ctx, f, discardLogger())
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan error, 1)
+	go func() { served <- hs.Start(ctx) }()
+	t.Cleanup(func() {
+		if shutdownErr := shutdownHealthServer(ctx, hs); shutdownErr != nil {
+			t.Error(shutdownErr)
+		}
+		if serveErr := <-served; serveErr != nil {
+			t.Error(serveErr)
+		}
+	})
+
+	return hs
+}
+
+func TestLastSuccessWriteFailure(t *testing.T) {
+	t.Parallel()
+	f := telemetryFlags(t)
+	if err := os.WriteFile(f.LastSuccessFile, []byte("previous"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hs := startReadinessServer(t, f)
+	assertReadyStatus(t, hs, http.StatusOK)
+	previous := f.LastSuccessFile + ".previous"
+	if err := os.Rename(f.LastSuccessFile, previous); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(previous, f.LastSuccessFile); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := telemetry.LastSuccessAge(f.LastSuccessFile); !errors.Is(err, fsio.ErrArtifact) {
+		t.Fatalf("symlink accepted for readiness: %v", err)
+	}
+	var log bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&log, nil))
+	if code := ExecuteRuntime(t.Context(), f, "test", logger); code != 1 ||
+		!strings.Contains(log.String(), "write last-success") {
+		t.Fatalf("oneshot: code=%d log=%s", code, log.String())
+	}
+	var lastRunOK atomic.Bool
+	lastRunOK.Store(true)
+	work := buildCycleWork(f, "test", logger, hs, &lastRunOK, func() { t.Error("unexpected rollback failure") })
+	work(t.Context())
+	if lastRunOK.Load() {
+		t.Fatal("failed marker write counted as success")
+	}
+	if data, readErr := os.ReadFile(previous); readErr != nil || string(data) != "previous" {
+		t.Fatalf("marker changed: %q, err=%v", data, readErr)
+	}
+	assertFailedCycleMetrics(t, hs)
+	// Restore a fresh marker. A failed write must still block readiness until the next success.
+	if err := os.Rename(previous, f.LastSuccessFile); err != nil {
+		t.Fatal(err)
+	}
+	assertReadyStatus(t, hs, http.StatusServiceUnavailable)
+	work(t.Context())
+	if !lastRunOK.Load() {
+		t.Fatalf("cycle did not recover: %s", log.String())
+	}
+	assertReadyStatus(t, hs, http.StatusOK)
+}
+
+func assertFailedCycleMetrics(t *testing.T, hs *telemetry.Server) {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", http.NoBody))
+	body := rec.Body.String()
+	if !strings.Contains(body, `georoute_runs_total{country="ru",result="error"} 1`) ||
+		strings.Contains(body, `georoute_runs_total{country="ru",result="success"}`) ||
+		strings.Contains(body, "georoute_last_success_unixtime{") {
+		t.Fatalf("unexpected cycle metrics: %s", body)
+	}
+}
+
+func assertReadyStatus(t *testing.T, hs *telemetry.Server, want int) {
+	t.Helper()
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, path := range []string{"/ready", "/readyz"} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+hs.Addr()+path, http.NoBody)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = resp.Body.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != want {
+			t.Fatalf("%s = %d, want %d", path, resp.StatusCode, want)
+		}
 	}
 }
 

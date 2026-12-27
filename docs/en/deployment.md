@@ -111,6 +111,8 @@ sudo systemctl enable --now georoute@ru.timer
 
 To add a second country (`UZ`) on the same node, create `/etc/georoute/uz.env` with `GEOROUTE_COUNTRY=UZ`, add `uz_v4`/`uz_v6` sets and `UZ-FEED` markers, and run `sudo systemctl enable --now georoute@uz.timer`.
 
+Leave `--http-addr` unset for the oneshot timer. The process exits after each run without waiting for a signal.
+
 ### Option B: Long-lived daemon with Prometheus `/metrics`
 
 1. Disable the timer for that country instance:
@@ -128,6 +130,10 @@ To add a second country (`UZ`) on the same node, create `/etc/georoute/uz.env` w
    GEOROUTE_LOG_FORMAT=json
    ```
 
+   Use a different port for each instance. HTTP requires a positive `--refresh-interval`.
+   For local profiling, set `GEOROUTE_ENABLE_PPROF=true` (`--enable-pprof`) only with a loopback `--http-addr`.
+   The IPv6 equivalent is `[::1]:9090`. Invalid combinations exit with code `2`.
+
 3. Use a systemd drop-in (`sudo systemctl edit georoute@ru.service`) to switch to `Type=simple`:
 
    ```ini
@@ -144,3 +150,6 @@ To add a second country (`UZ`) on the same node, create `/etc/georoute/uz.env` w
    sudo systemctl enable --now georoute@ru.service
    curl -fsS http://127.0.0.1:9090/ready
    ```
+
+   If the daemon exits with code `1` after an HTTP error, check the listen address and port.
+   If `/ready` returns `503`, check the age of `last-success` and write access to its directory.

@@ -56,6 +56,11 @@ func RunCLI(sigCtx context.Context, args []string, version string) int {
 
 		return 2
 	}
+	if err := validateHTTPFlags(sigCtx, flags); err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
+
+		return 2
+	}
 	if handled, code := flags.HandleArtifacts(fs); handled {
 		return code
 	}
@@ -82,6 +87,11 @@ func RunCLI(sigCtx context.Context, args []string, version string) int {
 // ExecuteRuntime acquires the per-country flock, starts the optional health/metrics
 // HTTP server, and runs oneshot or refresh-interval cycles.
 func ExecuteRuntime(sigCtx context.Context, flags Flags, version string, logger *slog.Logger) int {
+	if err := validateHTTPFlags(sigCtx, flags); err != nil {
+		logger.Error("invalid daemon configuration", slog.String("err", err.Error()))
+
+		return 2
+	}
 	if !flags.DryRun {
 		lockF, err := fsio.AcquireLock(flags.LockFile)
 		if err != nil {
@@ -94,52 +104,33 @@ func ExecuteRuntime(sigCtx context.Context, flags Flags, version string, logger 
 		defer fsio.CloseQuietly(lockF)
 	}
 
-	hs, err := startOptionalHealthServer(sigCtx, flags, logger)
-	if err != nil {
-		return 1
-	}
-	var m *telemetry.Metrics
-	if hs != nil {
-		m = hs.Metrics()
-		defer shutdownHealthServer(sigCtx, hs)
-	}
-
 	runCtx, stop := context.WithCancel(sigCtx)
 	defer stop()
+	hs, err := bindOptionalHealthServer(runCtx, flags, logger)
+	if err != nil {
+		logger.Error("health server startup", slog.String("err", err.Error()), slog.String("addr", flags.HTTPAddr))
+
+		return 1
+	}
+
 	var lastRunOK, rollbackFailed atomic.Bool
-	work := buildCycleWork(flags, version, logger, m, &lastRunOK, func() {
+	work := buildCycleWork(flags, version, logger, hs, &lastRunOK, func() {
 		rollbackFailed.Store(true)
 		stop()
 	})
+	if err = runCycles(runCtx, stop, flags.RefreshInterval, work, logger, hs); err != nil {
+		logger.Error("runtime failed", slog.String("err", err.Error()))
 
-	if flags.RefreshInterval > 0 {
-		loopErr := telemetry.RefreshLoop(runCtx, flags.RefreshInterval, work, telemetry.DefaultTickerFactory, logger, m)
-		if loopErr != nil {
-			logger.Error("refresh loop exited", slog.String("err", loopErr.Error()))
-
-			return 1
-		}
-
-		if rollbackFailed.Load() {
-			return 1
-		}
-
-		return 0
+		return 1
 	}
-
-	work(runCtx)
-	if hs != nil && !rollbackFailed.Load() {
-		logger.Info("oneshot complete; parking until SIGTERM")
-		<-runCtx.Done()
-	}
-	if !lastRunOK.Load() {
+	if rollbackFailed.Load() || (flags.RefreshInterval == 0 && !lastRunOK.Load()) {
 		return 1
 	}
 
 	return 0
 }
 
-func startOptionalHealthServer(
+func bindOptionalHealthServer(
 	ctx context.Context,
 	flags Flags,
 	logger *slog.Logger,
@@ -155,53 +146,84 @@ func startOptionalHealthServer(
 		flags.EnablePprof,
 	)
 	if err != nil {
-		logger.Error("health server init", slog.String("err", err.Error()))
-
 		return nil, fmt.Errorf("init health server: %w", err)
 	}
 	bindCtx, cancel := context.WithTimeout(ctx, flags.HTTPTimeout)
 	err = hs.PreBind(bindCtx)
 	cancel()
 	if err != nil {
-		logger.Error("health server bind", slog.String("err", err.Error()), slog.String("addr", flags.HTTPAddr))
-
-		return nil, fmt.Errorf("bind health server: %w", err)
+		return nil, fmt.Errorf("bind health server: %w", errors.Join(err, shutdownHealthServer(ctx, hs)))
 	}
-	go func() {
-		logger.Info("health server listening",
-			slog.String("addr", flags.HTTPAddr),
-			slog.String("endpoints", hs.EndpointsSummary()))
-		if servErr := hs.Start(ctx); servErr != nil {
-			logger.Error("health server exited unexpectedly", slog.String("err", servErr.Error()))
-		}
-	}()
+	logger.Info("health server listening",
+		slog.String("addr", hs.Addr()),
+		slog.String("endpoints", hs.EndpointsSummary()))
 
 	return hs, nil
 }
 
-func shutdownHealthServer(ctx context.Context, hs *telemetry.Server) {
+func runCycles(
+	ctx context.Context,
+	stop context.CancelFunc,
+	interval time.Duration,
+	work func(context.Context),
+	logger *slog.Logger,
+	hs *telemetry.Server,
+) error {
+	var served chan error
+	if hs != nil {
+		served = make(chan error, 1)
+		go func() {
+			err := hs.Start(ctx)
+			if err != nil {
+				stop()
+			}
+			served <- err
+		}()
+	}
+	err := telemetry.RefreshLoop(ctx, interval, work, telemetry.DefaultTickerFactory, logger, hs.Metrics())
+	if hs != nil {
+		shutdownErr := shutdownHealthServer(ctx, hs)
+		err = errors.Join(err, <-served, shutdownErr)
+	}
+	if err != nil {
+		return fmt.Errorf("run cycles: %w", err)
+	}
+
+	return nil
+}
+
+func shutdownHealthServer(ctx context.Context, hs *telemetry.Server) error {
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer shutdownCancel()
+
 	if err := hs.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("health server shutdown", slog.String("err", err.Error()))
+		return fmt.Errorf("stop health server: %w", err)
 	}
+
+	return nil
 }
 
 func buildCycleWork(
 	flags Flags,
 	version string,
 	processLogger *slog.Logger,
-	m *telemetry.Metrics,
+	hs *telemetry.Server,
 	lastRunOK *atomic.Bool,
 	onRollbackFailure func(),
 ) func(context.Context) {
+	m := hs.Metrics()
+
 	return func(parentCtx context.Context) {
 		cycleCtx, cancel := context.WithTimeout(parentCtx, flags.RunTimeout)
 		defer cancel()
 
 		cycleLogger := telemetry.WithRunID(processLogger, telemetry.NewRunID())
 		runStart := time.Now()
-		if runErr := Run(cycleCtx, flags, version, cycleLogger, m); runErr != nil {
+		runErr := Run(cycleCtx, flags, version, cycleLogger, m)
+		if runErr == nil {
+			runErr = finishCycle(cycleCtx, flags, hs)
+		}
+		if runErr != nil {
 			cycleLogger.Error("run failed",
 				slog.String("err", runErr.Error()),
 				slog.Duration("elapsed", time.Since(runStart)))
@@ -219,13 +241,28 @@ func buildCycleWork(
 			m.ObserveRun(telemetry.ResultSuccess, time.Since(runStart))
 			m.SetLastSuccess(time.Now())
 		}
-		if !flags.DryRun && (flags.HTTPAddr != "" || flags.LastSuccessFile != "") {
-			if writeErr := telemetry.WriteLastSuccess(flags.LastSuccessFile); writeErr != nil {
-				cycleLogger.Warn("last-success write failed", slog.String("err", writeErr.Error()))
-			}
-		}
 		lastRunOK.Store(true)
 	}
+}
+
+func finishCycle(ctx context.Context, f Flags, hs *telemetry.Server) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("finish cycle: %w", err)
+	}
+	if f.DryRun {
+		return nil
+	}
+	var err error
+	if hs == nil {
+		err = telemetry.WriteLastSuccess(f.LastSuccessFile)
+	} else {
+		err = hs.WriteLastSuccess()
+	}
+	if err != nil {
+		return fmt.Errorf("record cycle success: %w", err)
+	}
+
+	return nil
 }
 
 // Run executes a single source-to-target cycle (RIPE Stat, IP intelligence, or multi-source).
@@ -347,7 +384,16 @@ func runSingleSource(
 	if f.DryRun || f.BGPToolsOutput == "" {
 		return nil
 	}
-	if err := fsio.AtomicWrite(f.BGPToolsOutput, []byte(cover.RenderLines(candidates))); err != nil {
+
+	return writeBGPToolsOutput(ctx, f.BGPToolsOutput, candidates)
+}
+
+func writeBGPToolsOutput(ctx context.Context, path string, candidates []netip.Prefix) error {
+	data := []byte(cover.RenderLines(candidates))
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("write bgptools output: %w", err)
+	}
+	if err := fsio.AtomicWrite(path, data); err != nil {
 		return fmt.Errorf("write bgptools output: %w", err)
 	}
 
@@ -467,8 +513,11 @@ func runTarget(ctx context.Context, f Flags, logger *slog.Logger, prefixes []net
 
 		return nil
 	}
+	if err = ctx.Err(); err != nil {
+		return fmt.Errorf("publish target: %w", err)
+	}
 	if f.ManifestOut != "" {
-		return f.WriteSignedOutput(candidate)
+		return f.WriteSignedOutput(ctx, candidate)
 	}
 
 	return WriteTargetOutput(f.TargetOutput, candidate)
