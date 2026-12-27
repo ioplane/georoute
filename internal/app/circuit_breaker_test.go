@@ -1947,6 +1947,7 @@ func TestBreakerSwapBeforeLastSuccess(t *testing.T) {
 	assertFailedCycle()
 	assertMissing(t, breakerPath(t, f, "ipv4", "aggregate"))
 	hs := startReadinessServer(t, f)
+	hs.SetCycleFailed(false)
 	assertReadyStatus(t, hs, http.StatusOK)
 	err := finishCycle(t.Context(), f, hs, func(*os.File) error {
 		return errors.New("staged last-success after directory replacement")
@@ -1983,6 +1984,7 @@ func checkSwapDuringLastSuccessSync(t *testing.T, mode string) {
 	var hs *telemetry.Server
 	if mode == "with-http" {
 		hs = startReadinessServer(t, f)
+		hs.SetCycleFailed(false)
 		assertReadyStatus(t, hs, http.StatusOK)
 	}
 	swapped := false

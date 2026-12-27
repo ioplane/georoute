@@ -12,8 +12,8 @@ import (
 	"github.com/ioplane/georoute/internal/fsio"
 )
 
-// Leave five seconds for shutdown under the daemon's 15-second stop deadline.
-const rollbackTimeout = 10 * time.Second
+// RollbackTimeout bounds the entire FRR and nftables restore and verification.
+const RollbackTimeout = 10 * time.Second
 
 var (
 	// ErrRolledBack indicates that all pre-transaction snapshots passed verification.
@@ -60,12 +60,12 @@ func (tx *transaction) writeConfig(ctx context.Context, text string) error {
 }
 
 func (tx *transaction) rollback(ctx context.Context, before snapshot, cause error, reloadAttempted bool) error {
-	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), RollbackTimeout)
 	defer cancel()
 
 	restore := *tx
-	restore.cfg.ReloadTimeout = rollbackTimeout
-	restore.cfg.NftTimeout = rollbackTimeout
+	restore.cfg.ReloadTimeout = RollbackTimeout
+	restore.cfg.NftTimeout = RollbackTimeout
 	err := restore.restoreState(restoreCtx, before, reloadAttempted)
 	if err != nil {
 		return errors.Join(cause, ErrRollbackFailed, err)

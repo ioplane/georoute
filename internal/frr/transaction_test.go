@@ -244,7 +244,7 @@ func (f *fakePlane) run(ctx context.Context, input, binary string, args ...strin
 		}
 		if f.nftUpdates == 2 {
 			deadline, ok := ctx.Deadline()
-			if !ok || time.Until(deadline) > rollbackTimeout {
+			if !ok || time.Until(deadline) > RollbackTimeout {
 				f.t.Fatal("missing independent rollback deadline")
 			}
 		}

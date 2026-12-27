@@ -62,6 +62,7 @@ func (d Diagnostic) String() string {
 // Options configures a full repository quality check run.
 type Options struct {
 	Root               string
+	CoverageProfile    string
 	PullRequestBody    string
 	PullRequestHeadSHA string
 	LinearHistoryBase  string
@@ -73,6 +74,7 @@ type Options struct {
 // Report summarizes inspected file counts and all blocking diagnostics.
 type Report struct {
 	Diagnostics  []Diagnostic
+	Coverage     []string
 	TrackedFiles int
 	GoFiles      int
 	MarkdownDocs int
@@ -117,29 +119,41 @@ func CheckRepository(ctx context.Context, opts Options) (Report, error) {
 	if opts.PullRequestBody != "" {
 		report.Diagnostics = append(report.Diagnostics, CheckTextContent("pr-body", opts.PullRequestBody)...)
 	}
+	if err = checkRepositoryHistory(ctx, root, opts, &report); err != nil {
+		return Report{}, err
+	}
+	if opts.CoverageProfile != "" {
+		if err = checkCoverage(root, opts.CoverageProfile, files, &report); err != nil {
+			return Report{}, err
+		}
+	}
+	sortDiagnostics(report.Diagnostics)
+
+	return report, nil
+}
+
+func checkRepositoryHistory(ctx context.Context, root string, opts Options, report *Report) error {
 	if opts.CheckGitHistory {
 		histDiags, histErr := checkGitHistory(ctx, root)
 		if histErr != nil {
-			return Report{}, histErr
+			return histErr
 		}
 		report.Diagnostics = append(report.Diagnostics, histDiags...)
 		linearDiags, linearErr := checkLinearAndSanitizedCommits(ctx, root, opts)
 		if linearErr != nil {
-			return Report{}, linearErr
+			return linearErr
 		}
 		report.Diagnostics = append(report.Diagnostics, linearDiags...)
 	}
 	if len(opts.EqualRefs) > 0 {
 		refDiags, refErr := CheckEqualRefs(ctx, root, opts.EqualRefs)
 		if refErr != nil {
-			return Report{}, refErr
+			return refErr
 		}
 		report.Diagnostics = append(report.Diagnostics, refDiags...)
 	}
 
-	sortDiagnostics(report.Diagnostics)
-
-	return report, nil
+	return nil
 }
 
 func inspectTrackedFile(root, rel string, report *Report) error {

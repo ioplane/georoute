@@ -70,7 +70,10 @@ jobs:
       - name: Run unit tests with race detector and goleak
         env:
           BLACKSMITH_GOCACHEPROG_DISABLE_TEST_SHARING: "1"
-        run: go test -race -shuffle=on -covermode=atomic ./...
+        run: go test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Enforce per-package coverage floors
+        run: go run ./cmd/repoquality -coverage-profile=coverage.out
 
       - name: Validate .goreleaser.yml v2 schema
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
@@ -179,7 +182,15 @@ jobs:
           GOENV: "off"
           GOCACHE: ${{ runner.temp }}/go-build-release
           GOMODCACHE: ${{ runner.temp }}/go-mod-release
-        run: go test -race -shuffle=on -covermode=atomic ./...
+        run: go test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Enforce per-package coverage floors
+        env:
+          GOCACHEPROG: ""
+          GOENV: "off"
+          GOCACHE: ${{ runner.temp }}/go-build-release
+          GOMODCACHE: ${{ runner.temp }}/go-mod-release
+        run: go run ./cmd/repoquality -coverage-profile=coverage.out
 
       - name: Install Syft for CycloneDX and SPDX SBOM generation
         uses: anchore/sbom-action/download-syft@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4

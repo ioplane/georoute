@@ -31,7 +31,8 @@ status: "active"
 - **Fail-closed ошибки:** оборачивайте ошибки через `%w`, определяйте статические sentinel-значения (`err113`) для `errors.Is`/`errors.As` и публикуйте файлы только через `CreateTemp` + `Sync` + `Rename`.
 - **Жизненный цикл горутин:** каждая горутина имеет владельца, сигнал остановки и ожидание завершения. Все пакеты проверяются через `goleak.VerifyTestMain(m)` в `TestMain`.
 - **Детерминизм:** покрытия CIDR и отчёты сравнения сортируются канонически; генерация фидов и SBOM (`cmd/cimetadata`) поддерживает `SOURCE_DATE_EPOCH`.
-- **Тесты:** выполняются командой `go test -race -shuffle=on -covermode=atomic ./...` на локальных серверах `httptest` и `t.TempDir()` без обращения к внешним сетям.
+- **Тесты:** выполните `go test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./...` с локальными серверами `httptest` и каталогами `t.TempDir()`. Тестам запрещён доступ к внешним сетям.
+- **Покрытие:** выполните `go run ./cmd/repoquality -coverage-profile=coverage.out`. Для каждого пакета с рабочим кодом Go задайте [порог покрытия](../../../internal/repoquality/coverage.go). CI отклоняет результат, если данные отсутствуют или покрытие ниже порога. Проверка использует точное число покрытых операторов без округления.
 
 ## Раннеры GitHub Actions и политика кэширования Blacksmith
 

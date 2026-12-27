@@ -35,6 +35,12 @@ import (
 
 func TestMain(m *testing.M) {
 	switch filepath.Base(os.Args[0]) {
+	case "qualification-nft", "qualification-reload":
+		if err := qualificationCommand(os.Args); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
 	case "test-vtysh-conflict":
 		if len(os.Args) == 3 && os.Args[1] == "-c" {
 			if err := os.Truncate(os.Args[0]+".baseline", 0); err != nil {
@@ -720,6 +726,7 @@ func TestLastSuccessWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	hs := startReadinessServer(t, f)
+	hs.SetCycleFailed(false)
 	assertReadyStatus(t, hs, http.StatusOK)
 	previous := f.LastSuccessFile + ".previous"
 	if err := os.Rename(f.LastSuccessFile, previous); err != nil {

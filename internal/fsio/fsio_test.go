@@ -288,6 +288,46 @@ func TestAtomicWriteJoinsCleanupFailure(t *testing.T) {
 	}
 }
 
+func TestQualificationAtomicWriteTransfersOwner(t *testing.T) {
+	t.Parallel()
+	target := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(target, []byte("old"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner, ok := before.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("missing target ownership metadata")
+	}
+	// The staging file can already have the target UID and GID.
+	var staged os.FileInfo
+	transfer := func(tmp *os.File, uid, gid int) error {
+		if uid != int(owner.Uid) || gid != int(owner.Gid) {
+			t.Fatalf("chown(%d, %d), want (%d, %d)", uid, gid, owner.Uid, owner.Gid)
+		}
+		info, statErr := tmp.Stat()
+		if statErr != nil {
+			return statErr
+		}
+		staged = info
+
+		return tmp.Chown(uid, gid)
+	}
+	if err = atomicWriteInternal(nil, target, []byte("new"), DefaultConfigMode, transfer, (*os.File).Sync); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if staged == nil || os.SameFile(before, after) || !os.SameFile(staged, after) {
+		t.Fatal("replacement did not receive the original owner through chown")
+	}
+}
+
 func TestAtomicWriteChownFailure(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

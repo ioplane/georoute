@@ -147,7 +147,6 @@ Leave `--http-addr` unset for the oneshot timer. The process exits after each ru
    Type=simple
    Restart=on-failure
    RestartSec=5s
-   TimeoutStopSec=15s
    ```
 
 4. Start the daemon and check readiness:

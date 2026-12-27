@@ -258,6 +258,9 @@ func buildCycleWork(
 		if runErr == nil {
 			runErr = finishCycle(cycleCtx, flags, hs, nil)
 		}
+		if hs != nil {
+			hs.SetCycleFailed(runErr != nil)
+		}
 		if runErr != nil {
 			flags.countryLogger(cycleLogger).Error("run failed",
 				slog.String("err", runErr.Error()),

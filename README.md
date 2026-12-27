@@ -49,7 +49,7 @@ flowchart TD
 
 ### Release binaries and Linux packages
 
-Download signed release archives (`.tar.gz`), `.deb`/`.rpm` packages, `SHA256SUMS`, and CycloneDX/SPDX SBOMs from [GitHub Releases](https://github.com/ioplane/georoute/releases/latest), or pull the multi-arch (`linux/amd64`, `linux/arm64`) OCI image:
+Download release archives (`.tar.gz`), `.deb`/`.rpm` packages, `SHA256SUMS` checksums, and CycloneDX/SPDX SBOMs from [GitHub Releases](https://github.com/ioplane/georoute/releases/latest), or pull the multi-arch (`linux/amd64`, `linux/arm64`) OCI image:
 
 ```bash
 docker pull ghcr.io/ioplane/georoute:latest

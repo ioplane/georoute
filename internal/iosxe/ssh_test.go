@@ -124,11 +124,12 @@ func TestSSHStderrCannotValidateReply(t *testing.T) {
 type stalledConn struct {
 	ssh.Conn
 
-	requests chan *ssh.Request
-	stage    string
-	stdin    strings.Builder
-	stdout   strings.Reader
-	pty      bool
+	requests  chan *ssh.Request
+	inputDone chan struct{}
+	stage     string
+	stdin     strings.Builder
+	stdout    strings.Reader
+	pty       bool
 }
 
 func (c *stalledConn) OpenChannel(name string, _ []byte) (ssh.Channel, <-chan *ssh.Request, error) {
@@ -164,13 +165,30 @@ func (ch *stalledChannel) SendRequest(name string, _ bool, _ []byte) (bool, erro
 	return true, nil
 }
 
-func (ch *stalledChannel) Read(p []byte) (int, error) { return ch.conn.stdout.Read(p) }
+func (ch *stalledChannel) Read(p []byte) (int, error) {
+	// The device replies only after receiving the complete script.
+	if ch.conn.inputDone != nil {
+		select {
+		case <-ch.conn.inputDone:
+		case <-ch.conn.requests:
+			return 0, io.ErrClosedPipe
+		}
+	}
+
+	return ch.conn.stdout.Read(p)
+}
 
 func (ch *stalledChannel) Write(p []byte) (int, error) { return ch.conn.stdin.Write(p) }
 
 func (ch *stalledChannel) Stderr() io.ReadWriter { return new(bytes.Buffer) }
 
-func (ch *stalledChannel) CloseWrite() error { return nil }
+func (ch *stalledChannel) CloseWrite() error {
+	if ch.conn.inputDone != nil {
+		close(ch.conn.inputDone)
+	}
+
+	return nil
+}
 
 func (ch *stalledChannel) Close() error { return nil }
 
@@ -180,7 +198,7 @@ func TestSSHPostcheckOverflowStopsSave(t *testing.T) {
 		cfg := dialogueConfig()
 		candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 		d := dialogue{before: snapshot("")}
-		conn := &stalledConn{requests: make(chan *ssh.Request)}
+		conn := &stalledConn{requests: make(chan *ssh.Request), inputDone: make(chan struct{})}
 		response := snapshot(candidate)
 		conn.stdout.Reset(response + "!")
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)

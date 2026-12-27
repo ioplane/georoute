@@ -105,7 +105,7 @@ Each atomic `.ref` binds the request key, blob SHA-256, timestamp, `ETag` and `L
 RIPE keeps validators in the same CRC-checked gzip as the feed.
 GeoRoute rejects RIPE cache files with a second gzip stream or any trailing bytes.
 If an `ETag` echoes a credential or query parameter value, GeoRoute discards both `ETag` and `Last-Modified`.
-When checking these values, GeoRoute also discards both headers if a `%XX` escape remains after URL decoding.
+When checking these values, GeoRoute also discards both headers if a `%XX` escape or a `+` remains after URL decoding.
 GeoRoute refreshes entries without validators unconditionally.
 
 GeoRoute sends `If-None-Match` and/or `If-Modified-Since` for verified entries.

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"go/build"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,9 @@ func TestRunCLIExitCodes(t *testing.T) {
 	var out, errBuf bytes.Buffer
 	for _, badArgs := range [][]string{
 		{"--unknown-flag"},
+		{"-coverage-profile"},
+		{"-coverage-profile="},
+		{"-coverage-profile", " "},
 		{"--check-git-history=false"},
 		{"--linear-history-base=HEAD"},
 		{"--require-equal-refs="},
@@ -97,6 +101,64 @@ func TestRunCLIExitCodes(t *testing.T) {
 	}
 
 	verifySyntheticPRMergeCLI(t)
+}
+
+func TestCoverageCLI(t *testing.T) {
+	name := filepath.Join(t.TempDir(), "coverage.out")
+	var out, stderr bytes.Buffer
+	args := []string{"-root=../..", "-coverage-profile", name}
+	if code := run(args, &out, &stderr); code != 1 || !strings.Contains(stderr.String(), "open coverage profile") {
+		t.Fatalf("missing profile: exit %d, %s", code, stderr.String())
+	}
+	const row = "github.com/ioplane/georoute/internal/app/app.go:1.1,2.1 10 0\n"
+	if err := os.WriteFile(name, []byte("mode: atomic\n"+row), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr.Reset()
+	if code := run(args, &out, &stderr); code != 1 || !strings.Contains(stderr.String(), "missing statement coverage") ||
+		!strings.Contains(out.String(), "internal/app: 0.00%") || !strings.Contains(stderr.String(), "floor ") {
+		t.Fatalf("incomplete profile: exit %d, stdout=%s stderr=%s", code, out.String(), stderr.String())
+	}
+
+	files, err := exec.CommandContext(t.Context(), "git", "-C", "../..",
+		"-c", "safe.directory=*", "-c", "core.fsmonitor=false", "ls-files", "-z", "*.go").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var profile strings.Builder
+	profile.WriteString("mode: atomic\n")
+	for file := range strings.SplitSeq(strings.TrimSuffix(string(files), "\x00"), "\x00") {
+		if strings.HasSuffix(file, "_test.go") {
+			continue
+		}
+		match, matchErr := build.Default.MatchFile(filepath.Join("../..", filepath.Dir(file)), filepath.Base(file))
+		if matchErr != nil {
+			t.Fatalf("match %s: %v", file, matchErr)
+		}
+		if match {
+			profile.WriteString("github.com/ioplane/georoute/" + file + ":1.1,2.1 1 1\n")
+		}
+	}
+	if err = os.WriteFile(name, []byte(profile.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	stderr.Reset()
+	if code := run(args, &out, &stderr); code != 0 || !strings.Contains(out.String(), "internal/app: 100.00%") ||
+		!strings.Contains(out.String(), "repoquality ok:") {
+		t.Fatalf("passing profile: exit %d, stdout=%s stderr=%s", code, out.String(), stderr.String())
+	}
+
+	const missing = "internal/app/nonexistent.go"
+	profile.WriteString("github.com/ioplane/georoute/" + missing + ":1.1,2.1 10000 1\n")
+	if err = os.WriteFile(name, []byte(profile.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	stderr.Reset()
+	if code := run(args, &out, &stderr); code != 1 || !strings.Contains(stderr.String(), missing) || out.Len() != 0 {
+		t.Fatalf("untracked file: exit %d, stdout=%s stderr=%s", code, out.String(), stderr.String())
+	}
 }
 
 func verifySyntheticPRMergeCLI(t *testing.T) {

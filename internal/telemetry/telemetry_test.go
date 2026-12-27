@@ -119,33 +119,30 @@ func TestMetricsAndHealthServer(t *testing.T) {
 	}
 
 	hs := newTestHealthServer(t, markerPath, 24*time.Hour)
-	rec := httptest.NewRecorder()
-	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", http.NoBody))
-	if rec.Code == http.StatusOK {
-		t.Fatal("expected /ready 503 before WriteLastSuccess")
-	}
+	assertProbeStatus(t, hs, http.StatusOK, http.StatusServiceUnavailable)
 
 	if err := WriteLastSuccess(markerPath, nil, nil); err != nil {
 		t.Fatalf("WriteLastSuccess: %v", err)
 	}
-	rec = httptest.NewRecorder()
-	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", http.NoBody))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("/ready after WriteLastSuccess = %d, want 200", rec.Code)
+	// A marker alone does not prove that this process completed a cycle.
+	assertProbeStatus(t, hs, http.StatusOK, http.StatusServiceUnavailable)
+	hs.SetCycleFailed(false)
+	assertProbeStatus(t, hs, http.StatusOK, http.StatusOK)
+	hs.SetCycleFailed(true)
+	assertProbeStatus(t, hs, http.StatusOK, http.StatusServiceUnavailable)
+	if err := hs.WriteLastSuccess(nil, nil); err != nil {
+		t.Fatal(err)
 	}
+	assertProbeStatus(t, hs, http.StatusOK, http.StatusOK)
 
 	old := time.Now().Add(-25 * time.Hour)
 	if err := os.Chtimes(markerPath, old, old); err != nil {
 		t.Fatal(err)
 	}
-	rec = httptest.NewRecorder()
-	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", http.NoBody))
-	if rec.Code == http.StatusOK {
-		t.Fatal("expected /ready 503 on stale marker")
-	}
+	assertProbeStatus(t, hs, http.StatusOK, http.StatusServiceUnavailable)
 
 	// Default pprof must return 404; opt-in must return 200.
-	rec = httptest.NewRecorder()
+	rec := httptest.NewRecorder()
 	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/", http.NoBody))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("default /debug/pprof/ = %d, want 404", rec.Code)
@@ -159,6 +156,17 @@ func TestMetricsAndHealthServer(t *testing.T) {
 	optInHS.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/debug/pprof/", http.NoBody))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("opt-in /debug/pprof/ = %d, want 200", rec.Code)
+	}
+}
+
+func assertProbeStatus(t *testing.T, hs *Server, live, ready int) {
+	t.Helper()
+	for path, want := range map[string]int{"/live": live, "/ready": ready, "/readyz": ready} {
+		rec := httptest.NewRecorder()
+		hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, http.NoBody))
+		if rec.Code != want {
+			t.Errorf("%s: HTTP %d, want %d", path, rec.Code, want)
+		}
 	}
 }
 
@@ -212,6 +220,10 @@ func TestShutdownBeforeStart(t *testing.T) {
 	if err := hs.PreBind(t.Context()); err != nil {
 		t.Fatal(err)
 	}
+	if err := hs.WriteLastSuccess(nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	assertProbeStatus(t, hs, http.StatusOK, http.StatusOK)
 	if err := hs.Shutdown(t.Context()); err != nil {
 		t.Fatal(err)
 	}
@@ -221,11 +233,7 @@ func TestShutdownBeforeStart(t *testing.T) {
 	if err := hs.Start(t.Context()); err != nil {
 		t.Fatalf("late Start: %v", err)
 	}
-	rec := httptest.NewRecorder()
-	hs.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/live", http.NoBody))
-	if rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("late request: HTTP %d", rec.Code)
-	}
+	assertProbeStatus(t, hs, http.StatusServiceUnavailable, http.StatusServiceUnavailable)
 }
 
 func TestInterruptedShutdownClosesActiveRequest(t *testing.T) {

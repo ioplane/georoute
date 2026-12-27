@@ -80,7 +80,10 @@ jobs:
       - name: Run unit tests with race detector and goleak
         env:
           BLACKSMITH_GOCACHEPROG_DISABLE_TEST_SHARING: "1"
-        run: go test -race -shuffle=on -covermode=atomic ./...
+        run: go test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./...
+
+      - name: Enforce per-package coverage floors
+        run: go run ./cmd/repoquality -coverage-profile=coverage.out
 
       - name: Smoke-test CIDR set difference fuzz target
         run: go test -run=^$ -fuzz=^FuzzDifferenceAndMinimalCover$ -fuzztime=5s ./internal/cover

@@ -260,9 +260,15 @@ An earlier cycle deadline takes precedence.
 If the HTTP server cannot bind or stops unexpectedly, GeoRoute cancels work and exits with code `1`.
 If writing `last-success` fails, the cycle fails and `georoute_last_success_unixtime` does not advance.
 A oneshot run exits with code `1`. The daemon retries on the next tick.
-Until a write succeeds, both `/ready` and its alias `/readyz` return HTTP `503` even if the previous marker is fresh.
 
-With `--http-addr`, the daemon serves `/live`, `/ready` and the following Prometheus metrics at `/metrics`.
+With `--http-addr`, the daemon exposes three HTTP probes.
+
+- `/live` returns `200` from startup, including during source, cycle and marker errors. It returns `503` only during HTTP server shutdown.
+- `/ready` and `/readyz` return `200` only after a successful cycle in this process with a fresh `last-success` marker.
+  They return `503` before the first success, when the marker is missing, invalid or stale, and during shutdown.
+  A failed cycle or marker write keeps both probes at `503` until the next successful cycle, even with a fresh marker.
+
+The daemon exposes the following Prometheus metrics at `/metrics`.
 
 - `georoute_runs_total{country, result}` (`success` | `error`)
 - `georoute_provider_cache_stale_total{provider}` — verified stale snapshots served, excluding successful revalidations

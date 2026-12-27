@@ -63,10 +63,10 @@ test: ## run unit tests
 	go test ./...
 
 test-race: ## run unit tests with -race and goleak verification
-	go test -race -shuffle=on -covermode=atomic ./...
+	go test -race -shuffle=on -covermode=atomic -coverprofile=coverage.out ./...
+	go run ./cmd/repoquality -coverage-profile=coverage.out
 
-coverage: ## generate coverage profile
-	go test -race -covermode=atomic -coverprofile=coverage.out ./...
+coverage: test-race ## show statement coverage by function
 	go tool cover -func=coverage.out
 
 clean: ## remove build artifacts

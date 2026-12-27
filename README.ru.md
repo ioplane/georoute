@@ -49,7 +49,7 @@ flowchart TD
 
 ### Готовые сборки, пакеты и OCI-образы
 
-Архивы `.tar.gz`, пакеты `.deb` и `.rpm`, контрольные суммы `SHA256SUMS` и SBOM (CycloneDX и SPDX) публикуются в [GitHub Releases](https://github.com/ioplane/georoute/releases/latest). Мультиархитектурный образ (`linux/amd64`, `linux/arm64`) доступен в GHCR:
+Архивы `.tar.gz`, пакеты `.deb` и `.rpm`, контрольные суммы `SHA256SUMS` и SBOM (CycloneDX и SPDX) публикуются в [GitHub Releases](https://github.com/ioplane/georoute/releases/latest). Мультиархитектурный OCI-образ (`linux/amd64`, `linux/arm64`) доступен в GHCR:
 
 ```bash
 docker pull ghcr.io/ioplane/georoute:latest

@@ -133,6 +133,19 @@ Keep the same inputs and limits. Attach the SHA, JSON and exit status for each r
 - **#32** becomes a GA blocker for #22 if the oracle pushes a cycle over 300 seconds at 50% CPU. Check that `total - oracle` fits the deadline. Repeat #15 after #32 before releasing #22.
 - If the process dies, capture `memory.events` and the last phase marker before cgroup removal. Missing counters or an incomplete cycle cannot prove compliance. An out-of-memory kill alone cannot attribute a timeout to the oracle.
 
+## Final GA verification for #22 (`v2.2.0`, `systemd256m`)
+
+The tests ran on a Linux host with cgroup v2 (kernel 6.12, AMD EPYC 9374F, Go 1.27.5, Podman 6.1.4).
+The limits were `memory.max=256M`, `memory.high=128M`, `memory.swap.max=0` and `cpu.max=50%`.
+For the circuit breaker, `seed` creates the baseline and `fail` requires it on the next cycle.
+
+| Test | `dfz` | `memory.peak` (MiB) | `VmHWM` (MiB) | Cycle time (s) | Published IPv4 lines |
+|---|---|---:|---:|---|---:|
+| `TestSystemdBudgetProfile` | `false` | 36.29 | 29.71 | Cold cache 49.39 | — |
+| `TestSystemdBudgetProfile` | `true` | 35.98 | 31.27 | Warm cache 45.88 | — |
+| `TestSystemdBudgetProfileWithBreaker` | `false` | 43.51 | 29.57 | `seed` 48.48 / `fail` 57.13 | 1,507,046 |
+| `TestSystemdBudgetProfileWithBreaker` | `true` | 43.51 | 30.93 | `seed` 44.80 / `fail` 46.04 | 65,538 |
+
 ## Streaming results for #16 (`systemd256m`)
 
 The measurements include streaming output to a temporary file.

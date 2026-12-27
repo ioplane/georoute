@@ -36,7 +36,7 @@ var (
 	ErrLastSuccessStale = errors.New("last-success older than max age")
 	// ErrPprofAddress reports an unsafe or malformed profiling listener address.
 	ErrPprofAddress = errors.New("--enable-pprof requires a loopback --http-addr with a numeric port")
-	errMarkerWrite  = errors.New("last-success write failed")
+	errCycleFailed  = errors.New("waiting for a successful cycle")
 )
 
 // ParsePprofAddr pins localhost to IPv4 loopback without consulting a resolver.
@@ -117,7 +117,7 @@ type Server struct {
 	active          sync.WaitGroup
 	stopBgOnce      sync.Once
 	mu              sync.Mutex
-	markerFailed    atomic.Bool
+	cycleFailed     atomic.Bool
 	enablePprof     bool
 	stopping        bool
 }
@@ -154,7 +154,6 @@ func NewServerOpts(
 
 	srv := &http.Server{
 		Addr:              addr,
-		Handler:           buildHealthMux(hc, reg, enablePprof),
 		ReadHeaderTimeout: httpReadHdrTimeout,
 		ReadTimeout:       httpRWTimeout,
 		WriteTimeout:      httpRWTimeout,
@@ -171,6 +170,9 @@ func NewServerOpts(
 		maxAge:          maxAge,
 		enablePprof:     enablePprof,
 	}
+	// A fresh marker may belong to a previous process.
+	h.cycleFailed.Store(true)
+	srv.Handler = h.buildHealthMux()
 	if err := hc.Add("last-success", lastSuccessPath, h.checkLastSuccess); err != nil {
 		h.stopBackgroundLoop()
 
@@ -180,9 +182,14 @@ func NewServerOpts(
 	return h, nil
 }
 
+// SetCycleFailed updates readiness even when the previous success marker is still fresh.
+func (h *Server) SetCycleFailed(failed bool) {
+	h.cycleFailed.Store(failed)
+}
+
 func (h *Server) checkLastSuccess(_ context.Context) error {
-	if h.markerFailed.Load() {
-		return errMarkerWrite
+	if h.cycleFailed.Load() {
+		return errCycleFailed
 	}
 	age, err := LastSuccessAge(h.lastSuccessPath)
 	if err != nil {
@@ -198,12 +205,13 @@ func (h *Server) checkLastSuccess(_ context.Context) error {
 // WriteLastSuccess keeps readiness down after a failed write even if the previous marker is fresh.
 func (h *Server) WriteLastSuccess(verifyState func() error, syncFile func(*os.File) error) error {
 	err := WriteLastSuccess(h.lastSuccessPath, verifyState, syncFile)
-	h.markerFailed.Store(err != nil)
+	h.SetCycleFailed(err != nil)
 
 	return err
 }
 
-func buildHealthMux(hc healthcheck.HealthCheck, reg *prometheus.Registry, enablePprof bool) *http.ServeMux {
+func (h *Server) buildHealthMux() *http.ServeMux {
+	hc, reg := h.hc, h.registry
 	mux := http.NewServeMux()
 	mux.HandleFunc(healthcheck.HandlerLive, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -212,7 +220,7 @@ func buildHealthMux(hc healthcheck.HealthCheck, reg *prometheus.Registry, enable
 	mux.HandleFunc("/readyz", hc.HandlerHealth)
 	mux.HandleFunc(healthcheck.HandlerStartup, hc.HandlerHealth)
 	mux.HandleFunc(healthcheck.HandlerHealthCheck, hc.HandlerHealth)
-	if enablePprof {
+	if h.enablePprof {
 		mux.HandleFunc(healthcheck.HandlerDebug, hc.HandlerPProf)
 	}
 	mux.Handle("/metrics", promhttp.HandlerFor(reg, promhttp.HandlerOpts{

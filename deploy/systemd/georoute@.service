@@ -11,6 +11,7 @@ EnvironmentFile=/etc/georoute/%i.env
 # ignores empty optional variables, avoiding empty-flag parsing failures.
 ExecStart=/usr/local/bin/georoute
 TimeoutStartSec=10min
+TimeoutStopSec=10min
 StandardOutput=journal
 StandardError=journal
 
@@ -53,6 +54,5 @@ WantedBy=multi-user.target
 #     Type=simple
 #     Restart=on-failure
 #     RestartSec=5s
-#     TimeoutStopSec=15s
 #   When GEOROUTE_REFRESH_INTERVAL is >0, disable georoute@%i.timer.
 # ============================================================

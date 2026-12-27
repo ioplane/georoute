@@ -31,4 +31,7 @@ The fields `drop_ratio` and `churn_ratio` contain exact fractions or `null` when
 - If `overridden=true`, GeoRoute keeps the original reason. Check the cycle result to confirm publication.
 - If baseline persistence fails, the target stays committed. GeoRoute reports a failed cycle and leaves `last-success` unchanged.
 
+After a failed cycle, `/ready` and `/readyz` return `503` until the next successful cycle.
+`/live` stays at `200` until HTTP server shutdown, when all three probes return `503`.
+
 See the [reasons and recovery procedures](circuit-breaker.md) and [HTTP configuration](configuration.md).

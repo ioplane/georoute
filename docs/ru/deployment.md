@@ -147,7 +147,6 @@ sudo systemctl enable --now georoute@ru.timer
    Type=simple
    Restart=on-failure
    RestartSec=5s
-   TimeoutStopSec=15s
    ```
 
 4. Запустите демон и проверьте готовность:

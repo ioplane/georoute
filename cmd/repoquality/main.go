@@ -21,7 +21,10 @@ const (
 	refPairParts = 2
 )
 
-var errInvalidEqualRefs = errors.New("expected non-empty comma-separated ref pair <left>,<right>")
+var (
+	errInvalidEqualRefs = errors.New("expected non-empty comma-separated ref pair <left>,<right>")
+	errEmptyProfile     = errors.New("expected a coverage profile path")
+)
 
 func main() {
 	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
@@ -43,6 +46,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
+	for _, summary := range report.Coverage {
+		_, _ = fmt.Fprintln(stdout, summary)
+	}
 	if len(report.Diagnostics) > 0 {
 		return printFailureReport(stderr, report)
 	}
@@ -62,12 +68,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 func parseCLIOptions(args []string, stderr io.Writer) (repoquality.Options, int) {
 	var (
 		root             string
+		coverageProfile  string
 		requireEqualRefs string
 		equalRefsVisited bool
 	)
 	fs := flag.NewFlagSet("repoquality", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.StringVar(&root, "root", ".", "repository root directory")
+	fs.Func("coverage-profile", "atomic coverage profile relative to the repository root", func(name string) error {
+		if strings.TrimSpace(name) == "" {
+			return errEmptyProfile
+		}
+		coverageProfile = name
+
+		return nil
+	})
 	fs.StringVar(
 		&requireEqualRefs,
 		"require-equal-refs",
@@ -101,6 +116,7 @@ func parseCLIOptions(args []string, stderr io.Writer) (repoquality.Options, int)
 
 	return repoquality.Options{
 		Root:               root,
+		CoverageProfile:    coverageProfile,
 		PullRequestBody:    os.Getenv("GEOROUTE_PR_BODY"),
 		PullRequestHeadSHA: os.Getenv("GEOROUTE_PR_HEAD_SHA"),
 		LinearHistoryBase:  repoquality.DefaultLinearHistoryBase,
