@@ -31,7 +31,7 @@ flowchart LR
     Index --> Dec["Decisions"]
     Arch --> ArchDocs["Overview, streaming, threat model"]
     Ops --> OpsDocs["Deployment, Helm, runbook, manifests, benchmarks, releases"]
-    Ref --> RefDocs["Configuration, observability, sources, IP intelligence, circuit breaker, GoBGP Schema v2, glossary"]
+    Ref --> RefDocs["Configuration, observability, sources, IP intelligence, circuit breaker, GoBGP Schema v2, ocserv split-tunnel, glossary"]
     Std --> StdDocs["Documentation, naming, coding style, templates"]
     Dec --> DecDocs["ADR and RFC registries"]
 ```
@@ -65,6 +65,7 @@ flowchart LR
 | Integrate the TLS 1.3 IP intelligence feed source | [ipintel-client.md](ipintel-client.md) |
 | Read the circuit breaker contract for degraded prefix covers | [circuit-breaker.md](circuit-breaker.md) |
 | Look up GoBGP feed Schema v2 fields, flags, and validation rules | [specs/gobgp-feed-schema-v2.md](specs/gobgp-feed-schema-v2.md) |
+| Look up ocserv split-tunnel directives, flags, and route budgets | [specs/ocserv-split-tunnel.md](specs/ocserv-split-tunnel.md) |
 | Look up project terms and abbreviations | [glossary.md](glossary.md) |
 
 ## Standards and templates
@@ -87,6 +88,7 @@ The catalog contains the templates for [architecture](templates/architecture.md)
 | Read why BGP origination is separate from policy routing | [ADR-0002](adr/0002-separate-bgp-origin-from-nftables-pbr.md) |
 | Read why packages form four tiers | [ADR-0003](adr/0003-adopt-vertical-slice-package-architecture.md) |
 | Read why Schema v2 publishes policy groups (proposed) | [ADR-0004](adr/0004-gobgp-feed-schema-v2-multi-policy.md) |
+| Read why GeoRoute renders route-only ocserv profiles with optional signed manifests (proposed) | [ADR-0005](adr/0005-ocserv-split-tunnel-export-contract.md) |
 | Propose a cross-cutting design change (RFC) | [rfc/README.md](rfc/README.md) |
 
 Russian translations mirror this tree 1:1 under [../ru/index.md](../ru/index.md).

@@ -42,16 +42,17 @@ Accepted records are immutable. A later change allocates a new number and marks 
 | [ADR-0002](0002-separate-bgp-origin-from-nftables-pbr.md) | Separate BGP route origination from nftables policy routing | Accepted | 2026-06-15 |
 | [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) | Adopt four-tier vertical-slice package architecture | Accepted | 2026-12-26 |
 | [ADR-0004](0004-gobgp-feed-schema-v2-multi-policy.md) | Publish policy groups in GoBGP feed Schema v2 | Proposed | 2026-12-28 |
+| [ADR-0005](0005-ocserv-split-tunnel-export-contract.md) | Export ocserv split-tunnel routes as a signed render-only profile | Proposed | 2026-12-28 |
 
-The next free number is `0005`.
+The next free number is `0006`.
 
 ## Create a record
 
 1. Copy the [ADR template](../templates/adr.md) in both languages from the repository root. Replace the example slug:
 
    ```bash
-   cp docs/en/templates/adr.md docs/en/adr/0005-example-decision.md
-   cp docs/ru/templates/adr.md docs/ru/adr/0005-example-decision.md
+   cp docs/en/templates/adr.md docs/en/adr/0006-example-decision.md
+   cp docs/ru/templates/adr.md docs/ru/adr/0006-example-decision.md
    ```
 
 2. Replace the example content and delete every guidance block.
