@@ -163,6 +163,7 @@ make podman-ci
 | Мульти-источники и внешние API-провайдеры | [docs/ru/data-sources.md](docs/ru/data-sources.md) | [docs/en/data-sources.md](docs/en/data-sources.md) |
 | Справочник флагов и переменных | [docs/ru/configuration.md](docs/ru/configuration.md) | [docs/en/configuration.md](docs/en/configuration.md) |
 | Руководство по развёртыванию | [docs/ru/deployment.md](docs/ru/deployment.md) | [docs/en/deployment.md](docs/en/deployment.md) |
+| Развёртывание в Kubernetes через Helm | [docs/ru/helm.md](docs/ru/helm.md) | [docs/en/helm.md](docs/en/helm.md) |
 | Эксплуатационный регламент (Runbook) | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) |
 | Клиент IP intelligence (TLS 1.3) | [docs/ru/ipintel-client.md](docs/ru/ipintel-client.md) | [docs/en/ipintel-client.md](docs/en/ipintel-client.md) |
 | Подпись манифестов и сравнение CIDR | [docs/ru/manifest-and-diff.md](docs/ru/manifest-and-diff.md) | [docs/en/manifest-and-diff.md](docs/en/manifest-and-diff.md) |

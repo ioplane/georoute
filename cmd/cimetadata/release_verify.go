@@ -647,12 +647,31 @@ func verifyRecoveryTag(ctx context.Context, opts recoveryCheckOpts) error {
 		}
 	}
 	if strings.TrimSpace(opts.githubOutput) != "" {
+		hasHelm, err := recoveryHasHelm(ctx, opts.repoDir, tagSHA)
+		if err != nil {
+			return err
+		}
 		if err := appendGitHubOutput(opts.githubOutput, "resolved_sha", tagSHA); err != nil {
 			return err
 		}
+		return appendGitHubOutput(opts.githubOutput, "has_helm", strconv.FormatBool(hasHelm))
 	}
 
 	return nil
+}
+
+func recoveryHasHelm(ctx context.Context, repoDir, sha string) (bool, error) {
+	const chart = helmChart + "/Chart.yaml"
+	_, err := gitStdout(ctx, repoDir, "cat-file", "-e", sha+":"+chart)
+	if err == nil {
+		return true, nil
+	}
+	// Only a missing tree entry permits recovery without Helm.
+	entry, treeErr := gitStdout(ctx, repoDir, "ls-tree", "--name-only", sha, "--", chart)
+	if treeErr != nil || entry != "" {
+		return false, fmt.Errorf("inspect %s at %s: %w", chart, sha, errors.Join(err, treeErr))
+	}
+	return false, nil
 }
 
 func checkExpectedRecoverySHA(expectedRaw string, required bool, tagName, tagSHA string) error {

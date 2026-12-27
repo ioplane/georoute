@@ -1,0 +1,151 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "mode", "cronjob", "image", "georoute", "securityContext", "resources",
+    "service", "serviceMonitor", "networkPolicy", "podDisruptionBudget", "existingClaim"
+  ],
+  "properties": {
+    "mode": { "enum": ["deployment", "cronjob"] },
+    "cronjob": {
+      "type": "object",
+      "required": ["schedule"],
+      "properties": {
+        "schedule": { "type": "string", "pattern": "^([0-9*/?,A-Za-z-]+ +){4}[0-9*/?,A-Za-z-]+$" }
+      }
+    },
+    "image": {
+      "type": "object",
+      "required": ["repository", "tag", "pullPolicy"],
+      "properties": {
+        "repository": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._:/-]*$" },
+        "tag": { "type": "string", "pattern": "^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$" },
+        "pullPolicy": { "enum": ["Always", "IfNotPresent", "Never"] }
+      }
+    },
+    "existingClaim": { "$ref": "#/definitions/optionalName" },
+    "georoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "country", "target", "targetMode", "targetOutput", "refreshInterval", "readyMaxAge", "manifestSecret",
+        "gobgpCommunity", "gobgpLocalPref", "gobgpNextHop", "iosxeSSHHost", "iosxeSSHUser"
+      ],
+      "properties": {
+        "target": { "enum": ["gobgp-feed", "file", "iosxe"] },
+        "targetMode": { "enum": ["render", "apply"] },
+        "country": { "type": "string", "pattern": "^[a-zA-Z]{2}$" },
+        "targetOutput": {
+          "type": "string",
+          "pattern": "^(-|/var/lib/georoute/[A-Za-z0-9][A-Za-z0-9._-]*)$",
+          "not": { "enum": [
+            "/var/lib/georoute/id_ed25519", "/var/lib/georoute/known_hosts",
+            "/var/lib/georoute/protected.txt", "/var/lib/georoute/georoute.lock",
+            "/var/lib/georoute/feed.manifest"
+          ] }
+        },
+        "refreshInterval": { "type": "string", "pattern": "^[1-9][0-9]*(ms|s|m|h)([0-9]+(ms|s|m|h))*$" },
+        "readyMaxAge": { "type": "string", "pattern": "^[1-9][0-9]*(ms|s|m|h)([0-9]+(ms|s|m|h))*$" },
+        "gobgpCommunity": { "type": "string" },
+        "gobgpLocalPref": { "type": "integer", "minimum": 0, "maximum": 4294967295 },
+        "gobgpNextHop": { "type": "string" },
+        "manifestSecret": { "$ref": "#/definitions/optionalName" },
+        "iosxeSSHHost": { "type": "string" },
+        "iosxeSSHUser": { "type": "string" }
+      }
+    },
+    "securityContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runAsNonRoot", "runAsUser", "runAsGroup", "fsGroup", "seccompProfile"],
+      "properties": {
+        "runAsNonRoot": { "const": true },
+        "runAsUser": { "$ref": "#/definitions/nonRootID" },
+        "runAsGroup": { "$ref": "#/definitions/nonRootID" },
+        "fsGroup": { "$ref": "#/definitions/nonRootID" },
+        "fsGroupChangePolicy": { "enum": ["Always", "OnRootMismatch"] },
+        "seccompProfile": {
+          "type": "object",
+          "required": ["type"],
+          "properties": { "type": { "const": "RuntimeDefault" } }
+        }
+      }
+    },
+    "resources": {
+      "type": "object",
+      "required": ["limits"],
+      "properties": {
+        "limits": { "$ref": "#/definitions/quantities" },
+        "requests": { "$ref": "#/definitions/quantities" }
+      }
+    },
+    "service": {
+      "type": "object",
+      "required": ["enabled", "port"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "port": { "type": "integer", "minimum": 1024, "maximum": 65535 }
+      }
+    },
+    "serviceMonitor": { "$ref": "#/definitions/toggle" },
+    "networkPolicy": {
+      "type": "object",
+      "required": ["enabled"],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "extraEgress": { "type": "array", "items": { "type": "object", "minProperties": 1 } }
+      }
+    },
+    "podDisruptionBudget": { "$ref": "#/definitions/toggle" }
+  },
+  "definitions": {
+    "nonRootID": { "type": "integer", "minimum": 1 },
+    "optionalName": { "type": "string", "pattern": "^([a-z0-9]([-a-z0-9.]*[a-z0-9])?)?$", "maxLength": 253 },
+    "quantities": {
+      "type": "object",
+      "required": ["cpu", "memory"],
+      "additionalProperties": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "number", "minimum": 0 }] }
+    },
+    "toggle": {
+      "type": "object",
+      "required": ["enabled"],
+      "properties": { "enabled": { "type": "boolean" } }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "georoute": { "properties": { "targetMode": { "const": "apply" } } } } },
+      "then": {
+        "properties": {
+          "existingClaim": { "minLength": 1 },
+          "georoute": { "properties": {
+            "target": { "const": "iosxe" },
+            "iosxeSSHHost": { "minLength": 1 },
+            "iosxeSSHUser": { "minLength": 1 }
+          } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "georoute": { "properties": { "target": { "const": "gobgp-feed" } } } } },
+      "then": {
+        "properties": {
+          "existingClaim": { "minLength": 1 },
+          "georoute": { "properties": { "gobgpCommunity": { "minLength": 1 }, "gobgpNextHop": { "minLength": 1 } } }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "georoute": { "properties": { "manifestSecret": { "minLength": 1 } } } } },
+      "then": { "properties": { "georoute": { "properties": {
+        "target": { "const": "gobgp-feed" },
+        "targetOutput": { "not": { "const": "-" } }
+      } } } }
+    },
+    {
+      "if": { "properties": { "mode": { "const": "deployment" }, "serviceMonitor": { "properties": { "enabled": { "const": true } } } } },
+      "then": { "properties": { "service": { "properties": { "enabled": { "const": true } } } } }
+    }
+  ]
+}

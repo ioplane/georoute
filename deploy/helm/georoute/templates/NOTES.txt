@@ -1,0 +1,8 @@
+{{- if eq .Values.mode "deployment" }}
+Check readiness and inspect the latest cycle:
+  kubectl -n {{ .Release.Namespace }} rollout status deployment/{{ include "georoute.name" . }}
+  kubectl -n {{ .Release.Namespace }} logs deployment/{{ include "georoute.name" . }}
+{{- else }}
+Check the schedule and last run:
+  kubectl -n {{ .Release.Namespace }} get cronjob {{ include "georoute.name" . }}
+{{- end }}

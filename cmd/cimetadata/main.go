@@ -160,6 +160,9 @@ func main() {
 }
 
 func run(args []string, binary, epochEnv string) error {
+	if len(args) > 0 && (args[0] == "helm-check" || args[0] == "helm-publish") {
+		return runHelm(context.Background(), args, executeHelm)
+	}
 	if len(args) > 0 && (args[0] == "build-manpage" || args[0] == "build-freebsd-pkg") {
 		return buildPackage(args, epochEnv)
 	}

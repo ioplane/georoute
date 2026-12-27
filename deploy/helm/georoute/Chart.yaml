@@ -1,0 +1,18 @@
+apiVersion: v2
+name: georoute
+description: Render country prefix feeds or configure remote IOS XE routers
+type: application
+version: 2.2.1
+appVersion: "2.2.1"
+home: https://github.com/ioplane/georoute
+sources:
+  - https://github.com/ioplane/georoute
+maintainers:
+  - name: Pavel Lavrukhin
+    email: 46395539+dantte-lp@users.noreply.github.com
+keywords:
+  - bgp
+  - routing
+  - geolocation
+  - gobgp
+  - iosxe

@@ -163,6 +163,7 @@ make podman-ci
 | Multi-source provenance & API providers | [docs/en/data-sources.md](docs/en/data-sources.md) | [docs/ru/data-sources.md](docs/ru/data-sources.md) |
 | Configuration & CLI reference | [docs/en/configuration.md](docs/en/configuration.md) | [docs/ru/configuration.md](docs/ru/configuration.md) |
 | Node deployment guide | [docs/en/deployment.md](docs/en/deployment.md) | [docs/ru/deployment.md](docs/ru/deployment.md) |
+| Kubernetes deployment with Helm | [docs/en/helm.md](docs/en/helm.md) | [docs/ru/helm.md](docs/ru/helm.md) |
 | Day-2 operational runbook | [docs/en/runbooks/operations.md](docs/en/runbooks/operations.md) | [docs/ru/runbooks/operations.md](docs/ru/runbooks/operations.md) |
 | IP intelligence TLS 1.3 client | [docs/en/ipintel-client.md](docs/en/ipintel-client.md) | [docs/ru/ipintel-client.md](docs/ru/ipintel-client.md) |
 | Signed manifests & CIDR diffing | [docs/en/manifest-and-diff.md](docs/en/manifest-and-diff.md) | [docs/ru/manifest-and-diff.md](docs/ru/manifest-and-diff.md) |

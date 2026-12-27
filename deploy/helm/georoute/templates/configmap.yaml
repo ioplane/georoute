@@ -1,0 +1,32 @@
+{{- $config := .Values.georoute -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  {{- include "georoute.metadata" . | nindent 2 }}
+data:
+  GEOROUTE_COUNTRY: {{ $config.country | quote }}
+  GEOROUTE_TARGET: {{ $config.target | quote }}
+  GEOROUTE_MODE: {{ $config.targetMode | quote }}
+  GEOROUTE_TARGET_OUTPUT: {{ $config.targetOutput | quote }}
+  GEOROUTE_NFT: "false"
+  GEOROUTE_LOCK_FILE: /var/lib/georoute/georoute.lock
+  {{- if eq .Values.mode "deployment" }}
+  GEOROUTE_REFRESH_INTERVAL: {{ $config.refreshInterval | quote }}
+  GEOROUTE_READY_MAX_AGE: {{ $config.readyMaxAge | quote }}
+  GEOROUTE_HTTP_ADDR: {{ printf ":%d" (int .Values.service.port) | quote }}
+  {{- end }}
+  {{- if eq $config.target "gobgp-feed" }}
+  GEOROUTE_GOBGP_COMMUNITY: {{ $config.gobgpCommunity | quote }}
+  GEOROUTE_GOBGP_LOCAL_PREF: {{ $config.gobgpLocalPref | quote }}
+  GEOROUTE_GOBGP_NEXT_HOP: {{ $config.gobgpNextHop | quote }}
+  GEOROUTE_GOBGP_EXCLUDE_FILE: /var/lib/georoute/protected.txt
+  {{- if $config.manifestSecret }}
+  GEOROUTE_MANIFEST_OUT: /var/lib/georoute/feed.manifest
+  {{- end }}
+  {{- end }}
+  {{- if eq $config.targetMode "apply" }}
+  GEOROUTE_IOSXE_SSH_HOST: {{ $config.iosxeSSHHost | quote }}
+  GEOROUTE_IOSXE_SSH_USER: {{ $config.iosxeSSHUser | quote }}
+  GEOROUTE_IOSXE_SSH_KEY_FILE: /var/lib/georoute/id_ed25519
+  GEOROUTE_IOSXE_KNOWN_HOSTS_FILE: /var/lib/georoute/known_hosts
+  {{- end }}

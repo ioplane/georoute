@@ -1,0 +1,14 @@
+{{- if and (eq .Values.mode "deployment") .Values.service.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  {{- include "georoute.metadata" . | nindent 2 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "georoute.selector" . | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.service.port }}
+      targetPort: http
+{{- end }}

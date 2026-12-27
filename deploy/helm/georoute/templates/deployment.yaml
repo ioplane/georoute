@@ -1,0 +1,15 @@
+{{- if eq .Values.mode "deployment" }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  {{- include "georoute.metadata" . | nindent 2 }}
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "georoute.selector" . | nindent 6 }}
+  template:
+    {{- include "georoute.pod" . | nindent 4 }}
+{{- end }}

@@ -65,6 +65,15 @@ jobs:
       - name: Validate GitHub Actions workflow schemas and expression contexts
         run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
 
+      - name: Set up Helm v3.22.2
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.22.2
+          checksum-policy: required
+
+      - name: Validate Helm chart with helm lint and template matrix
+        run: go run ./cmd/cimetadata helm-check -chart deploy/helm/georoute
+
       - name: Run go vet
         run: go vet ./...
 

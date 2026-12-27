@@ -14,11 +14,12 @@ This contract defines how `georoute` maintains identical single-parent Git histo
 flowchart LR
     Topic["Topic Branch (<type>/<slug>)"] -->|"make podman-ci"| FFMerge["Primary Remote Fast-Forward Merge (merge_method=ff)"]
     FFMerge -->|"git push github main"| Mirror["GitHub main (requiresLinearHistory: true)"]
-    Mirror --> VerifyMain["release-please.yml: 9 Pre-Tag Gates + Pending-Head & Tip Guards"]
+    Mirror --> VerifyMain["release-please.yml: Pre-Tag Gates + Pending-Head & Tip Guards"]
     VerifyMain --> RP["Release Please (Draft PR hold until GA audit)"]
     RP -->|"gh workflow run ci.yml --ref release-please--branches--main"| PRChecks["Required Status Checks (2/2 SUCCESS)"]
     PRChecks -->|"Changelog dedup + Ready + Merge"| Tag["Tag vX.Y.Z + GitHub Release (SHA-bound)"]
     Tag --> GoReleaser["Single Publisher: GoReleaser Archives, deb/rpm/apk/archlinux/pkg, SHA256SUMS, SBOMs, GHCR OCI"]
+    GoReleaser --> Helm["cmd/cimetadata helm-publish"]
     GoReleaser -.->|"On partial failure: release.yml workflow_dispatch"| Recovery["Verified Recovery & Post-Publish Asset Audit"]
 ```
 
@@ -84,7 +85,7 @@ To keep the release pull request held safely during active wave development and 
 ### Single automatic publisher and SHA binding
 
 - [../../.github/workflows/release-please.yml](../../.github/workflows/release-please.yml) is the **sole automatic release publisher** and shares the serialized `release-publication` concurrency group with [../../.github/workflows/release.yml](../../.github/workflows/release.yml).
-- Every push to `main` first runs job `verify`, executing all **9** pre-tag checks (`go mod verify`, `cmd/repoquality`, `cmd/cimetadata verify-pending-release-head`, `actionlint`, `go vet`, `golangci-lint` `v2.16.0`, `govulncheck`, `go test -race`, and `goreleaser check`) and exporting `verified_sha: ${{ github.sha }}`.
+- Every push to `main` first runs job `verify`, executing the pre-tag checks (`go mod verify`, `cmd/repoquality`, `cmd/cimetadata verify-pending-release-head`, `actionlint`, `cmd/cimetadata helm-check`, `go vet`, `golangci-lint` `v2.16.0`, `govulncheck`, `go test -race`, `cmd/repoquality -coverage-profile=coverage.out`, and `goreleaser check`) and exporting `verified_sha: ${{ github.sha }}`.
 - `verify-pending-release-head` fails closed if an older untagged release commit or merged `autorelease: pending` PR (across all paginated GitHub API results) precedes `HEAD`. Job `release-please` queries the live remote tip (`git ls-remote --exit-code origin refs/heads/main`) via `cmd/cimetadata verify-main-tip`, runs `googleapis/release-please-action` with `skip-github-release: true` only when the live remote tip still matches `verified_sha` (so `Release Please` maintains the draft PR without ever creating tags itself), and then runs `cmd/cimetadata publish-verified-release` to bind tag `refs/tags/vX.Y.Z` and the GitHub Release directly to `verified_sha` (`target_commitish == verified_sha`), with automatic tag rollback if release creation fails.
 - Job `release-please` depends on `needs: verify`. When a Release Please PR is merged (`release_created == 'true'`), job `goreleaser` checks out `${{ needs.release-please.outputs.tag_name }}`, executes `cmd/cimetadata verify-release-tag` to prove `HEAD == refs/tags/<tag> == verified_sha`, and builds in an uncached environment (`GOCACHEPROG=""`, `GOENV="off"`, isolated `${{ runner.temp }}` caches, `cmd/cimetadata clean-buildkitd`) to publish the archives and packages listed below, `SHA256SUMS`, Syft CycloneDX/SPDX SBOMs, and multi-arch (`linux/amd64`, `linux/arm64`) OCI images to `ghcr.io/ioplane/georoute`.
 
@@ -100,6 +101,20 @@ Every archive and package includes `georoute.1.gz`. GitHub Releases also provide
 `SHA256SUMS` and two SBOMs per archive, one in CycloneDX format and one in SPDX format.
 
 In the [GoReleaser configuration](../../.goreleaser.yml), only `.deb` and `.rpm` depend on systemd. Linux archives place the manual under `usr/share/man/man1/`. Other archives use `share/man/man1/`. FreeBSD packages install under `/usr/local`. Check that both `georoute_<ver>_freebsd_amd64.pkg` and `georoute_<ver>_freebsd_arm64.pkg` appear in the GitHub Release and `SHA256SUMS`.
+
+### Helm chart
+
+For releases that include `deploy/helm/georoute/Chart.yaml`, both workflows run
+`cmd/cimetadata helm-publish` after `goreleaser release --clean`.
+Release Recovery skips Helm setup, validation and publication for earlier tags.
+For tag `vX.Y.Z`, the command sets both `version` and `appVersion` to `X.Y.Z`.
+It pushes the [Kubernetes chart](helm.md) to `oci://ghcr.io/ioplane/charts/georoute`
+and writes the OCI manifest digest to `dist/helm-digests.txt`.
+
+Check the GitHub Release for both `georoute-X.Y.Z.tgz` and `georoute-X.Y.Z.tgz.sha256`.
+Run `sha256sum -c georoute-X.Y.Z.tgz.sha256` in the download directory.
+The chart archive has its own checksum. Recovery replaces one asset at a time.
+After an interruption, rerun `release.yml` for the same tag and verify both files.
 
 ### FreeBSD and OpenBSD
 
@@ -143,7 +158,11 @@ If `release-please` created tag `vX.Y.Z` and `goreleaser` failed partway through
    gh workflow run release.yml -f tag=v2.2.0
    ```
 
-   In `release.yml`, `verify` first checks out trusted `main` to run `cmd/cimetadata verify-recovery-tag`, enforcing that `inputs.tag` is a valid SemVer 2.0.0 tag reachable from `origin/main`, corresponds to an existing non-draft GitHub Release, is not an older stable release that would roll back `ghcr.io/ioplane/georoute:latest`, and resolves to the exact same 40-character commit SHA across `verify` (all 8 code/config gates on the resolved SHA) and `publish` (`REQUIRE_EXPECTED_SHA=true` + `goreleaser release --clean`).
+   In `release.yml`, the `verify` job runs `cmd/cimetadata verify-recovery-tag` from trusted `main`.
+   It checks that `inputs.tag` follows SemVer 2.0.0, belongs to the history of `origin/main` and has a non-draft GitHub Release.
+   It rejects older stable tags that would roll back `ghcr.io/ioplane/georoute:latest`.
+   The job runs all applicable verification gates on the resolved commit SHA.
+   Before `goreleaser release --clean`, `publish` checks that the tag still resolves to the same 40-character SHA (`REQUIRE_EXPECTED_SHA=true`).
 2. Verify the complete published artifact bundle before closing the release gate:
    - Download `SHA256SUMS`, all eight `.tar.gz` archives, eight Linux packages, both FreeBSD packages and all other files listed in `SHA256SUMS` from the GitHub Release and verify `sha256sum -c SHA256SUMS`.
    - Confirm that CycloneDX (`.cdx.json`) and SPDX (`.spdx.json`) SBOMs are attached and non-empty for every archive.

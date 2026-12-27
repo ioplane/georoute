@@ -364,6 +364,39 @@ func TestPaginatedPendingAutoreleasePRsAndNullDraftGuards(t *testing.T) {
 	}
 }
 
+func TestVerifyRecoveryTagHelmOutput(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	gitExecInDir(t, dir, "init", "-b", "main")
+	gitExecInDir(t, dir, "commit", "--allow-empty", "-m", "chore: pre-Helm release")
+	gitExecInDir(t, dir, "tag", "v2.2.1")
+	packageFixture(t, filepath.Join(dir, helmChart, "Chart.yaml"), []byte("name: georoute\n"))
+	gitExecInDir(t, dir, "add", helmChart)
+	gitExecInDir(t, dir, "commit", "-m", "feat: add Helm chart")
+	gitExecInDir(t, dir, "tag", "v2.3.0-rc.1")
+
+	for _, tc := range []struct{ tag, want string }{{"v2.2.1", "false"}, {"v2.3.0-rc.1", "true"}} {
+		t.Run(tc.tag, func(t *testing.T) {
+			t.Parallel()
+			out := filepath.Join(t.TempDir(), "output")
+			err := verifyRecoveryTag(t.Context(), recoveryCheckOpts{
+				repoDir: dir, tag: tc.tag, mainRef: "refs/heads/main", githubOutput: out,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			sha := gitExecInDir(t, dir, "rev-parse", tc.tag)
+			want := "resolved_sha=" + sha + "\nhas_helm=" + tc.want + "\n"
+			if got := string(packageBytes(t, out)); got != want {
+				t.Fatalf("GITHUB_OUTPUT = %q, want %q", got, want)
+			}
+		})
+	}
+	if _, err := recoveryHasHelm(t.Context(), dir, strings.Repeat("0", shaHexLen)); err == nil {
+		t.Fatal("treated an unreadable commit as a release without Helm")
+	}
+}
+
 func TestVerifyRecoveryAndSemverEdgeGuards(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()

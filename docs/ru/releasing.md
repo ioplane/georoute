@@ -14,11 +14,12 @@ status: "active"
 flowchart LR
     Topic["Тематическая ветка (<type>/<slug>)"] -->|"make podman-ci"| FFMerge["Fast-Forward слияние в origin (merge_method=ff)"]
     FFMerge -->|"git push github main"| Mirror["GitHub main (requiresLinearHistory: true)"]
-    Mirror --> VerifyMain["release-please.yml: 9 предтеговых проверок + Pending-Head и Tip Guard"]
+    Mirror --> VerifyMain["release-please.yml: Проверки перед тегом + Pending-Head и Tip Guard"]
     VerifyMain --> RP["Release Please (удержание Draft PR до GA-аудита)"]
     RP -->|"gh workflow run ci.yml --ref release-please--branches--main"| PRChecks["Обязательные проверки (2/2 SUCCESS)"]
     PRChecks -->|"Очистка CHANGELOG + Ready + Merge"| Tag["Тег vX.Y.Z + GitHub Release (связанный по SHA)"]
     Tag --> GoReleaser["Единственный издатель: GoReleaser архивы, deb/rpm/apk/archlinux/pkg, SHA256SUMS, SBOM, GHCR OCI"]
+    GoReleaser --> Helm["cmd/cimetadata helm-publish"]
     GoReleaser -.->|"При частичном сбое: release.yml workflow_dispatch"| Recovery["Проверенное восстановление и аудит комплекта артефактов"]
 ```
 
@@ -84,7 +85,7 @@ podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
 ### Единственный автоматический издатель и связывание SHA
 
 - [../../.github/workflows/release-please.yml](../../.github/workflows/release-please.yml) является **единственным автоматическим издателем релизов** и разделяет сериализованную группу параллелизма `release-publication` с [../../.github/workflows/release.yml](../../.github/workflows/release.yml).
-- Каждый пуш в `main` сначала выполняет задание `verify`, запускающее все **9** предтеговых проверок (`go mod verify`, `cmd/repoquality`, `cmd/cimetadata verify-pending-release-head`, `actionlint`, `go vet`, `golangci-lint` `v2.16.0`, `govulncheck`, `go test -race` и `goreleaser check`) и экспортирующее `verified_sha: ${{ github.sha }}`.
+- Каждый пуш в `main` сначала выполняет задание `verify`, запускающее проверки перед созданием тега (`go mod verify`, `cmd/repoquality`, `cmd/cimetadata verify-pending-release-head`, `actionlint`, `cmd/cimetadata helm-check`, `go vet`, `golangci-lint` `v2.16.0`, `govulncheck`, `go test -race`, `cmd/repoquality -coverage-profile=coverage.out` и `goreleaser check`) и экспортирующее `verified_sha: ${{ github.sha }}`.
 - Проверка `verify-pending-release-head` завершается fail-closed, если в истории перед `HEAD` остался неотмеченный тегом релизный коммит или слитый PR с меткой `autorelease: pending` (с полным обходом пагинации GitHub API). Задание `release-please` запрашивает живую вершину удалённой ветки (`git ls-remote --exit-code origin refs/heads/main`) через `cmd/cimetadata verify-main-tip`, запускает `googleapis/release-please-action` с `skip-github-release: true` только при совпадении живой вершины с `verified_sha` (обновляя черновой PR без самостоятельного создания тегов), а затем вызывает `cmd/cimetadata publish-verified-release`, который привязывает `refs/tags/vX.Y.Z` и GitHub Release непосредственно к `verified_sha` (`target_commitish == verified_sha`) с автоматическим откатом тега при ошибке создания релиза.
 - Задание `release-please` зависит от `needs: verify`. При слиянии релизного PR (`release_created == 'true'`) задание `goreleaser` переключается на `${{ needs.release-please.outputs.tag_name }}`, проверяет через `cmd/cimetadata verify-release-tag` равенство `HEAD == refs/tags/<tag> == verified_sha` и в изолированном окружении без внешнего кэша компиляции (`GOCACHEPROG=""`, `GOENV="off"`, изолированные каталоги `${{ runner.temp }}`, `cmd/cimetadata clean-buildkitd`) публикует перечисленные ниже архивы и пакеты, `SHA256SUMS`, CycloneDX/SPDX SBOM (Syft) и мультиархитектурные (`linux/amd64`, `linux/arm64`) OCI-образы в `ghcr.io/ioplane/georoute`.
 
@@ -100,6 +101,20 @@ podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
 `SHA256SUMS` и две спецификации состава ПО (SBOM) для каждого архива в форматах CycloneDX и SPDX.
 
 В [конфигурации GoReleaser](../../.goreleaser.yml) только пакеты `.deb` и `.rpm` зависят от systemd. В архивах Linux руководство находится в `usr/share/man/man1/`, в остальных архивах — в `share/man/man1/`. Пакеты FreeBSD устанавливают файлы в `/usr/local`. Проверьте наличие обоих файлов `georoute_<ver>_freebsd_amd64.pkg` и `georoute_<ver>_freebsd_arm64.pkg` в GitHub Release и `SHA256SUMS`.
+
+### Чарт Helm
+
+Если в коммите релиза есть `deploy/helm/georoute/Chart.yaml`, оба процесса выпуска запускают
+`cmd/cimetadata helm-publish` после `goreleaser release --clean`.
+Для более ранних тегов Release Recovery пропускает установку Helm, проверку и публикацию чарта.
+Для тега `vX.Y.Z` команда задаёт `version` и `appVersion` равными `X.Y.Z`.
+Она публикует [чарт Kubernetes](helm.md) в `oci://ghcr.io/ioplane/charts/georoute`
+и записывает дайджест манифеста OCI в `dist/helm-digests.txt`.
+
+Проверьте в GitHub Release оба файла, `georoute-X.Y.Z.tgz` и `georoute-X.Y.Z.tgz.sha256`.
+В каталоге загрузки выполните `sha256sum -c georoute-X.Y.Z.tgz.sha256`.
+У архива чарта отдельная контрольная сумма. При восстановлении команда заменяет файлы по одному.
+После прерывания повторите `release.yml` для того же тега и проверьте оба файла.
 
 ### FreeBSD и OpenBSD
 
@@ -143,7 +158,11 @@ daemon -o /var/db/georoute/log /usr/local/bin/georoute --country=UZ --target=fil
    gh workflow run release.yml -f tag=v2.2.0
    ```
 
-   В `release.yml` задание `verify` сначала извлекает доверенную ветку `main` и запускает `cmd/cimetadata verify-recovery-tag`, проверяя, что `inputs.tag` является корректным тегом SemVer 2.0.0 из истории `origin/main`, имеет опубликованный нечерновой GitHub Release, не является устаревшим стабильным релизом (исключая откат `ghcr.io/ioplane/georoute:latest`) и указывает на один и тот же 40-символьный SHA как в задании `verify` (все 8 проверок кода и конфигурации на разрешённом SHA), так и в задании `publish` (`REQUIRE_EXPECTED_SHA=true` + `goreleaser release --clean`).
+   В `release.yml` задание `verify` запускает `cmd/cimetadata verify-recovery-tag` из доверенной ветки `main`.
+   Оно проверяет, что `inputs.tag` соответствует SemVer 2.0.0, входит в историю `origin/main` и имеет опубликованный GitHub Release.
+   Проверка отклоняет старые стабильные теги, которые привели бы к откату `ghcr.io/ioplane/georoute:latest`.
+   Задание выполняет все применимые проверки на коммите с полученным SHA.
+   Перед `goreleaser release --clean` задание `publish` проверяет, что тег по-прежнему указывает на тот же 40-символьный SHA (`REQUIRE_EXPECTED_SHA=true`).
 2. Проверьте полноту опубликованного комплекта артефактов перед закрытием релизного гейта:
    - Скачайте `SHA256SUMS`, восемь архивов `.tar.gz`, восемь пакетов Linux, оба пакета FreeBSD и остальные файлы из `SHA256SUMS` из GitHub Release и выполните `sha256sum -c SHA256SUMS`.
    - Убедитесь, что для каждого архива приложены непустые CycloneDX (`.cdx.json`) и SPDX (`.spdx.json`) SBOM.
