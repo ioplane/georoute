@@ -225,16 +225,16 @@ func consumeRIRIPv4(effCC, startStr, countStr string, snap *Snapshot) error {
 		return fmt.Errorf("%w: invalid RIR IPv4 count %q", ErrFormat, countStr)
 	}
 	b := addr.As4()
-	startU32 := uint64(binary.BigEndian.Uint32(b[:]))
-	endU32 := startU32 + count - 1
-	if endU32 > maxIPv4U64 {
+	start := uint64(binary.BigEndian.Uint32(b[:]))
+	if count-1 > maxIPv4U64-start {
 		return fmt.Errorf("%w: RIR IPv4 range overflow %s+%s", ErrFormat, startStr, countStr)
 	}
-	endAddr := u64ToIPv4(endU32)
-	for _, p := range provenance.RangeToCIDRs(addr, endAddr) {
-		if p.Bits() == 0 {
-			return fmt.Errorf("%w: RIR default route forbidden", ErrFormat)
-		}
+	end := u64ToIPv4(start + count - 1)
+	prefixes, err := rangePrefixes(addr, end)
+	if err != nil {
+		return err
+	}
+	for _, p := range prefixes {
 		snap.Observations = append(snap.Observations, provenance.Observation{
 			Prefix:  p,
 			Source:  provenance.SourceRIR,

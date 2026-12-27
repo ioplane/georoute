@@ -46,6 +46,10 @@ flowchart LR
 For `ipintel`, GeoRoute validates [remote sources, policies and origin ASNs](ipintel-client.md) before merging.
 Remote `ignore` rows never enter the sweep.
 
+For RIR IPv4 records, GeoRoute requires a positive address count that fits in the remaining IPv4 space.
+It checks the count before it calculates the last address.
+GeoRoute rejects the feed if the CIDR cover is empty or contains a default route.
+
 ## Provider classification and routing policies
 
 `georoute` classifies autonomous systems from AS names, domains, IPinfo privacy/type attributes, and optional `--asn-catalog` files (JSON or CSV):
@@ -91,6 +95,14 @@ georoute \
   --ipinfo-asns=AS64496,AS64497 \
   --dry-run
 ```
+
+The single-ASN response must contain the exact requested `asn`, such as `AS64496`.
+Each batch must contain exactly the requested keys. If an entry omits `asn`, its key identifies the ASN.
+An explicit `asn` must match the key exactly. GeoRoute validates the entire batch before it updates the snapshot.
+
+IPinfo CSV flags accept an empty field, `false` or `0` as false and `true` or `1` as true.
+GeoRoute ignores surrounding whitespace and letter case.
+It checks all 8 flags and rejects the feed if any flag has another value.
 
 ### IPLocate and IP2Location / IP2Proxy
 

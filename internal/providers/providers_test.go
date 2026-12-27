@@ -5,13 +5,18 @@ import (
 	"bytes"
 	"compress/gzip"
 	"encoding/binary"
+	"encoding/json/jsontext"
 	"errors"
+	"io"
+	"maps"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -355,6 +360,52 @@ func TestIPLocateDBIPAndIP2LocationAdapters(t *testing.T) {
 	}
 }
 
+func TestRIRIPv4Bounds(t *testing.T) {
+	t.Parallel()
+	const start = "192.0.2.0"
+	octets := netip.MustParseAddr(start).As4()
+	base := uint64(binary.BigEndian.Uint32(octets[:]))
+	last := u64ToIPv4(maxIPv4U64)
+	for _, tc := range []struct {
+		name  string
+		start string
+		count uint64
+	}{
+		{"zero", start, 0},
+		{"past-end", start, maxIPv4U64 - base + 2},
+		{"wrap", start, math.MaxUint64 - base + 1 + 256},
+		{"max-count", start, math.MaxUint64},
+		{"past-last-address", last.String(), 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			row := "ripencc|UZ|ipv4|" + tc.start + "|" + strconv.FormatUint(tc.count, 10) + "|20200101|allocated"
+			snap, err := ParseRIRDelegated(strings.NewReader(row), "UZ")
+			if !errors.Is(err, ErrFormat) || snap != nil {
+				t.Fatalf("got %+v, %v, want no snapshot and ErrFormat", snap, err)
+			}
+			if tc.count != 0 && !strings.Contains(err.Error(), "RIR IPv4 range overflow") {
+				t.Fatalf("expected rejection before CIDR conversion, got %v", err)
+			}
+		})
+	}
+	snap := NewSnapshot()
+	if err := consumeRIRIPv4("UZ", last.String(), "1", snap); err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Observations) != 1 || snap.Observations[0].Prefix != netip.PrefixFrom(last, 32) {
+		t.Fatalf("expected the last IPv4 host, got %+v", snap.Observations)
+	}
+}
+
+func TestEmptyRangeRejected(t *testing.T) {
+	t.Parallel()
+	prefixes, err := rangePrefixes(netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.0"))
+	if !errors.Is(err, ErrFormat) || len(prefixes) != 0 {
+		t.Fatalf("got %v, %v, want no prefixes and ErrFormat", prefixes, err)
+	}
+}
+
 func TestRIRGeofeedMRTandASNCatalog(t *testing.T) {
 	t.Parallel()
 
@@ -462,25 +513,135 @@ func testFetchWrappersAndBGPKIT(t *testing.T, mrtStream []byte) {
 	}
 }
 
+func TestIPInfoCSVInvalidFlags(t *testing.T) {
+	t.Parallel()
+	for _, col := range []string{
+		"is_anonymous", "is_vpn", "is_proxy", "is_tor", "is_relay", "is_anycast", "is_mobile", "is_hosting",
+	} {
+		t.Run(col, func(t *testing.T) {
+			t.Parallel()
+			header := "network,country_code,asn," + col + "\n"
+			for _, token := range []string{"yes", "t", "2", "corrupted", "vpn"} {
+				body := header + "192.0.2.0/24,UZ,AS64496,0\n198.51.100.0/24,UZ,AS64497," + token + "\n"
+				snap, err := ParseIPInfoCSV(strings.NewReader(body), "UZ")
+				if !errors.Is(err, ErrFormat) || snap != nil {
+					t.Fatalf("%q: got %+v, %v, want no snapshot and ErrFormat", token, snap, err)
+				}
+			}
+		})
+	}
+	body := "network,country_code,vpn,hosting\n192.0.2.0/24,UZ,true,corrupted\n"
+	snap, err := ParseIPInfoCSV(strings.NewReader(body), "UZ")
+	if !errors.Is(err, ErrFormat) || snap != nil {
+		t.Fatalf("true VPN hid invalid hosting flag: %+v, %v", snap, err)
+	}
+}
+
+func TestIPInfoCSVFlags(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		column   string
+		token    string
+		provider provenance.ProviderType
+	}{
+		{"is_vpn", "", provenance.ProviderISP},
+		{"is_vpn", "false", provenance.ProviderISP},
+		{"is_vpn", "FALSE", provenance.ProviderISP},
+		{"is_vpn", "0", provenance.ProviderISP},
+		{"is_vpn", "1", provenance.ProviderVPN},
+		{"is_anonymous", "true", provenance.ProviderVPN},
+		{"is_proxy", "TRUE", provenance.ProviderVPN},
+		{"is_tor", " True ", provenance.ProviderVPN},
+		{"is_relay", "1", provenance.ProviderVPN},
+		{"is_anycast", "1", provenance.ProviderCDN},
+		{"is_mobile", "1", provenance.ProviderMobile},
+		{"is_hosting", "1", provenance.ProviderHosting},
+	} {
+		body := "network,country_code,as_type," + tc.column + "\n192.0.2.0/24,UZ,isp," + tc.token + "\n"
+		snap, err := ParseIPInfoCSV(strings.NewReader(body), "UZ")
+		if err != nil || len(snap.Observations) != 1 {
+			t.Fatalf("%s=%q: got %+v, %v", tc.column, tc.token, snap, err)
+		}
+		obs := snap.Observations[0]
+		wantBlock := tc.provider == provenance.ProviderVPN
+		if obs.Provider != tc.provider || (obs.Policy == provenance.PolicyBlock) != wantBlock {
+			t.Errorf("%s=%q: want %s, got %+v", tc.column, tc.token, tc.provider, obs)
+		}
+	}
+}
+
 func TestFetchSingleIPInfoASNMismatch(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet || r.URL.Path != "/AS64496/json" {
-			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
-		}
-		if _, err := w.Write([]byte(`{"asn":"AS64497"}`)); err != nil {
-			t.Errorf("write response: %v", err)
-		}
-	}))
-	t.Cleanup(srv.Close)
-	baseURL, err := resolveIPInfoAPIBase(srv.URL, true)
-	if err != nil {
-		t.Fatal(err)
+	for name, body := range map[string]string{
+		"mismatch":  `{"asn":"AS64497"}`,
+		"missing":   `{}`,
+		"empty":     `{"asn":""}`,
+		"malformed": `{"asn":"AS64496x"}`,
+		"bare":      `{"asn":"64496"}`,
+		"padded":    `{"asn":" AS64496 "}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/AS64496/json" {
+					t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				if _, err := io.WriteString(w, body); err != nil {
+					t.Errorf("write response: %v", err)
+				}
+			}))
+			t.Cleanup(srv.Close)
+			baseURL, err := resolveIPInfoAPIBase(srv.URL, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fetcher := NewFetcher("", "", 5*time.Second, true, true)
+			got, err := fetchSingleIPInfoASN(t.Context(), fetcher, baseURL, mustToken(t, "example-token"), 64496)
+			if !errors.Is(err, ErrFormat) || got.ASN != "" {
+				t.Fatalf("got %+v, %v, want no details and ErrFormat", got, err)
+			}
+		})
 	}
-	fetcher := NewFetcher("", "", 5*time.Second, true, true)
-	_, err = fetchSingleIPInfoASN(t.Context(), fetcher, baseURL, mustToken(t, "example-token"), 64496)
-	if !errors.Is(err, ErrFormat) {
-		t.Fatalf("expected ErrFormat, got %v", err)
+}
+
+func TestIPInfoBatchRejectsPartialSnapshot(t *testing.T) {
+	t.Parallel()
+	const (
+		first  = `{"asn":"AS64496","country":"UZ","prefixes":[{"netblock":"192.0.2.0/24"}]}`
+		second = `{"asn":"AS64497"}`
+		extra  = `{"asn":"AS64498"}`
+	)
+	for name, entries := range map[string]map[string]string{
+		"missing":        {},
+		"extra":          {"AS64497": second, "AS64498": extra},
+		"substitution":   {"AS64498": extra},
+		"malformed-key":  {"AS64497x": second},
+		"alias-key":      {"as64497": second},
+		"unexpected-key": {"AS64497": second, "error": `{}`},
+		"mismatch":       {"AS64497": first},
+		"malformed-asn":  {"AS64497": `{"asn":"64497"}`},
+		"empty-asn":      {"AS64497": `{"asn":""}`},
+		"null-asn":       {"AS64497": `{"asn":null}`},
+		"invalid-entry":  {"AS64497": `[]`},
+		"invalid-prefix": {"AS64497": `{"asn":"AS64497","prefixes":[{"netblock":"198.51.100.1/24"}]}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			batch := map[string]jsontext.Value{"AS64496": jsontext.Value(first)}
+			for key, body := range entries {
+				batch[key] = jsontext.Value(body)
+			}
+			snap := NewSnapshot()
+			snap.RecordASNInfo(64496, ASNMeta{Country: "DE", Provider: provenance.ProviderISP})
+			before := maps.Clone(snap.ASNs)
+			err := consumeIPInfoBatchMap(batch, []uint32{64496, 64497}, "UZ", false, snap)
+			if !errors.Is(err, ErrFormat) {
+				t.Fatalf("got %v, want ErrFormat", err)
+			}
+			if !maps.Equal(snap.ASNs, before) || len(snap.additionalCountries) != 0 || len(snap.Observations) != 0 {
+				t.Fatalf("batch changed snapshot on error: %+v", snap)
+			}
+		})
 	}
 }
 
@@ -545,7 +706,7 @@ func TestIPInfoASNBatchAndJSONL(t *testing.T) {
 		Token:         tok,
 		APIBaseURL:    srv.URL,
 		TargetCountry: "UZ",
-		ASNs:          []uint32{64496, 64497},
+		ASNs:          []uint32{64497, 64496, 64497},
 	})
 	if err != nil {
 		t.Fatalf("FetchIPInfoASNBatch batch failed: %v", err)

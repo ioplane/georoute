@@ -330,14 +330,19 @@ func ParseNetworkOrRange(networkCol, startCol, endCol string) ([]netip.Prefix, e
 	if errA != nil || errB != nil || start.Is4In6() || end.Is4In6() {
 		return nil, fmt.Errorf("%w: invalid IP range %q..%q", ErrFormat, startCol, endCol)
 	}
+
+	return rangePrefixes(start, end)
+}
+
+func rangePrefixes(start, end netip.Addr) ([]netip.Prefix, error) {
 	ps := provenance.RangeToCIDRs(start, end)
+	if len(ps) == 0 {
+		return nil, fmt.Errorf("%w: inverted IP range %q..%q", ErrFormat, start, end)
+	}
 	for _, p := range ps {
 		if p.Bits() == 0 {
 			return nil, fmt.Errorf("%w: default route range forbidden", ErrFormat)
 		}
-	}
-	if len(ps) == 0 {
-		return nil, fmt.Errorf("%w: inverted IP range %q..%q", ErrFormat, startCol, endCol)
 	}
 
 	return ps, nil

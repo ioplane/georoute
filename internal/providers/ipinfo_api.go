@@ -132,11 +132,12 @@ func FetchIPInfoASNBatch(
 
 	for start := 0; start < len(uniqueASNs); start += ipinfoBatchMaxSize {
 		end := min(start+ipinfoBatchMaxSize, len(uniqueASNs))
-		batchMap, batchErr := fetchIPInfoBatchChunk(ctx, fetcher, baseURL, cfg.Token, uniqueASNs[start:end])
+		chunk := uniqueASNs[start:end]
+		batchMap, batchErr := fetchIPInfoBatchChunk(ctx, fetcher, baseURL, cfg.Token, chunk)
 		if batchErr != nil {
 			return nil, redactProviderError(batchErr, cfg.Token)
 		}
-		if err := consumeIPInfoBatchMap(batchMap, cfg.TargetCountry, cfg.RejectRPKIInvalid, snap); err != nil {
+		if err := consumeIPInfoBatchMap(batchMap, chunk, cfg.TargetCountry, cfg.RejectRPKIInvalid, snap); err != nil {
 			return nil, redactProviderError(err, cfg.Token)
 		}
 	}
@@ -181,7 +182,8 @@ func fetchSingleIPInfoASN(
 	tok *ipintel.Token,
 	asn uint32,
 ) (IPInfoASNDetails, error) {
-	endpoint := baseURL.String() + fmt.Sprintf("/AS%d/json", asn)
+	key := fmt.Sprintf("AS%d", asn)
+	endpoint := baseURL.String() + "/" + key + "/json"
 	body, err := doIPInfoJSONRequest(ctx, fetcher, http.MethodGet, endpoint, nil, tok)
 	if err != nil {
 		return IPInfoASNDetails{}, err
@@ -191,20 +193,16 @@ func fetchSingleIPInfoASN(
 		return IPInfoASNDetails{}, fmt.Errorf("%w: decode ipinfo AS%d JSON: %w", ErrFormat, asn, err)
 	}
 
-	if err := validateIPInfoASN(details.ASN, asn); err != nil {
+	if err := validateIPInfoASN(details.ASN, key); err != nil {
 		return IPInfoASNDetails{}, err
 	}
 
 	return details, nil
 }
 
-func validateIPInfoASN(raw string, expected uint32) error {
-	if raw == "" {
-		return nil
-	}
-	asn, err := ParseASNOptional(raw)
-	if err != nil || asn != expected {
-		return fmt.Errorf("%w: ipinfo ASN does not match AS%d", ErrFormat, expected)
+func validateIPInfoASN(raw, expected string) error {
+	if raw != expected {
+		return fmt.Errorf("%w: ipinfo ASN does not match %s", ErrFormat, expected)
 	}
 
 	return nil
@@ -294,43 +292,36 @@ func doIPInfoJSONRequest(
 
 func consumeIPInfoBatchMap(
 	batchMap map[string]jsontext.Value,
+	requested []uint32,
 	targetCountry string,
 	rejectRPKIInvalid bool,
 	snap *Snapshot,
 ) error {
-	keys := make([]string, 0, len(batchMap))
-	for k := range batchMap {
-		keys = append(keys, k)
+	if len(batchMap) == 0 || len(batchMap) != len(requested) {
+		return fmt.Errorf("%w: ipinfo batch returned %d entries for %d ASNs", ErrFormat, len(batchMap), len(requested))
 	}
-	slices.Sort(keys)
 
-	entries := make([]IPInfoASNDetails, 0, len(keys))
-	for _, key := range keys {
-		if !strings.HasPrefix(strings.ToUpper(key), "AS") {
-			continue
+	// Equal size and a match for each unique request rule out extra keys.
+	pending := NewSnapshot()
+	for _, asn := range requested {
+		key := fmt.Sprintf("AS%d", asn)
+		raw, ok := batchMap[key]
+		if !ok {
+			return fmt.Errorf("%w: ipinfo batch missing %s", ErrFormat, key)
 		}
-		asn, parseErr := ParseASNOptional(key)
-		if parseErr != nil || asn == 0 {
-			return fmt.Errorf("%w: invalid ipinfo batch key %q", ErrFormat, key)
-		}
-		var details IPInfoASNDetails
-		if err := jsonv2.Unmarshal(batchMap[key], &details); err != nil {
+		// A filtered batch may omit asn. An explicit empty or null value must fail.
+		details := IPInfoASNDetails{ASN: key}
+		if err := jsonv2.Unmarshal(raw, &details); err != nil {
 			return fmt.Errorf("%w: decode ipinfo batch entry %q: %w", ErrFormat, key, err)
 		}
-		if err := validateIPInfoASN(details.ASN, asn); err != nil {
+		if err := validateIPInfoASN(details.ASN, key); err != nil {
 			return err
 		}
-		details.ASN = key
-		entries = append(entries, details)
-	}
-	if len(entries) == 0 {
-		return fmt.Errorf("%w: ipinfo batch response contains zero AS entries", ErrFormat)
-	}
-	for _, details := range entries {
-		if err := consumeIPInfoASNDetails(details, targetCountry, rejectRPKIInvalid, snap); err != nil {
+		if err := consumeIPInfoASNDetails(details, targetCountry, rejectRPKIInvalid, pending); err != nil {
 			return err
 		}
 	}
+	snap.Merge(pending)
 
 	return nil
 }

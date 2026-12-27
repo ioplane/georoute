@@ -333,8 +333,14 @@ func consumeIPInfoRow(
 	}
 	asName := strings.TrimSpace(colAt(rec, cols.asName))
 	asDomain := strings.TrimSpace(colAt(rec, cols.asDomain))
-	anon := isCSVAnonymousRow(rec, cols)
-	pt := classifyIPInfoProvider(asName, asDomain, rec, cols, anon)
+	pt, err := parseIPInfoCSVFlags(rec, cols)
+	if err != nil {
+		return err
+	}
+	anon := pt == provenance.ProviderVPN
+	if pt == provenance.ProviderUnknown {
+		pt = classifyIPInfoTypeAndOrg(colAt(rec, cols.asType), asName, asDomain)
+	}
 
 	recordIPInfoASN(snap, asn, ASNMeta{Country: rawCC, Org: asName, Domain: asDomain, Provider: pt})
 	appendIPInfoObservations(prefixes, rawCC, targetCountry, pt, asn, anon, snap)
@@ -351,36 +357,35 @@ func recordIPInfoASN(snap *Snapshot, asn uint32, meta ASNMeta) {
 	}
 }
 
-func isCSVAnonymousRow(rec []string, cols ipinfoColumnMap) bool {
-	for _, idx := range []int{cols.isAnonymous, cols.isVPN, cols.isProxy, cols.isTor, cols.isRelay} {
-		if strings.EqualFold(colAt(rec, idx), "true") {
-			return true
+func parseIPInfoCSVFlags(rec []string, cols ipinfoColumnMap) (provenance.ProviderType, error) {
+	pt := provenance.ProviderUnknown
+	// The first true flag wins, but every column must be valid.
+	for _, flag := range [...]struct {
+		provider provenance.ProviderType
+		column   int
+	}{
+		{provenance.ProviderVPN, cols.isAnonymous},
+		{provenance.ProviderVPN, cols.isVPN},
+		{provenance.ProviderVPN, cols.isProxy},
+		{provenance.ProviderVPN, cols.isTor},
+		{provenance.ProviderVPN, cols.isRelay},
+		{provenance.ProviderCDN, cols.isAnycast},
+		{provenance.ProviderMobile, cols.isMobile},
+		{provenance.ProviderHosting, cols.isHosting},
+	} {
+		switch strings.ToLower(strings.TrimSpace(colAt(rec, flag.column))) {
+		case "", "false", "0":
+			continue
+		case "true", "1":
+			if pt == provenance.ProviderUnknown {
+				pt = flag.provider
+			}
+		default:
+			return provenance.ProviderUnknown, fmt.Errorf("%w: invalid ipinfo boolean in column %d", ErrFormat, flag.column+1)
 		}
 	}
 
-	return false
-}
-
-func classifyIPInfoProvider(
-	asName, asDomain string,
-	rec []string,
-	cols ipinfoColumnMap,
-	anon bool,
-) provenance.ProviderType {
-	if anon {
-		return provenance.ProviderVPN
-	}
-	if strings.EqualFold(colAt(rec, cols.isAnycast), "true") {
-		return provenance.ProviderCDN
-	}
-	if strings.EqualFold(colAt(rec, cols.isMobile), "true") {
-		return provenance.ProviderMobile
-	}
-	if strings.EqualFold(colAt(rec, cols.isHosting), "true") {
-		return provenance.ProviderHosting
-	}
-
-	return classifyIPInfoTypeAndOrg(colAt(rec, cols.asType), asName, asDomain)
+	return pt, nil
 }
 
 func colAt(rec []string, idx int) string {
