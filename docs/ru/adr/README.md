@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "reference"
 template: "../templates/reference.md"
@@ -46,16 +46,17 @@ stateDiagram-v2
 | [ADR-0001](0001-record-architecture-decisions.md) | Ведение записей архитектурных решений (ADR) и предложений (RFC) | Принято | 2026-06-15 |
 | [ADR-0002](0002-separate-bgp-origin-from-nftables-pbr.md) | Разделение BGP-анонсов и пересылки пакетов через nftables PBR | Принято | 2026-06-15 |
 | [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) | Декомпозиция монолитного пакета на четырёхуровневые вертикальные срезы | Принято | 2026-12-26 |
+| [ADR-0004](0004-gobgp-feed-schema-v2-multi-policy.md) | Публикуйте группы политик в фиде GoBGP Schema v2 | Предложено | 2026-12-28 |
 
-Следующий свободный номер — `0004`.
+Следующий свободный номер — `0005`.
 
 ## Создание записи
 
 1. Скопируйте [шаблон ADR](../templates/adr.md) на обоих языках из корня репозитория. Замените имя из примера:
 
    ```bash
-   cp docs/en/templates/adr.md docs/en/adr/0004-example-decision.md
-   cp docs/ru/templates/adr.md docs/ru/adr/0004-example-decision.md
+   cp docs/en/templates/adr.md docs/en/adr/0005-example-decision.md
+   cp docs/ru/templates/adr.md docs/ru/adr/0005-example-decision.md
    ```
 
 2. Замените содержание примера и удалите все указания.

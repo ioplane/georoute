@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "index"
 template: "templates/README.md"
@@ -31,7 +31,7 @@ flowchart LR
     Index --> Dec["Решения"]
     Arch --> ArchDocs["Обзор, потоковая обработка, модель угроз"]
     Ops --> OpsDocs["Развёртывание, Helm, runbook, манифесты, замеры, релизы"]
-    Ref --> RefDocs["Конфигурация, наблюдаемость, источники, IP intelligence, circuit breaker, глоссарий"]
+    Ref --> RefDocs["Конфигурация, наблюдаемость, источники, IP intelligence, circuit breaker, GoBGP Schema v2, глоссарий"]
     Std --> StdDocs["Документация, именование, стиль кода, шаблоны"]
     Dec --> DecDocs["Реестры ADR и RFC"]
 ```
@@ -64,6 +64,7 @@ flowchart LR
 | Объединить источники RIR, IPinfo, IPLocate, DB-IP, MRT, Geofeed и RPKI | [data-sources.md](data-sources.md) |
 | Подключить источник префиксов IP intelligence (TLS 1.3) | [ipintel-client.md](ipintel-client.md) |
 | Изучить контракт circuit breaker для деградации покрытия префиксов | [circuit-breaker.md](circuit-breaker.md) |
+| Найти поля, флаги и правила проверки фида GoBGP Schema v2 | [specs/gobgp-feed-schema-v2.md](specs/gobgp-feed-schema-v2.md) |
 | Уточнить термины и сокращения проекта | [glossary.md](glossary.md) |
 
 ## Стандарты и шаблоны
@@ -85,6 +86,7 @@ flowchart LR
 | Узнать, почему проект записывает решения | [ADR-0001](adr/0001-record-architecture-decisions.md) |
 | Узнать, почему анонсы BGP отделены от маршрутизации по политикам | [ADR-0002](adr/0002-separate-bgp-origin-from-nftables-pbr.md) |
 | Узнать, почему пакеты образуют четыре уровня | [ADR-0003](adr/0003-adopt-vertical-slice-package-architecture.md) |
+| Узнать, почему Schema v2 публикует группы политик (предложено) | [ADR-0004](adr/0004-gobgp-feed-schema-v2-multi-policy.md) |
 | Предложить сквозное изменение архитектуры (RFC) | [rfc/README.md](rfc/README.md) |
 
 Английская версия документации расположена зеркально в [../en/index.md](../en/index.md).
