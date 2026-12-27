@@ -16,7 +16,9 @@ import (
 	"github.com/ioplane/georoute/internal/iosxe"
 	"github.com/ioplane/georoute/internal/ipintel"
 	"github.com/ioplane/georoute/internal/provenance"
+	"github.com/ioplane/georoute/internal/providers"
 	"github.com/ioplane/georoute/internal/ripe"
+	"github.com/ioplane/georoute/internal/sourcehttp"
 	"github.com/ioplane/georoute/internal/telemetry"
 )
 
@@ -50,13 +52,13 @@ const (
 	DefaultTargetMode = TargetModeApply
 	// DefaultRunTimeout bounds a single refresh cycle.
 	DefaultRunTimeout = 5 * time.Minute
-	// DefaultCacheMaxAge bounds RIPE fallback age.
+	// DefaultCacheMaxAge bounds source fallback age.
 	DefaultCacheMaxAge = 7 * 24 * time.Hour
 	// DefaultReadyMaxAge bounds /ready last-success freshness.
 	DefaultReadyMaxAge = 24 * time.Hour
 	// DefaultHTTPTimeout bounds per-request HTTP downloads.
 	DefaultHTTPTimeout = 60 * time.Second
-	// DefaultRetryAttempts is the default RIPE Stat retry count.
+	// DefaultRetryAttempts is the default source request attempt count.
 	DefaultRetryAttempts = 3
 	// DefaultRetryBaseDelay is the linear backoff base delay between retries.
 	DefaultRetryBaseDelay = 2 * time.Second
@@ -201,6 +203,8 @@ type Flags struct {
 	IOSXEVRFLeakRouteMapSeq int
 	IOSXEStaticTag          int
 	IOSXEApplyMaxPrefixes   int
+	AllowTLS12Sources       bool
+	staleDisabled           bool
 	BGPToolsMerge           bool
 	IOSXESaveConfig         bool
 	ReloadOK                bool
@@ -253,6 +257,7 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 	fs.StringVar(&flags.ExtrasV6File, "extras-v6-file", "", "path to operator-maintained IPv6 prefix list")
 	fs.StringVar(&flags.CacheFile, "cache-file", "", "path to gzipped JSON cache of last valid RIPE response")
 	registerCacheDurations(fs, flags)
+	fs.BoolVar(&flags.AllowTLS12Sources, "allow-tls12-sources", false, "permit TLS 1.2 for legacy source mirrors")
 	fs.StringVar(&flags.HTTPAddr, "http-addr", "",
 		"daemon address for /live, /ready and /metrics (e.g. 127.0.0.1:9090, empty disables HTTP)")
 	fs.BoolVar(&flags.EnablePprof, "enable-pprof", false,
@@ -263,11 +268,11 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 		"maximum age of last-success before /ready returns 503 (default 24h)")
 	fs.StringVar(&flags.LogFormat, "log-format", "", "log output format: text|json (default text)")
 	fs.StringVar(&flags.LogLevel, "log-level", "", "minimum log level: debug|info|warn|error (default info)")
-	fs.DurationVar(&flags.HTTPTimeout, "http-timeout", 0, "per-request timeout for RIPE Stat fetch (default 60s)")
+	fs.DurationVar(&flags.HTTPTimeout, "http-timeout", 0, "per-request timeout for source downloads (default 60s)")
 	fs.DurationVar(&flags.FRRReloadTimeout, "frr-reload-timeout", 0, "timeout for FRR reload/vtysh (default 3m)")
 	fs.DurationVar(&flags.NftTimeout, "nft-timeout", 0, "timeout for nft set replacement (default 30s)")
-	fs.IntVar(&flags.RetryAttempts, "retry-attempts", 0, "RIPE Stat fetch attempts before cache fallback (default 3)")
-	fs.DurationVar(&flags.RetryBaseDelay, "retry-base-delay", 0, "base delay for linear retry backoff (default 2s)")
+	fs.IntVar(&flags.RetryAttempts, "retry-attempts", 0, "source fetch attempts before cache fallback (default 3)")
+	fs.DurationVar(&flags.RetryBaseDelay, "retry-base-delay", 0, "base delay before retry jitter (default 2s)")
 	fs.StringVar(&flags.FRRReloadScript, "frr-reload-script", "", "path to frr-reload.py")
 	fs.StringVar(&flags.NftBinary, "nft-binary", "", "path to nft binary (default /usr/sbin/nft)")
 	fs.StringVar(&flags.Target, "target", "", "prefix-loader target: frr|file|iosxe|gobgp-feed (default frr)")
@@ -384,9 +389,18 @@ func (f *Flags) applyBaseDefaults(cc, ccLower string) {
 }
 
 func registerCacheDurations(fs *flag.FlagSet, flags *Flags) {
-	fs.DurationVar(&flags.CacheMaxAge, "cache-max-age", 0, "legacy provider refresh TTL and RIPE fallback age")
+	fs.DurationVar(&flags.CacheMaxAge, "cache-max-age", 0, "legacy provider refresh TTL and fallback age")
 	fs.DurationVar(&flags.CacheRefreshTTL, "cache-refresh-ttl", 0, "provider refresh TTL (except VRPs)")
-	fs.DurationVar(&flags.CacheMaxStaleAge, "cache-max-stale-age", 0, "maximum RIPE fallback age (default 168h)")
+	fs.Func("cache-max-stale-age", "maximum fallback age (default 168h, 0 disables)", func(raw string) error {
+		age, err := time.ParseDuration(raw)
+		if err != nil {
+			return fmt.Errorf("parse stale age: %w", err)
+		}
+		flags.CacheMaxStaleAge = age
+		flags.staleDisabled = age == 0
+
+		return nil
+	})
 }
 
 func (f *Flags) applyRuntimeDefaults(ccLower string) {
@@ -399,7 +413,7 @@ func (f *Flags) applyRuntimeDefaults(ccLower string) {
 	if f.CacheMaxStaleAge == 0 {
 		f.CacheMaxStaleAge = f.CacheMaxAge
 	}
-	if f.CacheMaxStaleAge == 0 {
+	if f.CacheMaxStaleAge == 0 && !f.staleDisabled {
 		f.CacheMaxStaleAge = DefaultCacheMaxAge
 	}
 	if f.LastSuccessFile == "" {
@@ -532,9 +546,34 @@ func (f *Flags) IOSXEConfig() iosxe.Config {
 	}
 }
 
+func (f *Flags) sourcePolicy(m *telemetry.Metrics) providers.Policy {
+	return providers.Policy{
+		OnStale:           m.IncProviderCacheStale,
+		Retry:             sourcehttp.Retry{Attempts: f.RetryAttempts, BaseDelay: f.RetryBaseDelay},
+		MaxStaleAge:       f.CacheMaxStaleAge,
+		AllowTLS12Sources: f.AllowTLS12Sources,
+	}
+}
+
+func (f *Flags) ripeOptions(version string, m *telemetry.Metrics) ripe.FetchOpts {
+	return ripe.FetchOpts{
+		URL:               f.FeedURL,
+		CachePath:         f.CacheFile,
+		UserAgent:         userAgentString(version),
+		CacheMaxAge:       f.CacheMaxStaleAge,
+		RetryAttempts:     f.RetryAttempts,
+		RetryBaseDelay:    f.RetryBaseDelay,
+		HTTPTimeout:       f.HTTPTimeout,
+		ReadOnly:          f.DryRun,
+		AllowTLS12Sources: f.AllowTLS12Sources,
+		OnStale:           m.IncProviderCacheStale,
+	}
+}
+
 // BGPToolsConfig builds the vertical-slice bgptools.Config from Flags.
-func (f *Flags) BGPToolsConfig() bgptools.Config {
+func (f *Flags) BGPToolsConfig(m *telemetry.Metrics) bgptools.Config {
 	return bgptools.Config{
+		Policy:      f.sourcePolicy(m),
 		ASNs:        f.BGPToolsASNs,
 		UserAgent:   f.BGPToolsAgent,
 		CacheDir:    f.BGPToolsCache,

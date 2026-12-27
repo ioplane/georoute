@@ -81,7 +81,8 @@ GeoRoute parses the entire download before publishing it. It checks archive inte
 IP2Location and IP2Proxy reject mixed IPv4 and IPv6 decimal streams, even for rows without a country.
 An IPv6 database may contain mapped IPv4 ranges.
 If validation fails, the refresh fails and the previous reference stays intact.
-On a hit, GeoRoute verifies the content SHA-256 and parses the same open file.
+On a cache hit, GeoRoute computes SHA-256 over the blocks it passes to the parser.
+It verifies each block again if a ZIP reader seeks back to it.
 The `bgp.tools` cache uses the same `.blob` and `.ref` format.
 During DFZ ingestion, GeoRoute skips IPv4 and IPv6 default routes and keeps valid non-default routes.
 
@@ -94,6 +95,38 @@ Default refresh intervals apply when `--cache-refresh-ttl` is zero.
 | Geofeeds | `6h` |
 | RIR, IPinfo, IPLocate, ASN catalog, blocklists, `bgp.tools` `asns.csv` | `24h` |
 | DB-IP, IP2Location, IP2Proxy | `168h` |
+
+### Refresh and fallback
+
+RIPE, provider downloads and `bgp.tools` require TLS 1.3. Use `--allow-tls12-sources`
+(`GEOROUTE_ALLOW_TLS12_SOURCES=true`) only for mirrors that require TLS 1.2.
+RIPE contacts the source on every run. Providers refresh after the interval above.
+Each atomic `.ref` binds the request key, blob SHA-256, timestamp, `ETag` and `Last-Modified`.
+RIPE keeps validators in the same CRC-checked gzip as the feed.
+GeoRoute rejects RIPE cache files with a second gzip stream or any trailing bytes.
+If an `ETag` echoes a credential or query parameter value, GeoRoute discards both `ETag` and `Last-Modified`.
+When checking these values, GeoRoute also discards both headers if a `%XX` escape remains after URL decoding.
+GeoRoute refreshes entries without validators unconditionally.
+
+GeoRoute sends `If-None-Match` and/or `If-Modified-Since` for verified entries.
+GeoRoute removes both headers on each redirect. A redirected request must return a full response.
+GeoRoute caches the body without the mirror's validators when the final URL differs from the original URL.
+GeoRoute accepts HTTP `304` only if the final request carried the stored validators.
+The response must repeat the stored `ETag` exactly, including any `W/` prefix.
+If the cache stores only `Last-Modified`, the response must repeat that date exactly.
+GeoRoute then checks the generation again and parses the file.
+A changed reference, missing file, digest mismatch or parser error stops the refresh without a second request.
+A valid `304` renews metadata under lock and preserves the provider blob. The `--dry-run` mode never writes.
+
+For monthly DB-IP archives, `--dry-run` checks the cache without sending `HEAD` or `GET`.
+If the current month's entry is missing or expired, GeoRoute checks the previous month's entry.
+The previous archive must be fresh and pass validation. A corrupt current entry stops the lookup.
+
+HTTP `408`, `429`, `5xx` and transient network failures allow retries.
+GeoRoute honors `Retry-After` in seconds or HTTP date format and adds 1–256 ms of jitter within `--run-timeout`.
+When retries stop, a verified snapshot no older than `--cache-max-stale-age` may serve the request.
+Zero disables fallback. Each use logs a warning and increments `georoute_provider_cache_stale_total{provider}`.
+Cancellation, TLS failures, permanent client errors and invalid HTTP `200` data prohibit fallback.
 
 ## Configuring API-key providers
 

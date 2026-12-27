@@ -29,11 +29,9 @@ func (transport bgpTransport) RoundTrip(req *http.Request) (*http.Response, erro
 	return transport(req)
 }
 
-func mockBGP(t *testing.T, files map[string]string) {
+func mockBGP(t *testing.T, files map[string]string) bgpTransport {
 	t.Helper()
-	previous := http.DefaultTransport
-	t.Cleanup(func() { http.DefaultTransport = previous })
-	http.DefaultTransport = bgpTransport(func(req *http.Request) (*http.Response, error) {
+	return func(req *http.Request) (*http.Response, error) {
 		body, ok := files[strings.TrimPrefix(req.URL.Path, "/")]
 		if !ok || req.URL.Host != "bgp.tools" || req.UserAgent() == "" {
 			t.Errorf("unexpected request: %s", req.URL)
@@ -42,15 +40,17 @@ func mockBGP(t *testing.T, files map[string]string) {
 		}
 
 		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
-	})
+	}
 }
 
 func TestBGPFailedRefresh(t *testing.T) {
 	const good = `{"CIDR":"192.0.2.0/24","ASN":64496}`
 	files := map[string]string{"table.jsonl": good}
-	mockBGP(t, files)
 	dir := t.TempDir()
-	cfg := Config{CacheDir: dir, UserAgent: "test ops@example.org", HTTPTimeout: time.Second, CacheTTL: time.Minute}
+	cfg := Config{
+		CacheDir: dir, UserAgent: "test ops@example.org", HTTPTimeout: time.Second,
+		CacheTTL: time.Minute, transport: mockBGP(t, files),
+	}
 	fetch := func() error {
 		return cachedFetch(t.Context(), cfg, "table.jsonl", tableCacheTTL, func(r io.Reader) error {
 			_, err := ParseTable(r, map[uint32]bool{64496: true})
@@ -79,6 +79,20 @@ func TestBGPFailedRefresh(t *testing.T) {
 	}
 	if err := fetch(); !errors.Is(err, ErrData) {
 		t.Fatalf("expected failed refresh: %v", err)
+	}
+	cfg.Policy.MaxStaleAge = time.Hour
+	staleCount := 0
+	cfg.Policy.OnStale = func(key string) {
+		if key != "bgptools" {
+			t.Errorf("unexpected provider %q", key)
+		}
+		staleCount++
+	}
+	cfg.transport = bgpTransport(func(*http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: http.NoBody}, nil
+	})
+	if err := fetch(); err != nil || staleCount != 1 {
+		t.Fatalf("stale table: count=%d err=%v", staleCount, err)
 	}
 	cfg.DryRun, cfg.CacheTTL = true, time.Hour
 	if err := fetch(); err != nil {
@@ -155,7 +169,7 @@ func TestCollectMultiSourceDFZOrigins(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := Config{CacheDir: t.TempDir(), ASNs: "64496", UserAgent: "test ops@example.org"}
-			mockBGP(t, map[string]string{
+			cfg.transport = mockBGP(t, map[string]string{
 				"asns.csv":    "asn,name,class\nAS64496,Test,Unknown",
 				"table.jsonl": first + tc.row,
 			})
@@ -205,7 +219,7 @@ func TestBGPCachedCandidates(t *testing.T) {
 		UserAgent:  "test test@example.org",
 		ASNs:       "64496",
 	}
-	mockBGP(t, map[string]string{
+	cfg.transport = mockBGP(t, map[string]string{
 		"asns.csv": "asn,name,class\nAS64496,\"Test, Inc\",Unknown",
 		"table.jsonl": `{"CIDR":"2001:db8:1::/48","ASN":64496,"Hits":5}
 {"CIDR":"198.51.100.0/24","ASN":64496}

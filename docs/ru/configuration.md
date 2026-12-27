@@ -82,7 +82,8 @@ GeoRoute отсчитывает относительные пути от физ�
 |---|---|---|---|
 | `--cache-file` | `GEOROUTE_CACHE_FILE` | `/var/lib/georoute/feed-<cc>.json.gz` | Gzip-кэш ответа RIPE с проверкой CRC32 для резерва при `5xx`/`408`/`429`. |
 | `--cache-refresh-ttl` | `GEOROUTE_CACHE_REFRESH_TTL` | `0` | Интервал обновления файлов провайдеров, включая MRT, `bgp.tools` и блоклисты. Ноль задаёт интервал источника. Для RPKI VRP всегда действует `15m`. |
-| `--cache-max-stale-age` | `GEOROUTE_CACHE_MAX_STALE_AGE` | `168h` | Предельный возраст резервной копии RIPE при временной ошибке. Ноль задаёт значение по умолчанию. |
+| `--allow-tls12-sources` | `GEOROUTE_ALLOW_TLS12_SOURCES` | `false` | Разрешить TLS 1.2 для старых зеркал RIPE, провайдеров и `bgp.tools`. По умолчанию требуется TLS 1.3. |
+| `--cache-max-stale-age` | `GEOROUTE_CACHE_MAX_STALE_AGE` | `168h` | Предельный возраст резервного снимка RIPE и провайдеров, включая RPKI VRP. Ноль отключает резерв. |
 | `--cache-max-age` | `GEOROUTE_CACHE_MAX_AGE` | не задан | Устаревший параметр. Положительное значение задаёт оба интервала. |
 | `--extras-v4-file` | `GEOROUTE_EXTRAS_V4_FILE` | `""` | Дополнительные IPv4 CIDR оператора (`#` комментарии, <= 1 МиБ, без `/0`). |
 | `--extras-v6-file` | `GEOROUTE_EXTRAS_V6_FILE` | `""` | Дополнительные IPv6 CIDR оператора (`#` комментарии, <= 1 МиБ, без `/0`). |
@@ -104,7 +105,12 @@ GeoRoute записывает файл кандидатов только пос�
 Сочетание устаревшего параметра с любым новым вызывает ошибку запуска, в том числе при сочетании CLI и переменных окружения.
 Для одного параметра приоритет имеет CLI. Отрицательные интервалы запрещены.
 Программа сначала запрашивает данные RIPE по сети. Если кэш включён и запись ответа не удалась, цикл завершается с ошибкой.
-Просроченные файлы провайдеров нельзя использовать как резервные копии.
+После HTTP `408`, `429`, `5xx` или временного сетевого сбоя GeoRoute может вернуть проверенный снимок.
+Возраст отсчитывается от публикации или успешной повторной проверки. Чтение резерва не сбрасывает возраст.
+GeoRoute передаёт сохранённый `ETag` в `If-None-Match`, а `Last-Modified` в `If-Modified-Since`.
+Ответ `304` требует того же исправного поколения. При его утрате или повреждении обновление завершается ошибкой.
+К большей из двух пауз (линейная задержка и `Retry-After` в секундах или в формате даты HTTP) добавляется 1–256 мс.
+Если пауза исчерпает `--run-timeout`, GeoRoute пропускает повтор и проверяет доступность резерва.
 Ключ кэша провайдера учитывает отпечаток SHA-256 учётных данных.
 После замены токена обновите кэш перед запуском с `--dry-run`.
 
@@ -151,10 +157,10 @@ GeoRoute записывает файл кандидатов только пос�
 | Флаг | Переменная окружения | По умолчанию | Назначение |
 |---|---|---|---|
 | `--run-timeout` | `GEOROUTE_RUN_TIMEOUT` | `5m` | Бюджет времени на один цикл обновления (в oneshot и daemon режимах). |
-| `--http-timeout` | `GEOROUTE_HTTP_TIMEOUT` | `60s` | Таймаут одного HTTP-запроса к RIPE Stat и `bgp.tools`. |
+| `--http-timeout` | `GEOROUTE_HTTP_TIMEOUT` | `60s` | Таймаут одного запроса к RIPE Stat, провайдерам и `bgp.tools`. |
 | `--frr-reload-timeout` | `GEOROUTE_FRR_RELOAD_TIMEOUT` | `3m` | Таймаут выполнения `frr-reload.py` или `vtysh -f`. |
 | `--nft-timeout` | `GEOROUTE_NFT_TIMEOUT` | `30s` | Таймаут транзакции `nft -f -`. |
-| `--retry-attempts` | `GEOROUTE_RETRY_ATTEMPTS` | `3` | Число попыток загрузки RIPE Stat перед переходом на кэш. |
+| `--retry-attempts` | `GEOROUTE_RETRY_ATTEMPTS` | `3` | Число попыток на запрос к RIPE, провайдеру или `bgp.tools`. |
 | `--retry-base-delay` | `GEOROUTE_RETRY_BASE_DELAY` | `2s` | Базовая пауза линейного повтора (`(attempt-1) * delay`). |
 | `--refresh-interval` | `GEOROUTE_REFRESH_INTERVAL` | `0` | Интервал внутреннего тикера демона (`0` — однократный запуск). |
 | `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Адрес демона, например `127.0.0.1:9090`. По умолчанию HTTP выключен. |
@@ -245,6 +251,7 @@ GeoRoute удаляет устаревшие маршруты с этим име
 С `--http-addr` демон обслуживает `/live`, `/ready` и `/metrics`. В Prometheus доступны следующие метрики.
 
 - `georoute_runs_total{country, result}` (`success` | `error`)
+- `georoute_provider_cache_stale_total{provider}` — число выданных просроченных снимков без учёта успешных повторных проверок
 - `georoute_fetches_total{country, source, result}` (`fresh` | `cache` | `ipintel`)
 - `georoute_nft_applies_total{country, result}`
 - `georoute_frr_reloads_total{country, result}` (`success` | `error` | `rolled_back`)

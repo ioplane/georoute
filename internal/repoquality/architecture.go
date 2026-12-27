@@ -38,11 +38,12 @@ const (
 	pkgProviders      = "internal/providers"
 	pkgRepoQuality    = "internal/repoquality"
 	pkgRIPE           = "internal/ripe"
+	pkgSourceHTTP     = "internal/sourcehttp"
 	pkgTelemetry      = "internal/telemetry"
 )
 
 // allowedInternalImports defines the executable ADR-0003 4-tier dependency DAG:
-//   - Tier 0 (Pure Domain & File Safety): internal/cover, internal/manifest, internal/provenance, internal/fsio
+//   - Tier 0 (Primitives): internal/cover, internal/manifest, internal/provenance, internal/fsio, internal/sourcehttp
 //   - Tier 1 (Vertical Slices): internal/telemetry, Sources (extras, ripe, ipintel, providers, bgptools),
 //     Targets (frr, gobgp, iosxe)
 //   - Tier 2 (Composition & Policy): internal/app, internal/repoquality
@@ -65,6 +66,7 @@ func allowedInternalImports() map[string][]string {
 			pkgProvenance,
 			pkgProviders,
 			pkgRIPE,
+			pkgSourceHTTP,
 			pkgTelemetry,
 		},
 		pkgBGPTools:    {pkgCover, pkgFSIO, pkgProvenance, pkgProviders},
@@ -77,9 +79,10 @@ func allowedInternalImports() map[string][]string {
 		pkgIPIntel:     {pkgCover},
 		pkgManifest:    {},
 		pkgProvenance:  {pkgCover},
-		pkgProviders:   {pkgCover, pkgFSIO, pkgIPIntel, pkgProvenance},
+		pkgProviders:   {pkgCover, pkgFSIO, pkgIPIntel, pkgProvenance, pkgSourceHTTP},
 		pkgRepoQuality: {},
-		pkgRIPE:        {pkgCover, pkgFSIO},
+		pkgRIPE:        {pkgCover, pkgFSIO, pkgSourceHTTP},
+		pkgSourceHTTP:  {},
 		pkgTelemetry:   {pkgFSIO},
 	}
 }

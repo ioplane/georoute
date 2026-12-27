@@ -28,6 +28,7 @@ const (
 	DefaultDirMode   = os.FileMode(0o750)
 	lockFileMode     = 0o644
 	lockPollInterval = 50 * time.Millisecond
+	directoryFlags   = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
 )
 
 var (
@@ -89,6 +90,48 @@ func OpenParent(path string) (*os.Root, string, error) {
 	}
 
 	return root, base, nil
+}
+
+// OpenDirectoryNoFollow walks the original components, including those before "..".
+// If create is true, it creates missing directories relative to their pinned parents.
+func OpenDirectoryNoFollow(path string, create bool) (*os.File, error) {
+	base := "."
+	if filepath.IsAbs(path) {
+		base = "/"
+	}
+	dir, err := os.OpenFile(base, directoryFlags, 0)
+	if err != nil {
+		return nil, fmt.Errorf("open directory root: %w", err)
+	}
+	for part := range strings.SplitSeq(path, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		child, openErr := openChild(dir, part, create)
+		CloseQuietly(dir)
+		if openErr != nil {
+			return nil, openErr
+		}
+		dir = child
+	}
+
+	return dir, nil
+}
+
+func openChild(dir *os.File, part string, create bool) (*os.File, error) {
+	parent := int(dir.Fd())
+	fd, err := unix.Openat(parent, part, directoryFlags, 0)
+	if create && errors.Is(err, os.ErrNotExist) {
+		if mkErr := unix.Mkdirat(parent, part, uint32(DefaultDirMode)); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return nil, fmt.Errorf("create child directory: %w", mkErr)
+		}
+		fd, err = unix.Openat(parent, part, directoryFlags, 0)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("open child directory: %w", err)
+	}
+
+	return os.NewFile(uintptr(fd), "directory"), nil
 }
 
 // CanonicalPath resolves existing ancestors before appending missing components.
@@ -294,25 +337,32 @@ func AcquireLockWait(ctx context.Context, path string) (*os.File, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lock %s: %w", path, err)
 	}
+	if err := LockWait(ctx, f); err != nil {
+		CloseQuietly(f)
+
+		return nil, err
+	}
+
+	return f, nil
+}
+
+// LockWait takes an exclusive lock on a caller-owned descriptor.
+func LockWait(ctx context.Context, f *os.File) error {
 	timer := time.NewTimer(lockPollInterval)
 	defer timer.Stop()
 
 	for {
 		flockErr := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB)
 		if flockErr == nil {
-			return f, nil
+			return nil
 		}
 		if !errors.Is(flockErr, unix.EWOULDBLOCK) {
-			CloseQuietly(f)
-
-			return nil, fmt.Errorf("flock %s: %w", path, flockErr)
+			return fmt.Errorf("flock %s: %w", f.Name(), flockErr)
 		}
 		timer.Reset(lockPollInterval)
 		select {
 		case <-ctx.Done():
-			CloseQuietly(f)
-
-			return nil, fmt.Errorf("wait lock %s: %w", path, ctx.Err())
+			return fmt.Errorf("wait lock %s: %w", f.Name(), ctx.Err())
 		case <-timer.C:
 		}
 	}

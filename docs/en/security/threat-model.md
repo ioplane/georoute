@@ -69,6 +69,24 @@ Parent directories and symlink targets of all configured output and cache paths 
 throughout each refresh cycle. This applies to paths set by `--target-output`, `--manifest-out`,
 `--last-success-file` and `--bgptools-output`, and to cache directories.
 
+## Source transport and cache integrity
+
+RIPE requires HTTPS for the initial URL and every redirect.
+RIPE, provider and `bgp.tools` HTTPS clients require TLS 1.3 by default.
+`--allow-tls12-sources` (`GEOROUTE_ALLOW_TLS12_SOURCES=true`) permits TLS 1.2 across these clients.
+This increases exposure to legacy protocol configurations. Enable it only while a mirror needs it.
+Certificate verification stays mandatory. IP intelligence still requires TLS 1.3.
+
+Only HTTP `408`, `429`, `5xx` and transient network failures, including request timeouts, allow stale data.
+The parent run must remain active. The verified snapshot must match the credential-bound request
+and be no older than `--cache-max-stale-age`. Zero disables fallback.
+Cancellation, TLS failures, permanent client errors (including `401` and `403`), invalid or oversized
+HTTP `200` payloads and corrupt cache entries cannot trigger fallback.
+The size limit takes precedence even when the same read reports a timeout.
+HTTP `304` cannot renew a missing, changed or corrupt generation. GeoRoute fails without a second request.
+RIPE rejects symlinks in the cache path. It locks the parent directory and uses the same directory
+descriptor to recheck the generation, create the temporary file and rename it.
+
 ## Threats and fail-closed mitigations
 
 | Threat | Consequence if unmitigated | Implemented control |

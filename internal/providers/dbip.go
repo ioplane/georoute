@@ -30,8 +30,9 @@ type DBIPConfig struct {
 	CacheTTL      time.Duration
 }
 
-// FetchDBIP downloads (with previous-month HEAD fallback, matching IoSigil) and
-// parses DB-IP Lite ASN and Country/City CSV.GZ feeds.
+// FetchDBIP parses DB-IP Lite ASN and Country/City CSV.GZ feeds. A missing
+// monthly archive triggers a previous-month lookup. Dry runs also check the
+// previous month when the current archive has expired, without contacting DB-IP.
 func FetchDBIP(ctx context.Context, fetcher *Fetcher, cfg DBIPConfig) (*Snapshot, error) {
 	now := cfg.Now
 	if now.IsZero() {
@@ -47,74 +48,42 @@ func FetchDBIP(ctx context.Context, fetcher *Fetcher, cfg DBIPConfig) (*Snapshot
 	}
 
 	snap := NewSnapshot()
-	asnSrc := strings.TrimSpace(cfg.ASNURL)
-	if asnSrc == "" {
-		var err error
-		asnSrc, err = resolveMonthlyDBIPURL(ctx, fetcher, base, "dbip-asn-lite", now)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := loadDBIPASN(ctx, fetcher, asnSrc, ttl, snap); err != nil {
+	asn := RequestSpec{URLOrPath: strings.TrimSpace(cfg.ASNURL), CacheKey: "dbip-asn", CacheTTL: ttl}
+	if err := loadDBIP(ctx, fetcher, asn, base, now, func(r io.Reader) error {
+		return ParseDBIPASNCSV(r, snap)
+	}); err != nil {
 		return nil, err
 	}
-
-	countrySrc := strings.TrimSpace(cfg.CountryURL)
-	if countrySrc == "" {
-		var err error
-		countrySrc, err = resolveMonthlyDBIPURL(ctx, fetcher, base, "dbip-country-lite", now)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err := loadDBIPCountry(ctx, fetcher, countrySrc, ttl, cfg.TargetCountry, snap); err != nil {
+	country := RequestSpec{URLOrPath: strings.TrimSpace(cfg.CountryURL), CacheKey: "dbip-country", CacheTTL: ttl}
+	if err := loadDBIP(ctx, fetcher, country, base, now, func(r io.Reader) error {
+		return ParseDBIPGeoCSV(r, cfg.TargetCountry, snap)
+	}); err != nil {
 		return nil, err
 	}
 
 	return snap, nil
 }
 
-func resolveMonthlyDBIPURL(
-	ctx context.Context,
-	fetcher *Fetcher,
-	baseURL, prefix string,
-	now time.Time,
-) (string, error) {
-	curMonth := now.UTC().Format("2006-01")
-	curURL := fmt.Sprintf("%s/%s-%s.csv.gz", baseURL, prefix, curMonth)
-	exists, err := fetcher.ProbeHEAD(ctx, curURL)
-	if err != nil {
-		return "", err
-	}
-	if exists {
-		return curURL, nil
-	}
-	prevMonth := now.UTC().AddDate(0, -1, 0).Format("2006-01")
-
-	return fmt.Sprintf("%s/%s-%s.csv.gz", baseURL, prefix, prevMonth), nil
-}
-
-func loadDBIPASN(ctx context.Context, fetcher *Fetcher, src string, ttl time.Duration, snap *Snapshot) error {
-	spec := RequestSpec{URLOrPath: src, CacheKey: "dbip-asn", CacheTTL: ttl}
-
-	return fetchStream(ctx, fetcher, spec, OpenMaybeGzipFile, func(r io.Reader) error {
-		return ParseDBIPASNCSV(r, snap)
-	})
-}
-
-func loadDBIPCountry(
-	ctx context.Context,
-	fetcher *Fetcher,
-	src string,
-	ttl time.Duration,
-	targetCountry string,
-	snap *Snapshot,
+func loadDBIP(
+	ctx context.Context, fetcher *Fetcher, spec RequestSpec, base string, now time.Time, parse func(io.Reader) error,
 ) error {
-	spec := RequestSpec{URLOrPath: src, CacheKey: "dbip-country", CacheTTL: ttl}
+	if spec.URLOrPath != "" {
+		return fetchStream(ctx, fetcher, spec, OpenMaybeGzipFile, parse)
+	}
+	month := now.UTC()
+	archive := func(date time.Time) string {
+		return fmt.Sprintf("%s/%s-lite-%s.csv.gz", base, spec.CacheKey, date.Format("2006-01"))
+	}
+	spec.URLOrPath = archive(month)
+	spec.probe = true
+	err := fetchStream(ctx, fetcher, spec, OpenMaybeGzipFile, parse)
+	if !errors.Is(err, errProbeMissing) {
+		return err
+	}
+	spec.probe = false
+	spec.URLOrPath = archive(month.AddDate(0, 0, -month.Day()))
 
-	return fetchStream(ctx, fetcher, spec, OpenMaybeGzipFile, func(r io.Reader) error {
-		return ParseDBIPGeoCSV(r, targetCountry, snap)
-	})
+	return fetchStream(ctx, fetcher, spec, OpenMaybeGzipFile, parse)
 }
 
 // ParseDBIPASNCSV parses DB-IP ASN Lite rows (ip_start,ip_end,asn,org).

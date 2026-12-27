@@ -7,7 +7,6 @@ package providers
 import (
 	"context"
 	"crypto/sha256"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +21,7 @@ import (
 
 	"github.com/ioplane/georoute/internal/fsio"
 	"github.com/ioplane/georoute/internal/ipintel"
+	"github.com/ioplane/georoute/internal/sourcehttp"
 )
 
 const (
@@ -30,7 +30,6 @@ const (
 	maxRedirects            = 5
 	cacheDirMode            = 0o750
 	cacheFileMode           = 0o600
-	errBodySnippetLimit     = 256
 	authorizationHeader     = "Authorization"
 	tokenQueryParam         = "token"
 )
@@ -42,6 +41,8 @@ var (
 	ErrFormat = errors.New("invalid provider data format")
 	// ErrConfig indicates invalid provider options or missing required credentials.
 	ErrConfig = errors.New("invalid provider configuration")
+
+	errProbeMissing = errors.New("provider archive not found")
 )
 
 // HTTPStatusError reports a non-2xx HTTP status code from an upstream provider.
@@ -58,12 +59,26 @@ func (e *HTTPStatusError) Unwrap() error {
 	return ErrDownload
 }
 
+// Policy controls retries, stale cache use and the TLS floor for remote sources.
+type Policy struct {
+	OnStale           func(string)
+	Retry             sourcehttp.Retry
+	MaxStaleAge       time.Duration
+	AllowTLS12Sources bool
+}
+
+type fetcherConfig struct {
+	Client    *http.Client
+	CacheDir  string
+	UserAgent string
+}
+
 // Fetcher downloads and caches external provider artifacts with HTTPS enforcement,
 // bounded redirects, size caps, and credential redaction.
 type Fetcher struct {
-	Client                *http.Client
-	CacheDir              string
-	UserAgent             string
+	fetcherConfig
+	Policy
+
 	MaxBytes              int64
 	AllowInsecureLoopback bool
 	DryRun                bool
@@ -82,10 +97,16 @@ type RequestSpec struct {
 	BearerAuth bool
 	// Check the same token's query-authenticated entry on a Bearer cache miss.
 	queryAuthFallback bool
+	probe             bool
 }
 
 // NewFetcher constructs a guarded Fetcher with safe redirect and TLS defaults.
 func NewFetcher(cacheDir, userAgent string, timeout time.Duration, dryRun, allowLoopback bool) *Fetcher {
+	return Policy{}.NewFetcher(cacheDir, userAgent, timeout, dryRun, allowLoopback)
+}
+
+// NewFetcher applies the source policy to a dedicated HTTP transport.
+func (p Policy) NewFetcher(cacheDir, userAgent string, timeout time.Duration, dryRun, allowLoopback bool) *Fetcher {
 	if timeout <= 0 {
 		timeout = defaultHTTPTimeout
 	}
@@ -93,7 +114,8 @@ func NewFetcher(cacheDir, userAgent string, timeout time.Duration, dryRun, allow
 		userAgent = "georoute (+https://github.com/ioplane/georoute)"
 	}
 	transport := &http.Transport{
-		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		Proxy:                 http.ProxyFromEnvironment,
+		TLSClientConfig:       sourcehttp.TLSConfig(p.AllowTLS12Sources),
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		IdleConnTimeout:       30 * time.Second,
@@ -110,6 +132,7 @@ func NewFetcher(cacheDir, userAgent string, timeout time.Duration, dryRun, allow
 		Client:                client,
 		CacheDir:              cacheDir,
 		UserAgent:             userAgent,
+		Policy:                p,
 		MaxBytes:              defaultMaxDownloadBytes,
 		AllowInsecureLoopback: allowLoopback,
 		DryRun:                dryRun,
@@ -120,12 +143,16 @@ func validateRedirect(req *http.Request, via []*http.Request, allowLoopback bool
 	if len(via) >= maxRedirects {
 		return fmt.Errorf("%w: exceeded %d redirects", ErrDownload, maxRedirects)
 	}
+	if len(via) > 0 && via[len(via)-1].URL.Scheme == "https" {
+		allowLoopback = false
+	}
 	if err := validateFetchURL(req.URL, allowLoopback); err != nil {
 		return err
 	}
 	// Strip Referer on every redirect so query-authenticated URLs (?token=, ?apikey=)
 	// never leak credentials to CDN or mirror hosts via RFC 9110 Referer headers.
 	req.Header.Del("Referer")
+	sourcehttp.StripValidators(req.Header)
 	if len(via) > 0 && !strings.EqualFold(via[0].URL.Host, req.URL.Host) {
 		req.Header.Del(authorizationHeader)
 	}
@@ -155,10 +182,13 @@ func validateFetchURL(u *url.URL, allowLoopback bool) error {
 // is still open. The returned path is for bookkeeping only.
 // Dry runs accept only local files and fresh cache entries.
 func (f *Fetcher) Open(ctx context.Context, spec RequestSpec) (string, func(), error) {
+	if err := ctx.Err(); err != nil {
+		return "", nil, fmt.Errorf("%w: open source: %w", ErrDownload, err)
+	}
 	if strings.TrimSpace(spec.URLOrPath) == "" {
 		return "", nil, fmt.Errorf("%w: empty source URL or path", ErrConfig)
 	}
-	if !isHTTPURL(spec.URLOrPath) {
+	if !spec.probe && !isHTTPURL(spec.URLOrPath) {
 		return f.openLocal(spec)
 	}
 
@@ -214,7 +244,7 @@ func (f *Fetcher) resolveCache(ctx context.Context, spec RequestSpec, u *url.URL
 		return "", nil, err
 	}
 	if spec.CacheKey == "" || spec.CacheTTL <= 0 {
-		return f.download(ctx, spec, cacheDir, "")
+		return f.download(ctx, spec, cacheDir, "", nil)
 	}
 	if spec.Validate == nil {
 		return "", nil, fmt.Errorf("%w: cached downloads require a parser", ErrConfig)
@@ -223,19 +253,44 @@ func (f *Fetcher) resolveCache(ctx context.Context, spec RequestSpec, u *url.URL
 	if err != nil {
 		return "", nil, err
 	}
-	path, err := readCache(ref, spec, f.effectiveMaxBytes())
+	path, prior, err := readCache(ref, spec, f.effectiveMaxBytes())
 	if err != nil {
 		return "", nil, err
 	}
-	if path == "" {
-		return f.download(ctx, spec, cacheDir, ref)
+	if path != "" {
+		return path, func() {}, nil
+	}
+	if f.DryRun && spec.probe {
+		if prior != nil {
+			// Verify the expired archive without adding its rows to the snapshot.
+			if _, err := prior.parse(ref, RequestSpec{}, f.effectiveMaxBytes()); err != nil {
+				return "", nil, err
+			}
+		}
+
+		return "", nil, fmt.Errorf("%w: %w", ErrDownload, errProbeMissing)
 	}
 
-	return path, func() {}, nil
+	return f.download(ctx, spec, cacheDir, ref, prior)
 }
 
 // ProbeHEAD checks whether an HTTPS URL returns 200 OK without downloading its body.
 func (f *Fetcher) ProbeHEAD(ctx context.Context, rawURL string) (bool, error) {
+	var exists bool
+	err := f.Retry.Do(ctx, func() error {
+		var probeErr error
+		exists, probeErr = f.probe(ctx, rawURL)
+
+		return probeErr
+	})
+	if err != nil {
+		return false, fmt.Errorf("probe provider: %w", err)
+	}
+
+	return exists, nil
+}
+
+func (f *Fetcher) probe(ctx context.Context, rawURL string) (bool, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return false, fmt.Errorf("%w: invalid probe URL", ErrConfig)
@@ -243,6 +298,7 @@ func (f *Fetcher) ProbeHEAD(ctx context.Context, rawURL string) (bool, error) {
 	if urlErr := validateFetchURL(parsed, f.AllowInsecureLoopback); urlErr != nil {
 		return false, urlErr
 	}
+	ctx, classify := sourcehttp.TraceHandshake(ctx, ErrDownload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, rawURL, nil)
 	if err != nil {
 		return false, fmt.Errorf("%w: build HEAD request", ErrDownload)
@@ -251,7 +307,7 @@ func (f *Fetcher) ProbeHEAD(ctx context.Context, rawURL string) (bool, error) {
 
 	resp, err := f.httpClient().Do(req)
 	if err != nil {
-		return false, sanitizeTransportError(err)
+		return false, fmt.Errorf("HEAD: %w", classify(err))
 	}
 	defer closeQuietly(resp.Body)
 	if resp.StatusCode == http.StatusNotFound {
@@ -261,7 +317,19 @@ func (f *Fetcher) ProbeHEAD(ctx context.Context, rawURL string) (bool, error) {
 		return true, nil
 	}
 
-	return false, &HTTPStatusError{Host: parsed.Host, StatusCode: resp.StatusCode}
+	return false, statusError(resp, parsed.Host)
+}
+
+func (f *Fetcher) requireArchive(ctx context.Context, src string) error {
+	exists, err := f.probe(ctx, src)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("%w: %w", ErrDownload, errProbeMissing)
+	}
+
+	return nil
 }
 
 func newStagingFile(cacheDir string, createTemp func(string, string) (*os.File, error)) (*os.File, error) {
@@ -278,16 +346,65 @@ func newStagingFile(cacheDir string, createTemp func(string, string) (*os.File, 
 	return tmp, nil
 }
 
+type transfer struct {
+	prior       *cacheEntry
+	validators  sourcehttp.Validators
+	notModified bool
+}
+
 func (f *Fetcher) download(
-	ctx context.Context,
-	spec RequestSpec,
-	cacheDir, publishPath string,
+	ctx context.Context, spec RequestSpec, cacheDir, ref string, prior *cacheEntry,
 ) (string, func(), error) {
 	if f.DryRun {
 		return "", nil, fmt.Errorf("%w: dry-run requires a local file or fresh cache entry", ErrDownload)
 	}
+	if prior != nil && prior.validators != (sourcehttp.Validators{}) {
+		// Do not run the adapter parser until we know which representation won.
+		if _, err := prior.parse(ref, RequestSpec{}, f.effectiveMaxBytes()); err != nil {
+			return "", nil, err
+		}
+	}
 	if err := os.MkdirAll(cacheDir, cacheDirMode); err != nil {
 		return "", nil, fmt.Errorf("%w: create cache dir: %w", ErrDownload, err)
+	}
+	var (
+		path string
+		done func()
+	)
+	state := transfer{prior: prior}
+	err := f.Retry.Do(ctx, func() error {
+		var attemptErr error
+		path, done, attemptErr = f.attempt(ctx, spec, cacheDir, ref, &state)
+
+		return attemptErr
+	})
+	if err != nil && done != nil {
+		done()
+	}
+	if ctx.Err() != nil {
+		return "", nil, fmt.Errorf("%w: download canceled: %w", ErrDownload, ctx.Err())
+	}
+	if err == nil {
+		return path, done, nil
+	}
+	if prior == nil || f.MaxStaleAge <= 0 || !sourcehttp.Transient(err) {
+		return "", nil, fmt.Errorf("download: %w", err)
+	}
+	path, fallbackErr := f.useCached(ctx, spec, ref, prior, nil)
+	if fallbackErr != nil {
+		return "", nil, errors.Join(err, fallbackErr)
+	}
+
+	return path, func() {}, nil
+}
+
+func (f *Fetcher) attempt(
+	ctx context.Context, spec RequestSpec, cacheDir, ref string, state *transfer,
+) (string, func(), error) {
+	if spec.probe {
+		if err := f.requireArchive(ctx, spec.URLOrPath); err != nil {
+			return "", nil, err
+		}
 	}
 	tmp, err := newStagingFile(cacheDir, os.CreateTemp)
 	if err != nil {
@@ -299,13 +416,25 @@ func (f *Fetcher) download(
 		return errors.Join(fsio.RemoveTemp(os.Remove, tmpName), fsio.RemoveTemp(os.Remove, stage))
 	}
 	digest := sha256.New()
-	if err = f.streamIntoFile(ctx, spec, io.MultiWriter(tmp, digest)); err != nil {
-		return "", nil, errors.Join(err, tmp.Close(), cleanup())
+	err = f.streamIntoFile(ctx, spec, io.MultiWriter(tmp, digest), state)
+	if err != nil || state.notModified {
+		if cleanErr := errors.Join(tmp.Close(), cleanup()); cleanErr != nil {
+			return "", nil, fmt.Errorf("%w: discard download: %w", ErrDownload, cleanErr)
+		}
+		if err != nil {
+			return "", nil, err
+		}
+		path, cacheErr := f.useCached(ctx, spec, ref, state.prior, &state.validators)
+		if cacheErr != nil {
+			return "", nil, cacheErr
+		}
+
+		return path, func() {}, nil
 	}
 	if err = spec.finishDownload(tmp); err != nil {
 		return "", nil, errors.Join(err, cleanup())
 	}
-	if publishPath == "" {
+	if ref == "" {
 		return tmpName, func() {
 			removeQuietly(tmpName)
 			removeQuietly(stage)
@@ -314,7 +443,7 @@ func (f *Fetcher) download(
 	if err = ctx.Err(); err != nil {
 		return "", nil, errors.Join(fmt.Errorf("%w: publish canceled: %w", ErrDownload, err), cleanup())
 	}
-	path, done, err := publishCache(ctx, tmpName, publishPath, digest.Sum(nil))
+	path, done, err := publishCache(ctx, tmpName, ref, digest.Sum(nil), state.validators)
 	if err = errors.Join(err, cleanup()); err != nil {
 		return "", nil, err
 	}
@@ -348,16 +477,62 @@ func syncAndClose(tmp *os.File) error {
 	return nil
 }
 
-func (f *Fetcher) streamIntoFile(ctx context.Context, spec RequestSpec, dst io.Writer) error {
+func (f *Fetcher) streamIntoFile(
+	ctx context.Context, spec RequestSpec, dst io.Writer, state *transfer,
+) error {
+	ctx, classify := sourcehttp.TraceHandshake(ctx, ErrDownload)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spec.URLOrPath, nil)
 	if err != nil {
 		return fmt.Errorf("%w: create HTTP request", ErrDownload)
 	}
-	parsed := req.URL
 	req.Header.Set("User-Agent", f.UserAgent)
 	for k, v := range spec.Headers {
 		req.Header.Set(k, v)
 	}
+	if err = spec.authorize(req); err != nil {
+		return err
+	}
+	var validators sourcehttp.Validators
+	if state.prior != nil {
+		validators = state.prior.validators
+	}
+	validators.Apply(req.Header)
+
+	resp, err := f.httpClient().Do(req)
+	if err != nil {
+		return fmt.Errorf("GET: %w", classify(err))
+	}
+	defer closeQuietly(resp.Body)
+
+	if err = f.consumeResponse(resp, dst, state, validators, req.URL); err != nil {
+		return err
+	}
+
+	return spec.filterETag(&state.validators)
+}
+
+func (spec RequestSpec) filterETag(v *sourcehttp.Validators) error {
+	for _, header := range spec.Headers {
+		for field := range strings.FieldsSeq(header) {
+			v.DropReflectedETag(field)
+		}
+	}
+	if spec.Token == nil || v.ETag == "" {
+		return nil
+	}
+	err := spec.Token.WithSecret(func(secret string) error {
+		v.DropReflectedETag(secret)
+
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("%w: unavailable cache credential", ErrConfig)
+	}
+
+	return nil
+}
+
+func (spec RequestSpec) authorize(req *http.Request) error {
 	if spec.BearerAuth && spec.Token != nil {
 		authErr := spec.Token.WithSecret(func(secret string) error {
 			req.Header.Set(authorizationHeader, "Bearer "+secret)
@@ -369,28 +544,51 @@ func (f *Fetcher) streamIntoFile(ctx context.Context, spec RequestSpec, dst io.W
 		}
 	}
 
-	resp, err := f.httpClient().Do(req)
-	if err != nil {
-		return sanitizeTransportError(err)
+	return nil
+}
+
+func (f *Fetcher) consumeResponse(
+	resp *http.Response, dst io.Writer, state *transfer, validators sourcehttp.Validators, original *url.URL,
+) error {
+	switch resp.StatusCode {
+	case http.StatusNotModified:
+		if !validators.Matches(resp) {
+			return fmt.Errorf("%w: unmatched HTTP 304", ErrDownload)
+		}
+		state.notModified = true
+		state.validators = validators
+	case http.StatusOK:
+		if resp.ContentLength > f.effectiveMaxBytes() {
+			return fmt.Errorf("%w: declared body exceeds download limit", ErrDownload)
+		}
+		state.validators = sourcehttp.Validators{}
+	default:
+		return statusError(resp, original.Host)
 	}
-	defer closeQuietly(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		discardLimited(resp.Body)
-
-		return &HTTPStatusError{Host: parsed.Host, StatusCode: resp.StatusCode}
+	if err := state.validators.UpdateForRequest(resp, original); err != nil {
+		return fmt.Errorf("%w: %w", ErrFormat, err)
+	}
+	if state.notModified {
+		return nil
 	}
 
+	return f.copyBody(resp.Body, dst, original.Host)
+}
+
+func (f *Fetcher) copyBody(body io.Reader, dst io.Writer, host string) error {
 	maxB := f.effectiveMaxBytes()
-	written, err := io.Copy(dst, io.LimitReader(resp.Body, maxB+1))
+	written, err := io.Copy(dst, io.LimitReader(body, maxB+1))
+	if written > maxB {
+		return fmt.Errorf("%w: response from %s exceeds %d bytes", ErrDownload, host, maxB)
+	}
 	if err != nil {
+		if _, ok := errors.AsType[*os.PathError](err); ok {
+			return fmt.Errorf("%w: write staging file: %w", ErrDownload, err)
+		}
 		return sanitizeTransportError(err)
 	}
 	if written == 0 {
-		return fmt.Errorf("%w: empty body from %s", ErrFormat, parsed.Host)
-	}
-	if written > maxB {
-		return fmt.Errorf("%w: response from %s exceeds %d bytes", ErrDownload, parsed.Host, maxB)
+		return fmt.Errorf("%w: empty body from %s", ErrFormat, host)
 	}
 
 	return nil
@@ -401,7 +599,7 @@ func (f *Fetcher) httpClient() *http.Client {
 		return f.Client
 	}
 
-	return http.DefaultClient
+	return f.Policy.NewFetcher("", "", 0, f.DryRun, f.AllowInsecureLoopback).Client
 }
 
 func (f *Fetcher) effectiveMaxBytes() int64 {
@@ -412,16 +610,14 @@ func (f *Fetcher) effectiveMaxBytes() int64 {
 	return defaultMaxDownloadBytes
 }
 
+func statusError(resp *http.Response, host string) error {
+	cause := &HTTPStatusError{Host: host, StatusCode: resp.StatusCode}
+
+	return fmt.Errorf("provider response: %w", sourcehttp.Status(resp, cause))
+}
+
 func sanitizeTransportError(err error) error {
-	// Transport errors can include the full request or redirect URL.
-	switch {
-	case errors.Is(err, context.Canceled):
-		return fmt.Errorf("%w: %w", ErrDownload, context.Canceled)
-	case errors.Is(err, context.DeadlineExceeded):
-		return fmt.Errorf("%w: %w", ErrDownload, context.DeadlineExceeded)
-	default:
-		return fmt.Errorf("%w: HTTP transfer failed", ErrDownload)
-	}
+	return fmt.Errorf("transfer: %w", sourcehttp.Transport(err, ErrDownload))
 }
 
 // Return only trusted classifications. API responses can reflect any Bearer or query value.
@@ -441,6 +637,13 @@ func sanitizeAPIError(err error) error {
 		return sanitizeTransportError(err)
 	}
 }
+
+// Keep only the sanitized message so unwrapping cannot expose the original secret.
+type redactedError struct {
+	message string
+}
+
+func (e *redactedError) Error() string { return e.message }
 
 func redactProviderError(err error, tok *ipintel.Token) error {
 	if err == nil || tok == nil {
@@ -470,7 +673,7 @@ func redactProviderError(err error, tok *ipintel.Token) error {
 	case errors.Is(err, ErrDownload):
 		return fmt.Errorf("%w: %s", ErrDownload, redacted)
 	default:
-		return errors.New(redacted) //nolint:err113 // Redacted wrapper breaks secret-bearing inner string chain.
+		return &redactedError{message: redacted}
 	}
 }
 
@@ -587,34 +790,12 @@ func openAt(parent *os.File, name string, flags int) (*os.File, error) {
 }
 
 func openDirectory(path string) (*os.File, error) {
-	const flags = unix.O_RDONLY | unix.O_DIRECTORY | unix.O_NOFOLLOW | unix.O_CLOEXEC
-	base := "."
-	if filepath.IsAbs(path) {
-		base = "/"
-	}
-	dir, err := os.OpenFile(base, flags, 0)
+	dir, err := fsio.OpenDirectoryNoFollow(path, false)
 	if err != nil {
-		return nil, fmt.Errorf("%w: open source root: %w", ErrDownload, err)
-	}
-	for part := range strings.SplitSeq(path, "/") {
-		if part == "" || part == "." {
-			continue
-		}
-		child, openErr := openAt(dir, part, flags)
-		closeQuietly(dir)
-		if openErr != nil {
-			return nil, openErr
-		}
-		dir = child
+		return nil, fmt.Errorf("%w: open source directory: %w", ErrDownload, err)
 	}
 
 	return dir, nil
-}
-
-func discardLimited(r io.Reader) {
-	if _, err := io.Copy(io.Discard, io.LimitReader(r, errBodySnippetLimit)); err != nil {
-		return // fail-silent-ok: best-effort body drain after non-200 HTTP response
-	}
 }
 
 func closeQuietly(c io.Closer) {

@@ -50,10 +50,12 @@ var (
 
 // Config holds --bgptools-* runtime parameters.
 type Config struct {
+	transport   http.RoundTripper
 	ASNs        string
 	UserAgent   string
 	CacheDir    string
 	OutputPath  string
+	Policy      providers.Policy
 	HTTPTimeout time.Duration
 	CacheTTL    time.Duration
 	Merge       bool
@@ -334,19 +336,15 @@ func cachedFetch(ctx context.Context, cfg Config, name string, ttl time.Duration
 	if cfg.CacheTTL > 0 {
 		ttl = cfg.CacheTTL
 	}
-	client := &http.Client{
-		Timeout: cfg.HTTPTimeout,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+	fetcher := cfg.Policy.NewFetcher(cfg.CacheDir, cfg.UserAgent, cfg.HTTPTimeout, cfg.DryRun, false)
+	if cfg.transport != nil {
+		fetcher.Client.Transport = cfg.transport
 	}
-	fetcher := providers.Fetcher{
-		Client:    client,
-		CacheDir:  cfg.CacheDir,
-		UserAgent: cfg.UserAgent,
-		MaxBytes:  maxTable,
-		DryRun:    cfg.DryRun,
+	fetcher.Client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
 	}
+	defer fetcher.Client.CloseIdleConnections()
+	fetcher.MaxBytes = maxTable
 	if name == "asns.csv" {
 		fetcher.MaxBytes = maxASNs
 	}

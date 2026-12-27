@@ -33,6 +33,7 @@ type Metrics struct {
 	frrReloadsTotal      *prometheus.CounterVec
 	skippedOverlapTotal  *prometheus.CounterVec
 	degradedSourcesTotal *prometheus.CounterVec
+	providerCacheStale   *prometheus.CounterVec
 
 	prefixesCount   *prometheus.GaugeVec
 	lastSuccessUnix *prometheus.GaugeVec
@@ -74,6 +75,10 @@ func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 			Name: metricDegradedSrcTotal,
 			Help: "Optional enrichment degradations tolerated without aborting the run.",
 		}, []string{metricLabelCountry, metricLabelSource, metricLabelReason}),
+		providerCacheStale: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "georoute_provider_cache_stale_total",
+			Help: "Verified stale snapshots served after transient source failures.",
+		}, []string{"provider"}),
 		prefixesCount: prometheus.NewGaugeVec(prometheus.GaugeOpts{
 			Name: "georoute_prefixes",
 			Help: "Number of prefixes in the last aggregated set by family and source.",
@@ -91,7 +96,7 @@ func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 
 	for _, c := range []prometheus.Collector{
 		m.runsTotal, m.fetchesTotal, m.nftAppliesTotal, m.frrReloadsTotal,
-		m.skippedOverlapTotal, m.degradedSourcesTotal,
+		m.skippedOverlapTotal, m.degradedSourcesTotal, m.providerCacheStale,
 		m.prefixesCount, m.lastSuccessUnix, m.cacheAge,
 		m.runDuration, m.fetchDuration, m.nftApplyDuration, m.frrReloadDuration,
 	} {
@@ -171,4 +176,25 @@ func (m *Metrics) SetLastSuccess(t time.Time) {
 // SetCacheAge records the current cache file age in seconds.
 func (m *Metrics) SetCacheAge(age time.Duration) {
 	m.cacheAge.WithLabelValues(m.country).Set(age.Seconds())
+}
+
+// IncProviderCacheStale groups adapter keys under a fixed set of provider names.
+// Single-run commands can use this callback without a metrics registry.
+func (m *Metrics) IncProviderCacheStale(key string) {
+	if m == nil {
+		return
+	}
+	switch key {
+	case "dbip-asn", "dbip-country":
+		key = "dbip"
+	case "iplocate-asn", "iplocate-country":
+		key = "iplocate"
+	case "ip2proxy":
+		key = "ip2location"
+	case "ripe", "rir", "ipinfo", "ip2location", "dbip", "iplocate", "geofeed", "mrt", "bgptools",
+		"rpki-vrps", "asn-catalog", "blocklist":
+	default:
+		key = "other"
+	}
+	m.providerCacheStale.WithLabelValues(key).Inc()
 }

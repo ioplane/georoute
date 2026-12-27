@@ -17,6 +17,7 @@ import (
 
 	"github.com/ioplane/georoute/internal/ipintel"
 	"github.com/ioplane/georoute/internal/provenance"
+	"github.com/ioplane/georoute/internal/sourcehttp"
 )
 
 const (
@@ -253,10 +254,32 @@ func doIPInfoJSONRequest(
 	payload []byte,
 	tok *ipintel.Token,
 ) ([]byte, error) {
+	var body []byte
+	err := fetcher.Retry.Do(ctx, func() error {
+		var requestErr error
+		body, requestErr = requestIPInfoJSON(ctx, fetcher, method, endpoint, payload, tok)
+
+		return requestErr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("request ipinfo: %w", err)
+	}
+
+	return body, nil
+}
+
+func requestIPInfoJSON(
+	ctx context.Context,
+	fetcher *Fetcher,
+	method, endpoint string,
+	payload []byte,
+	tok *ipintel.Token,
+) ([]byte, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		bodyReader = bytes.NewReader(payload)
 	}
+	ctx, classify := sourcehttp.TraceHandshake(ctx, ErrDownload)
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
 	if err != nil {
 		return nil, fmt.Errorf("%w: build ipinfo API request", ErrDownload)
@@ -277,24 +300,25 @@ func doIPInfoJSONRequest(
 
 	resp, err := fetcher.httpClient().Do(req)
 	if err != nil {
-		return nil, sanitizeTransportError(err)
+		return nil, fmt.Errorf("ipinfo API: %w", classify(err))
 	}
 	defer closeQuietly(resp.Body)
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		discardLimited(resp.Body)
-
-		return nil, &HTTPStatusError{Host: req.URL.Host, StatusCode: resp.StatusCode}
+		return nil, statusError(resp, req.URL.Host)
+	}
+	if resp.ContentLength > ipinfoMaxAPIBodyBytes {
+		return nil, fmt.Errorf("%w: declared ipinfo API response exceeds %d bytes", ErrDownload, ipinfoMaxAPIBodyBytes)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, ipinfoMaxAPIBodyBytes+1))
+	if len(raw) > ipinfoMaxAPIBodyBytes {
+		return nil, fmt.Errorf("%w: ipinfo API response exceeds %d bytes", ErrDownload, ipinfoMaxAPIBodyBytes)
+	}
 	if err != nil {
 		return nil, sanitizeTransportError(err)
 	}
 	if len(raw) == 0 {
 		return nil, fmt.Errorf("%w: empty ipinfo API response", ErrFormat)
-	}
-	if len(raw) > ipinfoMaxAPIBodyBytes {
-		return nil, fmt.Errorf("%w: ipinfo API response exceeds %d bytes", ErrDownload, ipinfoMaxAPIBodyBytes)
 	}
 
 	return raw, nil

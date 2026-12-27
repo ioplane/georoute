@@ -3,19 +3,23 @@
 package ripe
 
 import (
+	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -24,12 +28,12 @@ import (
 
 	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/fsio"
+	"github.com/ioplane/georoute/internal/sourcehttp"
 )
 
 const (
 	// MaxBodyBytes caps RIPE Stat HTTP responses and decompressed caches at 32 MiB.
 	MaxBodyBytes    = 32 << 20
-	limitErrorBody  = 4096
 	maxRedirects    = 5
 	schemeHTTPS     = "https"
 	feedURLTemplate = "https://stat.ripe.net/data/country-resource-list/data.json" +
@@ -111,14 +115,19 @@ func FeedURL(country string) string {
 
 // FetchOpts configures live RIPE Stat retrieval with optional gzip cache fallback.
 type FetchOpts struct {
-	URL            string
-	CachePath      string
-	UserAgent      string
-	CacheMaxAge    time.Duration
-	RetryBaseDelay time.Duration
-	HTTPTimeout    time.Duration
-	RetryAttempts  int
-	ReadOnly       bool
+	RootCAs           *x509.CertPool
+	OnStale           func(string)
+	Now               func() time.Time
+	Sleep             func(context.Context, time.Duration) error
+	URL               string
+	CachePath         string
+	UserAgent         string
+	CacheMaxAge       time.Duration
+	RetryBaseDelay    time.Duration
+	HTTPTimeout       time.Duration
+	RetryAttempts     int
+	ReadOnly          bool
+	AllowTLS12Sources bool
 }
 
 func validRequestHost(u *url.URL) bool {
@@ -157,20 +166,14 @@ func requestIdentity(src string) (string, error) {
 		return "", fmt.Errorf("%w: invalid request userinfo", ErrHTTP)
 	}
 	u, err := url.Parse(src)
-	if err != nil || (u.Scheme != schemeHTTPS && u.Scheme != "http") ||
-		strings.ContainsAny(src, " #") || !validRequestHost(u) {
-		return "", fmt.Errorf("%w: invalid request URL", ErrHTTP)
+	if err != nil || u.Scheme != schemeHTTPS || strings.ContainsAny(src, " #") || !validRequestHost(u) {
+		return "", fmt.Errorf("%w: invalid HTTPS request URL", ErrHTTP)
 	}
 	query, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
 		return "", fmt.Errorf("%w: invalid request query", ErrHTTP)
 	}
-	u.Host = strings.ToLower(u.Host)
-	if u.Scheme == schemeHTTPS {
-		u.Host = strings.TrimSuffix(u.Host, ":443")
-	} else {
-		u.Host = strings.TrimSuffix(u.Host, ":80")
-	}
+	u.Host = strings.TrimSuffix(strings.ToLower(u.Host), ":443")
 	if u.Path == "" {
 		u.Path = "/"
 	}
@@ -181,141 +184,192 @@ func requestIdentity(src string) (string, error) {
 	return fsio.HashSHA256Hex(u.String()), nil
 }
 
-// FetchWithCache executes FetchWithRetry and falls back to CachePath on
-// transient failures (network errors, 5xx, 408, 429).
+// FetchWithCache always contacts RIPE. Only classified transient failures
+// may use a verified snapshot of this request.
 func FetchWithCache(ctx context.Context, opts FetchOpts) (*Response, Source, time.Duration, error) {
 	identity, err := requestIdentity(opts.URL)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	resp, err := FetchWithRetry(ctx, opts.URL, opts.UserAgent, opts.RetryAttempts, opts.RetryBaseDelay, opts.HTTPTimeout)
-	if err == nil && opts.CachePath != "" && !opts.ReadOnly {
-		if writeErr := writeCached(opts.CachePath, resp, identity); writeErr != nil {
-			return nil, 0, 0, fmt.Errorf("write RIPE cache: %w", writeErr)
+	if err = ctx.Err(); err != nil {
+		return nil, 0, 0, fmt.Errorf("fetch RIPE: %w", err)
+	}
+	var (
+		prior generation
+		cache cacheFile
+	)
+	if opts.CachePath != "" {
+		cache, err = openCache(opts.CachePath, false)
+		if err != nil && !errors.Is(err, ErrCacheMissing) {
+			return nil, 0, 0, err
+		}
+		if cache.dir != nil {
+			defer fsio.CloseQuietly(cache.dir)
+		}
+		cached, _, cacheErr := cache.read(math.MaxInt64, identity)
+		if cacheErr == nil { // fail-silent-ok: an unusable cache forces an unconditional request
+			prior = cached.generation()
 		}
 	}
-	if err == nil {
-		return resp, SourceFresh, 0, nil
+	live, err := opts.fetch(ctx, prior.validators)
+	if err != nil {
+		return opts.fallback(ctx, cache, identity, err)
+	}
+	if opts.CachePath != "" && (!opts.ReadOnly || live.notModified) {
+		if err := opts.commitResponse(ctx, cache, identity, prior, live); err != nil {
+			return nil, 0, 0, fmt.Errorf("write RIPE cache: %w", err)
+		}
 	}
 
-	if IsPermanentClientError(err) || opts.CachePath == "" {
-		return nil, 0, 0, err
-	}
-
-	cached, age, cacheErr := readCached(opts.CachePath, opts.CacheMaxAge, identity)
-	if cacheErr != nil {
-		return nil, 0, 0, fmt.Errorf("fetch failed and cache unusable: fetch=%w cache=%w", err, cacheErr)
-	}
-	slog.Warn("falling back to cached RIPE feed",
-		slog.Duration("age", age),
-		slog.String("fetch_err", err.Error()))
-
-	return cached, SourceCache, age, nil
+	return &live.Response, SourceFresh, 0, nil
 }
 
-// FetchWithRetry attempts Fetch up to attempts times with linear backoff,
-// aborting immediately on permanent 4xx client errors.
+func (opts FetchOpts) fallback(
+	ctx context.Context, cache cacheFile, identity string, cause error,
+) (*Response, Source, time.Duration, error) {
+	if ctx.Err() != nil || !sourcehttp.Transient(cause) || opts.CachePath == "" || opts.CacheMaxAge <= 0 {
+		return nil, 0, 0, cause
+	}
+	cached, age, err := cache.read(opts.CacheMaxAge, identity)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("fetch failed and cache unusable: fetch=%w cache=%w", cause, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, 0, 0, fmt.Errorf("RIPE fallback: %w", err)
+	}
+	slog.WarnContext(ctx, "falling back to cached RIPE feed", slog.Duration("age", age))
+	if opts.OnStale != nil {
+		opts.OnStale("ripe")
+	}
+
+	return &cached.Response, SourceCache, age, nil
+}
+
+// FetchWithRetry retries transient failures within the parent deadline.
 func FetchWithRetry(
 	ctx context.Context,
 	src, userAgent string,
 	attempts int,
 	baseDelay, httpTimeout time.Duration,
 ) (*Response, error) {
-	if attempts <= 0 {
-		attempts = 1
-	}
-	var lastErr error
-	for attempt := 1; attempt <= attempts; attempt++ {
-		if attempt > 1 {
-			backoff := time.Duration(attempt-1) * baseDelay
-			slog.Info("fetch retry",
-				slog.Int("attempt", attempt),
-				slog.Int("max", attempts),
-				slog.Duration("backoff", backoff),
-				slog.String("last_err", lastErr.Error()))
-			timer := time.NewTimer(backoff)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
+	resp, _, _, err := FetchWithCache(ctx, FetchOpts{
+		URL: src, UserAgent: userAgent, RetryAttempts: attempts, RetryBaseDelay: baseDelay, HTTPTimeout: httpTimeout,
+	})
 
-				return nil, fmt.Errorf("retry wait: %w", ctx.Err())
-			case <-timer.C:
-			}
-		}
-		resp, err := Fetch(ctx, src, userAgent, httpTimeout)
-		if err == nil {
-			return resp, nil
-		}
-		lastErr = err
-		if IsPermanentClientError(err) {
-			return nil, err
-		}
-	}
-
-	return nil, fmt.Errorf("retries exhausted: %w", lastErr)
+	return resp, err
 }
 
-// Fetch executes one bounded HTTPS GET against url and validates the RIPE payload.
+// Fetch executes one bounded GET and validates the RIPE payload.
 func Fetch(ctx context.Context, src, userAgent string, timeout time.Duration) (*Response, error) {
-	if hasExtraUserinfoDelimiter(src) {
-		return nil, fmt.Errorf("%w: invalid request userinfo", ErrHTTP)
-	}
-	if userAgent == "" {
-		userAgent = "georoute (+https://github.com/ioplane/georoute)"
-	}
-	client := &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxRedirects {
-				return fmt.Errorf("%w: exceeded %d redirects", ErrHTTP, maxRedirects)
-			}
-			if len(via) > 0 && via[0].URL.Scheme == schemeHTTPS && req.URL.Scheme != schemeHTTPS {
-				return fmt.Errorf("%w: refused HTTPS to %s downgrade redirect", ErrHTTP, req.URL.Scheme)
-			}
+	return FetchWithRetry(ctx, src, userAgent, 1, 0, timeout)
+}
 
-			req.Header.Del("Referer")
+func (opts FetchOpts) fetch(ctx context.Context, validators sourcehttp.Validators) (*snapshot, error) {
+	cfg := sourcehttp.TLSConfig(opts.AllowTLS12Sources)
+	cfg.RootCAs = opts.RootCAs
+	transport := &http.Transport{
+		Proxy:               http.ProxyFromEnvironment,
+		TLSClientConfig:     cfg,
+		ForceAttemptHTTP2:   true,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+	client := &http.Client{Timeout: opts.HTTPTimeout, Transport: transport, CheckRedirect: checkRedirect}
+	defer client.CloseIdleConnections()
+	retry := sourcehttp.Retry{
+		Attempts: opts.RetryAttempts, BaseDelay: opts.RetryBaseDelay, Sleep: opts.Sleep, Now: opts.Now,
+	}
+	var live *snapshot
+	err := retry.Do(ctx, func() error {
+		var fetchErr error
+		live, fetchErr = opts.request(ctx, client, validators)
 
-			return nil
-		},
+		return fetchErr
+	})
+	if err != nil {
+		return nil, fmt.Errorf("fetch RIPE: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, src, nil)
+	return live, nil
+}
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("%w: exceeded %d redirects", ErrHTTP, maxRedirects)
+	}
+	if req.URL.Scheme != schemeHTTPS {
+		return fmt.Errorf("%w: refused HTTPS downgrade redirect", ErrHTTP)
+	}
+	req.Header.Del("Referer")
+	sourcehttp.StripValidators(req.Header)
+
+	return nil
+}
+
+func (opts FetchOpts) request(
+	ctx context.Context, client *http.Client, validators sourcehttp.Validators,
+) (*snapshot, error) {
+	ctx, classify := sourcehttp.TraceHandshake(ctx, ErrHTTP)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, opts.URL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: invalid request URL", ErrHTTP)
 	}
+	userAgent := opts.UserAgent
+	if userAgent == "" {
+		userAgent = "georoute (+https://github.com/ioplane/georoute)"
+	}
 	req.Header.Set("User-Agent", userAgent)
+	validators.Apply(req.Header)
 
-	resp, err := client.Do(req) //nolint:bodyclose // drainAndClose closes resp.Body.
+	resp, err := client.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return nil, fmt.Errorf("%w: %w", ErrHTTP, ctx.Err())
+		return nil, fmt.Errorf("RIPE request: %w", classify(err))
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			slog.WarnContext(ctx, "failed to close RIPE response body")
 		}
+	}()
 
-		return nil, fmt.Errorf("%w: request failed", ErrHTTP)
+	result := &snapshot{}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		if resp.ContentLength > MaxBodyBytes {
+			return nil, fmt.Errorf("%w: declared body exceeds %d bytes", ErrHTTP, MaxBodyBytes)
+		}
+		if err := decodeResponse(resp.Body, &result.Response); err != nil {
+			return nil, err
+		}
+	case http.StatusNotModified:
+		if !validators.Matches(resp) {
+			return nil, fmt.Errorf("%w: unmatched HTTP 304", ErrHTTP)
+		}
+		result.Validators = validators
+		result.notModified = true
+	default:
+		cause := &HTTPStatusError{Status: resp.StatusCode}
+
+		return nil, fmt.Errorf("RIPE response: %w", sourcehttp.Status(resp, cause))
 	}
-	defer drainAndClose(resp.Body)
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, &HTTPStatusError{Status: resp.StatusCode}
+	if err := result.Validators.UpdateForRequest(resp, req.URL); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrHTTP, err)
 	}
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, MaxBodyBytes+1))
+	return result, nil
+}
+
+func decodeResponse(body io.Reader, parsed *Response) error {
+	raw, err := io.ReadAll(io.LimitReader(body, MaxBodyBytes+1))
+	if len(raw) > MaxBodyBytes {
+		return fmt.Errorf("%w: response exceeds %d bytes", ErrHTTP, MaxBodyBytes)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("%w: read response", ErrHTTP)
+		return fmt.Errorf("read RIPE: %w", sourcehttp.Transport(err, ErrHTTP))
 	}
-	if int64(len(raw)) > MaxBodyBytes {
-		return nil, fmt.Errorf("%w: response exceeds %d bytes", ErrHTTP, MaxBodyBytes)
-	}
-
-	var parsed Response
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return nil, fmt.Errorf("%w: malformed JSON response", ErrHTTP)
-	}
-	if err := ValidateResponse(&parsed); err != nil {
-		return nil, err
+	if err := json.Unmarshal(raw, parsed); err != nil {
+		return fmt.Errorf("%w: malformed JSON response", ErrHTTP)
 	}
 
-	return &parsed, nil
+	return ValidateResponse(parsed)
 }
 
 // ValidateResponse ensures status=="ok", non-empty resources, and valid CIDRs/ranges.
@@ -407,36 +461,153 @@ func validCachePath(path string) bool {
 	return err == nil && u.Scheme == "" && u.Host == "" && !strings.ContainsAny(path, "?#")
 }
 
-// WriteCached validates and atomically writes resp to a gzipped JSON file at path.
-func WriteCached(path string, resp *Response) error {
-	return writeCached(path, resp, "")
+type cacheMetadata struct {
+	Updated    time.Time             `json:"updated"`
+	Validators sourcehttp.Validators `json:"validators"`
 }
 
-func writeCached(path string, resp *Response, identity string) error {
+// Validators are inside the CRC-protected JSON, never in a sidecar.
+type snapshot struct {
+	cacheMetadata
+	Response
+
+	digest      [sha256.Size]byte
+	notModified bool
+}
+
+type generation struct {
+	validators sourcehttp.Validators
+	digest     [sha256.Size]byte
+}
+
+func (s *snapshot) generation() generation {
+	return generation{validators: s.Validators, digest: s.digest}
+}
+
+type cacheFile struct {
+	dir  *os.File
+	name string
+}
+
+func openCache(path string, create bool) (cacheFile, error) {
+	if !validCachePath(path) {
+		return cacheFile{}, fmt.Errorf("%w: invalid cache path", ErrCacheCorrupt)
+	}
+	dir, base, err := fsio.SplitParent(path)
+	if err != nil {
+		return cacheFile{}, fmt.Errorf("%w: %w", ErrCacheCorrupt, err)
+	}
+	parent, err := fsio.OpenDirectoryNoFollow(dir, create)
+	if errors.Is(err, fs.ErrNotExist) {
+		return cacheFile{}, fmt.Errorf("%w: %w", ErrCacheMissing, err)
+	}
+	if err != nil {
+		return cacheFile{}, fmt.Errorf("%w: open cache directory: %w", ErrCacheCorrupt, err)
+	}
+
+	return cacheFile{dir: parent, name: base}, nil
+}
+
+func (opts FetchOpts) commitResponse(
+	ctx context.Context, cache cacheFile, identity string, prior generation, live *snapshot,
+) error {
+	// Create a missing parent only after a successful, unconditional fetch.
+	if cache.dir == nil {
+		if opts.ReadOnly || live.notModified {
+			return ErrCacheMissing
+		}
+		var err error
+		cache, err = openCache(opts.CachePath, true)
+		if err != nil {
+			return err
+		}
+		defer fsio.CloseQuietly(cache.dir)
+	}
+	if !opts.ReadOnly {
+		if err := fsio.LockWait(ctx, cache.dir); err != nil {
+			return fmt.Errorf("lock cache directory: %w", err)
+		}
+	}
+	if live.notModified {
+		current, _, err := cache.read(math.MaxInt64, identity)
+		if err != nil {
+			return err
+		}
+		if current.digest != prior.digest {
+			return fmt.Errorf("%w: RIPE generation changed", ErrCacheCorrupt)
+		}
+		live.Response = current.Response
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("RIPE revalidation: %w", err)
+	}
+	if opts.ReadOnly {
+		return nil
+	}
+
+	return cache.write(ctx, live, identity)
+}
+
+// WriteCached validates and atomically writes resp to a gzipped JSON file at path.
+func WriteCached(path string, resp *Response) error {
 	if !validCachePath(path) {
 		return fmt.Errorf("%w: invalid cache path", ErrCacheCorrupt)
 	}
 	if err := ValidateResponse(resp); err != nil {
 		return fmt.Errorf("refuse caching invalid RIPE payload: %w", err)
 	}
+	opts := FetchOpts{CachePath: path}
 
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, fsio.DefaultDirMode); err != nil {
-		return fmt.Errorf("mkdir cache dir %s: %w", dir, err)
+	return opts.commitResponse(context.Background(), cacheFile{}, "", generation{}, &snapshot{Response: *resp})
+}
+
+func (c cacheFile) checkDestination() error {
+	var stat unix.Stat_t
+	err := unix.Fstatat(int(c.dir.Fd()), c.name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return fmt.Errorf("inspect cache destination: %w", err)
+	}
+	if err == nil && stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("%w: expected regular cache destination", ErrCacheCorrupt)
 	}
 
-	tmp, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	return nil
+}
+
+func (c cacheFile) write(ctx context.Context, data *snapshot, identity string) error {
+	data.Updated = time.Now().UTC()
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return fmt.Errorf("encode RIPE cache: %w", err)
+	}
+	if len(raw) > MaxBodyBytes {
+		return fmt.Errorf("%w: encoded snapshot exceeds %d bytes", ErrCacheCorrupt, MaxBodyBytes)
+	}
+	if err = c.checkDestination(); err != nil {
+		return err
+	}
+	dir := int(c.dir.Fd())
+	tmpName := ".ripe-" + rand.Text()
+	const flags = unix.O_WRONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_CLOEXEC
+	fd, err := unix.Openat(dir, tmpName, flags, uint32(fsio.SecretFileMode))
 	if err != nil {
 		return fmt.Errorf("create temp cache: %w", err)
 	}
-	tmpName := tmp.Name()
+	tmp := os.NewFile(uintptr(fd), tmpName)
+	remove := func(name string) error {
+		if unlinkErr := unix.Unlinkat(dir, name, 0); unlinkErr != nil {
+			return fmt.Errorf("unlink cache temp: %w", unlinkErr)
+		}
+
+		return nil
+	}
 	cleanup := func(cause error) error {
-		return errors.Join(cause, tmp.Close(), fsio.RemoveTemp(os.Remove, tmpName))
+		return errors.Join(cause, tmp.Close(), fsio.RemoveTemp(remove, tmpName))
 	}
 
 	gz := gzip.NewWriter(tmp)
 	gz.Comment = identity
-	if err := json.NewEncoder(gz).Encode(resp); err != nil {
+	if _, err := gz.Write(raw); err != nil {
 		return cleanup(fmt.Errorf("encode cache: %w", err))
 	}
 	if err := gz.Close(); err != nil {
@@ -449,10 +620,13 @@ func writeCached(path string, resp *Response, identity string) error {
 		return cleanup(fmt.Errorf("sync cache: %w", err))
 	}
 	if err := tmp.Close(); err != nil {
-		return errors.Join(fmt.Errorf("close cache: %w", err), fsio.RemoveTemp(os.Remove, tmpName))
+		return errors.Join(fmt.Errorf("close cache: %w", err), fsio.RemoveTemp(remove, tmpName))
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		return errors.Join(fmt.Errorf("rename cache: %w", err), fsio.RemoveTemp(os.Remove, tmpName))
+	if err := ctx.Err(); err != nil {
+		return errors.Join(fmt.Errorf("publish cache: %w", err), fsio.RemoveTemp(remove, tmpName))
+	}
+	if err := unix.Renameat(dir, tmpName, dir, c.name); err != nil {
+		return errors.Join(fmt.Errorf("rename cache: %w", err), fsio.RemoveTemp(remove, tmpName))
 	}
 
 	return nil
@@ -460,14 +634,31 @@ func writeCached(path string, resp *Response, identity string) error {
 
 // ReadCached loads, decompresses, CRC-verifies, and validates a cached RIPE response.
 func ReadCached(path string, maxAge time.Duration) (*Response, time.Duration, error) {
-	return readCached(path, maxAge, "")
+	data, age, err := readCached(path, maxAge)
+	if err != nil {
+		return nil, age, err
+	}
+
+	return &data.Response, age, nil
 }
 
-func readCached(path string, maxAge time.Duration, identity string) (*Response, time.Duration, error) {
-	if !validCachePath(path) {
-		return nil, 0, fmt.Errorf("%w: invalid cache path", ErrCacheCorrupt)
+func readCached(path string, maxAge time.Duration) (*snapshot, time.Duration, error) {
+	cache, err := openCache(path, false)
+	if err != nil {
+		return nil, 0, err
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW, 0)
+	defer fsio.CloseQuietly(cache.dir)
+
+	return cache.read(maxAge, "")
+}
+
+func (c cacheFile) read(maxAge time.Duration, identity string) (*snapshot, time.Duration, error) {
+	if c.dir == nil {
+		return nil, 0, ErrCacheMissing
+	}
+	path := c.name
+	const flags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK | unix.O_CLOEXEC
+	fd, err := unix.Openat(int(c.dir.Fd()), path, flags, 0)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, 0, fmt.Errorf("%w: %s", ErrCacheMissing, path)
@@ -475,6 +666,7 @@ func readCached(path string, maxAge time.Duration, identity string) (*Response, 
 
 		return nil, 0, fmt.Errorf("open cache %s: %w", path, err)
 	}
+	f := os.NewFile(uintptr(fd), path)
 	defer fsio.CloseQuietly(f)
 
 	info, err := f.Stat()
@@ -494,25 +686,53 @@ func readCached(path string, maxAge time.Duration, identity string) (*Response, 
 
 	raw, err := readBoundedGzip(f, path, identity)
 	if err != nil {
+		return nil, age, fmt.Errorf("%w: %w", ErrCacheCorrupt, err)
+	}
+
+	resp, err := decodeCached(raw)
+	if err != nil {
 		return nil, age, err
 	}
+	modified := info.ModTime()
+	if !resp.Updated.IsZero() && resp.Updated.Before(modified) {
+		modified = resp.Updated
+	}
+	age = time.Since(modified)
+	if age < 0 || age > maxAge {
+		return nil, age, ErrCacheStale
+	}
 
-	var resp Response
+	return resp, age, nil
+}
+
+func decodeCached(raw []byte) (*snapshot, error) {
+	var resp snapshot
 	if err := json.Unmarshal(raw, &resp); err != nil {
-		return nil, age, fmt.Errorf("decode cache %s: %w", path, err)
+		return nil, fmt.Errorf("%w: decode cache: %w", ErrCacheCorrupt, err)
 	}
-	if err := ValidateResponse(&resp); err != nil {
-		return nil, age, fmt.Errorf("%w: %s: %w", ErrCacheCorrupt, path, err)
+	if resp.Updated.After(time.Now()) {
+		return nil, fmt.Errorf("%w: future cache timestamp", ErrCacheCorrupt)
+	}
+	if err := resp.Validators.Validate(); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheCorrupt, err)
+	}
+	if err := ValidateResponse(&resp.Response); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCacheCorrupt, err)
 	}
 
-	return &resp, age, nil
+	resp.digest = sha256.Sum256(raw)
+
+	return &resp, nil
 }
 
 func readBoundedGzip(r io.Reader, path, identity string) ([]byte, error) {
-	gz, err := gzip.NewReader(r)
+	buffered := bufio.NewReader(r)
+	gz, err := gzip.NewReader(buffered)
 	if err != nil {
 		return nil, fmt.Errorf("gzip header %s: %w", path, err)
 	}
+	// The request identity in the header applies only to the first member.
+	gz.Multistream(false)
 	if identity != "" && gz.Comment != identity {
 		fsio.CloseQuietly(gz)
 
@@ -528,6 +748,13 @@ func readBoundedGzip(r io.Reader, path, identity string) ([]byte, error) {
 	}
 	if closeErr != nil {
 		return nil, fmt.Errorf("gzip close %s: %w", path, closeErr)
+	}
+	_, tailErr := buffered.ReadByte()
+	if tailErr == nil {
+		return nil, fmt.Errorf("%w: trailing data after gzip stream in %s", ErrCacheCorrupt, path)
+	}
+	if !errors.Is(tailErr, io.EOF) {
+		return nil, fmt.Errorf("check gzip end %s: %w", path, tailErr)
 	}
 
 	return raw, nil
@@ -545,13 +772,4 @@ func IsPermanentClientError(err error) bool {
 	}
 
 	return false
-}
-
-func drainAndClose(rc io.ReadCloser) {
-	if _, err := io.Copy(io.Discard, io.LimitReader(rc, limitErrorBody)); err != nil {
-		fsio.CloseQuietly(rc)
-
-		return
-	}
-	fsio.CloseQuietly(rc)
 }

@@ -25,6 +25,7 @@ import (
 
 	"github.com/ioplane/georoute/internal/fsio"
 	"github.com/ioplane/georoute/internal/provenance"
+	"github.com/ioplane/georoute/internal/sourcehttp"
 )
 
 func TestRIRSentinels(t *testing.T) {
@@ -517,7 +518,7 @@ func verifyRejectedRefresh(t *testing.T, name string, good, bad []byte) {
 
 func assertCacheUnchanged(t *testing.T, dir string, before map[string]os.FileInfo) {
 	t.Helper()
-	after := cacheFiles(t, dir)
+	after := cacheFilesCount(t, dir, len(before))
 	for path, info := range before {
 		if after[path] == nil || !os.SameFile(info, after[path]) || !info.ModTime().Equal(after[path].ModTime()) {
 			t.Fatalf("changed cache entry %s", path)
@@ -527,8 +528,14 @@ func assertCacheUnchanged(t *testing.T, dir string, before map[string]os.FileInf
 
 func cacheFiles(t *testing.T, dir string) map[string]os.FileInfo {
 	t.Helper()
+
+	return cacheFilesCount(t, dir, 3)
+}
+
+func cacheFilesCount(t *testing.T, dir string, count int) map[string]os.FileInfo {
+	t.Helper()
 	files, err := os.ReadDir(dir)
-	if err != nil || len(files) != 3 || files[0].Name() != CacheLockName {
+	if err != nil || len(files) != count || files[0].Name() != CacheLockName {
 		t.Fatalf("cache files: %v, err=%v", files, err)
 	}
 	out := make(map[string]os.FileInfo)
@@ -564,11 +571,17 @@ func fetchFixture(t *testing.T, f *Fetcher, name, src string, ttl time.Duration)
 	case "locate-asn.csv", "asn-invalid.csv":
 		err = loadIPLocateASNArchive(ctx, f, src, nil, false, ttl, false, NewSnapshot())
 	case "country.csv", "db-invalid.csv":
-		err = loadDBIPCountry(ctx, f, src, ttl, "UZ", NewSnapshot())
+		spec := RequestSpec{URLOrPath: src, CacheKey: "dbip-country", CacheTTL: ttl}
+		err = loadDBIP(ctx, f, spec, "", time.Time{}, func(r io.Reader) error {
+			return ParseDBIPGeoCSV(r, "UZ", NewSnapshot())
+		})
 	case "asn.csv", "asn.json":
 		_, err = FetchASNCatalog(ctx, f, src, ttl)
 	case "dbip":
-		err = loadDBIPASN(ctx, f, src, ttl, NewSnapshot())
+		spec := RequestSpec{URLOrPath: src, CacheKey: "dbip-asn", CacheTTL: ttl}
+		err = loadDBIP(ctx, f, spec, "", time.Time{}, func(r io.Reader) error {
+			return ParseDBIPASNCSV(r, NewSnapshot())
+		})
 	case "rir", "rir-empty", "rir-invalid":
 		_, err = FetchRIR(ctx, f, RIRConfig{URLsOrPaths: []string{src}, CacheTTL: ttl})
 	case "vrp":
@@ -1014,7 +1027,7 @@ func TestCachePublishLockCancellation(t *testing.T) {
 			synctest.Wait()
 			cancel()
 		}()
-		path, cleanup, publishErr := publishCache(ctx, tmp, ref, digest[:])
+		path, cleanup, publishErr := publishCache(ctx, tmp, ref, digest[:], sourcehttp.Validators{})
 		if !errors.Is(publishErr, context.Canceled) || !strings.Contains(publishErr.Error(), "wait lock") ||
 			path != "" || cleanup != nil {
 			t.Fatalf("lock wait: %q, %v", path, publishErr)
@@ -1055,7 +1068,7 @@ func TestCacheReferenceRollback(t *testing.T) {
 		if err := os.WriteFile(tmp, body, cacheFileMode); err != nil {
 			t.Fatal(err)
 		}
-		got, cleanup, err := publishCache(t.Context(), tmp, ref, digest[:])
+		got, cleanup, err := publishCache(t.Context(), tmp, ref, digest[:], sourcehttp.Validators{})
 		if !errors.Is(err, ErrDownload) || !strings.Contains(err.Error(), "publish cache reference") ||
 			cleanup != nil || got != "" {
 			t.Fatalf("unexpected publication: %q, %v", got, err)
@@ -1120,5 +1133,39 @@ func TestRequestKeysFollowSourceAndDatabase(t *testing.T) {
 			t.Fatalf("database %s: %v, %v", run.code, db, err)
 		}
 		f.DryRun = run.code == "DB2"
+	}
+}
+
+func TestCacheRandomReadsVerifyEveryBlock(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "feed.blob")
+	content := bytes.Repeat([]byte("a"), blobBlockSize+1)
+	if err := os.WriteFile(path, content, cacheFileMode); err != nil {
+		t.Fatal(err)
+	}
+	digest := sha256.Sum256(content)
+	for _, mutate := range []bool{false, true} {
+		spec := RequestSpec{Validate: func(r *io.SectionReader) error {
+			var b [1]byte
+			if _, err := r.ReadAt(b[:], blobBlockSize); err != nil {
+				t.Fatal(err)
+			}
+			if mutate {
+				content[0] = 'b'
+				if err := os.WriteFile(path, content, cacheFileMode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, err := r.ReadAt(b[:], 0)
+			if mutate && !errors.Is(err, ErrFormat) {
+				t.Fatalf("accepted changed block: %v", err)
+			}
+
+			return err
+		}}
+		err := parseBlob(path, digest[:], int64(len(content)), spec)
+		if (mutate && !errors.Is(err, ErrFormat)) || (!mutate && err != nil) {
+			t.Fatalf("mutation=%t error=%v", mutate, err)
+		}
 	}
 }

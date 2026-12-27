@@ -81,7 +81,8 @@ a single file (`--cache-file`). Other artifacts may share its directory.
 |---|---|---|---|
 | `--cache-file` | `GEOROUTE_CACHE_FILE` | `/var/lib/georoute/feed-<cc>.json.gz` | CRC32-verified gzipped RIPE response cache for `5xx`/`408`/`429` fallback. |
 | `--cache-refresh-ttl` | `GEOROUTE_CACHE_REFRESH_TTL` | `0` | Refresh interval for provider files, including MRT, `bgp.tools` and blocklists. Zero uses each source's default. RPKI VRPs always use `15m`. |
-| `--cache-max-stale-age` | `GEOROUTE_CACHE_MAX_STALE_AGE` | `168h` | Maximum RIPE fallback age after a transient error. Zero selects the default. |
+| `--allow-tls12-sources` | `GEOROUTE_ALLOW_TLS12_SOURCES` | `false` | Allow TLS 1.2 on legacy RIPE, provider and `bgp.tools` mirrors. The default minimum is TLS 1.3. |
+| `--cache-max-stale-age` | `GEOROUTE_CACHE_MAX_STALE_AGE` | `168h` | Maximum snapshot age for RIPE and provider fallback, including RPKI VRPs. Zero disables fallback. |
 | `--cache-max-age` | `GEOROUTE_CACHE_MAX_AGE` | unset | Legacy option. A positive duration sets both values. |
 | `--extras-v4-file` | `GEOROUTE_EXTRAS_V4_FILE` | `""` | Operator IPv4 CIDR list (`#` comments, <= 1 MiB, `/0` forbidden). |
 | `--extras-v6-file` | `GEOROUTE_EXTRAS_V6_FILE` | `""` | Operator IPv6 CIDR list (`#` comments, <= 1 MiB, `/0` forbidden). |
@@ -103,7 +104,12 @@ Use either the two independent options or the legacy option.
 Combining the legacy option with either new option causes a startup error, even across CLI and environment settings.
 For the same option, the CLI takes precedence. Negative durations are invalid.
 RIPE requests live data first. If the enabled cache cannot save the response, the cycle fails.
-Expired provider files cannot serve as fallback data.
+After HTTP `408`, `429`, `5xx` or a transient network failure, GeoRoute may serve a verified snapshot.
+Age runs from publication or successful revalidation. A fallback never resets the age.
+GeoRoute sends the stored `ETag` as `If-None-Match` and `Last-Modified` as `If-Modified-Since`.
+A `304` requires the same valid generation. A missing or corrupt generation stops the refresh.
+Retries use the longer of the linear delay and `Retry-After` (seconds or HTTP date), plus 1–256 ms of jitter.
+If the wait cannot fit within `--run-timeout`, GeoRoute skips the retry and checks fallback eligibility.
 The provider cache key includes a SHA-256 fingerprint of the credentials.
 After rotating a token, refresh the cache before using `--dry-run`.
 
@@ -150,10 +156,10 @@ Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk 
 | Flag | Environment variable | Default | Purpose |
 |---|---|---|---|
 | `--run-timeout` | `GEOROUTE_RUN_TIMEOUT` | `5m` | Per-cycle wall-clock budget (enforced in both oneshot and daemon modes). |
-| `--http-timeout` | `GEOROUTE_HTTP_TIMEOUT` | `60s` | Per-request HTTP timeout for RIPE Stat and `bgp.tools`. |
+| `--http-timeout` | `GEOROUTE_HTTP_TIMEOUT` | `60s` | Per-request timeout for RIPE Stat, providers and `bgp.tools`. |
 | `--frr-reload-timeout` | `GEOROUTE_FRR_RELOAD_TIMEOUT` | `3m` | Execution budget for `frr-reload.py` or `vtysh -f`. |
 | `--nft-timeout` | `GEOROUTE_NFT_TIMEOUT` | `30s` | Execution budget for `nft -f -`. |
-| `--retry-attempts` | `GEOROUTE_RETRY_ATTEMPTS` | `3` | RIPE Stat fetch attempts before cache fallback. |
+| `--retry-attempts` | `GEOROUTE_RETRY_ATTEMPTS` | `3` | Total attempts per RIPE, provider or `bgp.tools` request. |
 | `--retry-base-delay` | `GEOROUTE_RETRY_BASE_DELAY` | `2s` | Linear retry backoff base (`(attempt-1) * delay`). |
 | `--refresh-interval` | `GEOROUTE_REFRESH_INTERVAL` | `0` | Internal daemon ticker (`>0` runs continuously; `0` runs once). |
 | `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Daemon only. Use `127.0.0.1:9090`. Empty disables HTTP. |
@@ -239,6 +245,7 @@ Until a write succeeds, both `/ready` and its alias `/readyz` return HTTP `503` 
 With `--http-addr`, the daemon serves `/live`, `/ready` and the following Prometheus metrics at `/metrics`.
 
 - `georoute_runs_total{country, result}` (`success` | `error`)
+- `georoute_provider_cache_stale_total{provider}` — verified stale snapshots served, excluding successful revalidations
 - `georoute_fetches_total{country, source, result}` (`fresh` | `cache` | `ipintel`)
 - `georoute_nft_applies_total{country, result}`
 - `georoute_frr_reloads_total{country, result}` (`success` | `error` | `rolled_back`)

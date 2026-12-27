@@ -3,6 +3,8 @@ package ripe
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
+	"crypto/x509"
 	"errors"
 	"io"
 	"log/slog"
@@ -33,6 +35,13 @@ const minimalRipeBody = `{
     }
   }
 }`
+
+func serverRoots(srv *httptest.Server) *x509.CertPool {
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+
+	return roots
+}
 
 func TestCacheRoundTripStaleCorruptAndSymlink(t *testing.T) {
 	t.Parallel()
@@ -94,11 +103,17 @@ func TestCacheRoundTripStaleCorruptAndSymlink(t *testing.T) {
 	if _, _, err := ReadCached(linkPath, time.Hour); err == nil {
 		t.Fatal("accepted symlinked cache file")
 	}
+	if err := WriteCached(linkPath, orig); !errors.Is(err, ErrCacheCorrupt) {
+		t.Fatalf("accepted symlinked cache destination: %v", err)
+	}
+	if target, err := os.Readlink(linkPath); err != nil || target != realCache {
+		t.Fatalf("replaced symlink: %q, %v", target, err)
+	}
 }
 
 func TestFetchWithCacheWriteFailure(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
 			t.Errorf("response: %v", err)
 		}
@@ -113,7 +128,9 @@ func TestFetchWithCacheWriteFailure(t *testing.T) {
 		strings.Contains(err.Error(), "confidential") {
 		t.Fatal("unsafe cache write error")
 	}
-	opts := FetchOpts{URL: srv.URL, CachePath: t.TempDir(), HTTPTimeout: time.Second}
+	opts := FetchOpts{
+		URL: srv.URL, RootCAs: serverRoots(srv), CachePath: t.TempDir(), HTTPTimeout: time.Second,
+	}
 	resp, src, _, err := FetchWithCache(t.Context(), opts)
 	if err == nil || resp != nil || src != 0 || !strings.Contains(err.Error(), "write RIPE cache") {
 		t.Fatalf("cache write: response=%v source=%v error=%v", resp, src, err)
@@ -130,7 +147,7 @@ func TestRetryRedactsCredentials(t *testing.T) {
 	previous := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/status":
 			http.Error(w, "confidential", http.StatusServiceUnavailable)
@@ -151,7 +168,15 @@ func TestRetryRedactsCredentials(t *testing.T) {
 		srv.URL + "/redirect?key=confidential",
 		srv.URL + "/resource?token=confidential",
 	} {
-		_, err := FetchWithRetry(t.Context(), src, "", 2, time.Millisecond, time.Second)
+		opts := FetchOpts{
+			RootCAs:        serverRoots(srv),
+			URL:            src,
+			RetryAttempts:  2,
+			RetryBaseDelay: time.Millisecond,
+			HTTPTimeout:    time.Second,
+			Sleep:          func(context.Context, time.Duration) error { return nil },
+		}
+		_, _, _, err := FetchWithCache(t.Context(), opts)
 		if err == nil {
 			t.Fatal("expected a failed request")
 		}
@@ -175,7 +200,7 @@ func TestRIPECacheRequestIdentity(t *testing.T) {
 		t.Fatalf("escaped userinfo rejected: %v", err)
 	}
 	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if hits.Add(1) > 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 
@@ -189,6 +214,7 @@ func TestRIPECacheRequestIdentity(t *testing.T) {
 	base := strings.Replace(srv.URL, "://", "://user:confidential%40ss@", 1)
 	const query = "?resource=UZ&token=confidential"
 	opts := FetchOpts{
+		RootCAs:     serverRoots(srv),
 		URL:         base + "/feed" + query,
 		CachePath:   filepath.Join(t.TempDir(), "feed.json.gz"),
 		CacheMaxAge: time.Hour,
@@ -248,7 +274,7 @@ func TestFetchWithCacheFallbackAndValidation(t *testing.T) {
 	t.Parallel()
 
 	var status atomic.Int32
-	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	okSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if code := status.Load(); code != 0 {
 			w.WriteHeader(int(code))
 
@@ -261,6 +287,7 @@ func TestFetchWithCacheFallbackAndValidation(t *testing.T) {
 	dir := t.TempDir()
 	cachePath := filepath.Join(dir, "feed.json.gz")
 	resp, src, _, err := FetchWithCache(t.Context(), FetchOpts{
+		RootCAs:        serverRoots(okSrv),
 		URL:            okSrv.URL,
 		CachePath:      cachePath,
 		CacheMaxAge:    time.Hour,
@@ -277,10 +304,12 @@ func TestFetchWithCacheFallbackAndValidation(t *testing.T) {
 		status.Store(int32(code))
 
 		_, fbSrc, _, fbErr := FetchWithCache(t.Context(), FetchOpts{
+			RootCAs:        serverRoots(okSrv),
 			URL:            okSrv.URL,
 			CachePath:      cachePath,
 			CacheMaxAge:    time.Hour,
 			RetryAttempts:  2,
+			Sleep:          func(context.Context, time.Duration) error { return nil },
 			RetryBaseDelay: 5 * time.Millisecond,
 			HTTPTimeout:    2 * time.Second,
 		})
@@ -292,6 +321,7 @@ func TestFetchWithCacheFallbackAndValidation(t *testing.T) {
 	// 400 permanent client error does NOT fall back to cache.
 	status.Store(http.StatusBadRequest)
 	_, _, _, badErr := FetchWithCache(t.Context(), FetchOpts{
+		RootCAs:       serverRoots(okSrv),
 		URL:           okSrv.URL,
 		CachePath:     cachePath,
 		CacheMaxAge:   time.Hour,

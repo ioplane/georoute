@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -22,12 +24,18 @@ func TestRealMainVersionAndDryRun(t *testing.T) {
 		t.Fatalf("realMain(--unknown-flag) = %d, want 2", code)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, `{"status":"ok","data":{"resources":{"ipv4":["192.0.2.0/24"],"ipv6":["2001:db8::/32"]}}}`)
 	}))
 	t.Cleanup(srv.Close)
 
 	dir := t.TempDir()
+	ca := filepath.Join(dir, "ca.pem")
+	cert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	if err := os.WriteFile(ca, cert, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SSL_CERT_FILE", ca)
 	code := realMain([]string{
 		"--dry-run",
 		"--country=RU",

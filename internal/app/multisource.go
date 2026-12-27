@@ -296,13 +296,14 @@ func runMultiSource(
 		slog.String("sources", strings.Join(selected, ",")))
 
 	start := time.Now()
-	fetcher := providers.NewFetcher(
+	fetcher := f.sourcePolicy(m).NewFetcher(
 		f.Multi.SourcesCacheDir,
 		userAgentString(version),
 		f.HTTPTimeout,
 		f.DryRun,
 		f.Multi.AllowInsecureLoopback,
 	)
+	defer fetcher.Client.CloseIdleConnections()
 
 	combined, vrpTable, extraBlocks, err := collectAllSources(ctx, f, version, fetcher, selected, logger, m)
 	if err != nil {
@@ -435,7 +436,7 @@ func runSingleProvider(
 	cc := strings.ToUpper(f.Country)
 	switch name {
 	case providerRIPE:
-		return ingestRIPEProvider(ctx, f, version, cc)
+		return ingestRIPEProvider(ctx, f, version, cc, m)
 	case providerRIR:
 		return ingestRIRProvider(ctx, f, fetcher, cc)
 	case providerIPInfo, providerIPInfoBatch:
@@ -451,7 +452,7 @@ func runSingleProvider(
 	case providerMRT:
 		return ingestMRTProvider(ctx, f, fetcher, cc, accumulated)
 	case providerBGPTools:
-		snap, err := bgptools.CollectMultiSource(ctx, f.BGPToolsConfig(), cc, accumulated)
+		snap, err := bgptools.CollectMultiSource(ctx, f.BGPToolsConfig(m), cc, accumulated)
 
 		return wrapProviderResult("bgptools", snap, err)
 	case providerIPIntel:
@@ -532,17 +533,9 @@ func ingestRIPEProvider(
 	ctx context.Context,
 	f Flags,
 	version, cc string,
+	m *telemetry.Metrics,
 ) (*providers.Snapshot, []netip.Prefix, error) {
-	raw, _, _, err := ripe.FetchWithCache(ctx, ripe.FetchOpts{
-		URL:            f.FeedURL,
-		CachePath:      f.CacheFile,
-		UserAgent:      userAgentString(version),
-		CacheMaxAge:    f.CacheMaxStaleAge,
-		RetryAttempts:  f.RetryAttempts,
-		RetryBaseDelay: f.RetryBaseDelay,
-		HTTPTimeout:    f.HTTPTimeout,
-		ReadOnly:       f.DryRun,
-	})
+	raw, _, _, err := ripe.FetchWithCache(ctx, f.ripeOptions(version, m))
 	if err != nil {
 		return nil, nil, fmt.Errorf("fetch ripe: %w", err)
 	}

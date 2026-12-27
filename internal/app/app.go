@@ -300,16 +300,7 @@ func runRIPE(ctx context.Context, f Flags, version string, logger *slog.Logger, 
 	logger.Info("fetching RIPE Stat resources")
 
 	fetchStart := time.Now()
-	raw, source, cacheAge, err := ripe.FetchWithCache(ctx, ripe.FetchOpts{
-		URL:            f.FeedURL,
-		CachePath:      f.CacheFile,
-		UserAgent:      userAgentString(version),
-		CacheMaxAge:    f.CacheMaxStaleAge,
-		RetryAttempts:  f.RetryAttempts,
-		RetryBaseDelay: f.RetryBaseDelay,
-		HTTPTimeout:    f.HTTPTimeout,
-		ReadOnly:       f.DryRun,
-	})
+	raw, source, cacheAge, err := ripe.FetchWithCache(ctx, f.ripeOptions(version, m))
 	if m != nil {
 		fetchResult := telemetry.ResultSuccess
 		srcLabel := source.String()
@@ -363,7 +354,7 @@ func runSingleSource(
 	if err != nil {
 		return err
 	}
-	candidates, err := bgptools.Extras(ctx, f.BGPToolsConfig(), snap.v4, snap.v6)
+	candidates, err := bgptools.Extras(ctx, f.BGPToolsConfig(m), snap.v4, snap.v6)
 	if err != nil {
 		return fmt.Errorf("bgp.tools: %w", err)
 	}

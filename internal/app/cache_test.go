@@ -15,7 +15,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/ioplane/georoute/internal/providers"
+	"github.com/ioplane/georoute/internal/telemetry"
 )
 
 func TestSourcesCachePathConflicts(t *testing.T) {
@@ -102,6 +105,8 @@ func TestCacheDurations(t *testing.T) {
 		age     time.Duration
 	}{
 		{name: "defaults", age: DefaultCacheMaxAge},
+		{name: "disable CLI", args: []string{"--cache-max-stale-age=0"}, env: map[string]string{stale: "1h"}},
+		{name: "disable env", env: map[string]string{stale: "0s"}},
 		{name: "legacy CLI", args: []string{"--cache-max-age=2h"}, ttl: 2 * time.Hour, age: 2 * time.Hour},
 		{name: "legacy env", env: map[string]string{legacy: "1h"}, ttl: time.Hour, age: time.Hour},
 		{name: "CLI and env", args: []string{"--cache-refresh-ttl=1m"}, env: map[string]string{
@@ -203,7 +208,7 @@ func TestMRTRefreshTTL(t *testing.T) {
 	}
 	flags.ApplyDefaults()
 	flags.Multi.MRTSources = srv.URL
-	if flags.BGPToolsConfig().CacheTTL != time.Minute {
+	if flags.BGPToolsConfig(nil).CacheTTL != time.Minute {
 		t.Fatal("bgp.tools ignored refresh TTL")
 	}
 	for i, want := range []int32{1, 1, 2} {
@@ -262,5 +267,71 @@ func TestBlocklistPrevalidation(t *testing.T) {
 		if err != nil || len(files) != 3 || files[0].Name() != providers.CacheLockName {
 			t.Fatalf("unexpected cache: %v, err=%v", files, err)
 		}
+	}
+}
+
+func TestSourcePolicyFlags(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		env  string
+		args []string
+		want bool
+	}{
+		{name: "strict default"},
+		{name: "environment", env: "true", want: true},
+		{name: "explicit false", env: "true", args: []string{"--allow-tls12-sources=false"}},
+		{name: "CLI", env: "false", args: []string{"--allow-tls12-sources"}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fs := flag.NewFlagSet("sources", flag.ContinueOnError)
+			var (
+				f       Flags
+				version bool
+			)
+			RegisterMainFlags(fs, &f, &version)
+			if err := fs.Parse(tc.args); err != nil {
+				t.Fatal(err)
+			}
+			err := ApplyEnvLookup(fs, func(name string) (string, bool) {
+				return tc.env, name == "GEOROUTE_ALLOW_TLS12_SOURCES"
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.ApplyDefaults()
+			reg := prometheus.NewRegistry()
+			m := telemetry.NewMetrics(reg, "UZ")
+			ripeOpts := f.ripeOptions("test", m)
+			policy := f.sourcePolicy(m)
+			bgp := f.BGPToolsConfig(m)
+			if ripeOpts.AllowTLS12Sources != tc.want || policy.AllowTLS12Sources != tc.want ||
+				bgp.Policy.AllowTLS12Sources != tc.want || bgp.Policy.MaxStaleAge != DefaultCacheMaxAge ||
+				policy.Retry.Attempts != DefaultRetryAttempts || ripeOpts.CacheMaxAge != policy.MaxStaleAge {
+				t.Fatal("inconsistent source settings")
+			}
+			ripeOpts.OnStale("ripe")
+			policy.OnStale("geofeed")
+			bgp.Policy.OnStale("bgptools")
+			policy.OnStale("unexpected")
+			policy.OnStale("another")
+			families, err := reg.Gather()
+			if err != nil || len(families) != 1 || families[0].GetName() != "georoute_provider_cache_stale_total" {
+				t.Fatalf("stale metrics: %v, %v", families, err)
+			}
+			want := map[string]float64{"ripe": 1, "geofeed": 1, "bgptools": 1, "other": 2}
+			for _, metric := range families[0].GetMetric() {
+				labels := metric.GetLabel()
+				if len(labels) != 1 || labels[0].GetName() != "provider" ||
+					metric.GetCounter().GetValue() != want[labels[0].GetValue()] {
+					t.Fatalf("unexpected stale metric: %v", metric)
+				}
+				delete(want, labels[0].GetValue())
+			}
+			if len(want) != 0 {
+				t.Fatalf("missing providers: %v", want)
+			}
+		})
 	}
 }

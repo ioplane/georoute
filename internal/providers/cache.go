@@ -5,16 +5,21 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"log/slog"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ioplane/georoute/internal/fsio"
+	"github.com/ioplane/georoute/internal/sourcehttp"
 )
 
 const (
@@ -22,6 +27,8 @@ const (
 	// CacheLockName serializes publication and rollback of blobs shared by request keys.
 	CacheLockName = ".georoute-cache.lock"
 )
+
+var errCacheMiss = errors.New("cache reference not found")
 
 // ResolveCacheDir rejects symlinks before constructing any cache file names.
 func ResolveCacheDir(path string) (string, error) {
@@ -125,58 +132,174 @@ func blobPath(ref string, digest []byte) string {
 	return filepath.Join(filepath.Dir(ref), hex.EncodeToString(digest)+".blob")
 }
 
-func readCache(ref string, spec RequestSpec, limit int64) (string, error) {
-	path, err := readCacheEntry(ref, spec, limit)
-	if err != nil || path != "" || !spec.queryAuthFallback {
-		return path, err
-	}
-	u, err := queryTokenURL(spec.URLOrPath, tokenQueryParam, spec.Token)
-	if err != nil {
-		return "", err
-	}
-	spec.BearerAuth = false
-	queryRef, err := requestPath(filepath.Dir(ref), u, spec)
-	if err != nil {
-		return "", err
-	}
-
-	return readCacheEntry(queryRef, spec, limit)
+type cacheMetadata struct {
+	Updated    time.Time             `json:"updated"`
+	Validators sourcehttp.Validators `json:"validators"`
 }
 
-func readCacheEntry(ref string, spec RequestSpec, limit int64) (string, error) {
+type cacheEntry struct {
+	updated    time.Time
+	validators sourcehttp.Validators
+	digest     [sha256.Size]byte
+	checksum   [sha256.Size]byte
+}
+
+func (e cacheEntry) parse(ref string, spec RequestSpec, limit int64) (string, error) {
+	path := blobPath(ref, e.digest[:])
+	if err := parseBlob(path, e.digest[:], limit, spec); err != nil {
+		return "", err
+	}
+
+	return path, nil
+}
+
+func readCache(ref string, spec RequestSpec, limit int64) (string, *cacheEntry, error) {
+	entry, err := readCacheEntry(ref)
+	if err != nil && !errors.Is(err, errCacheMiss) {
+		return "", nil, err
+	}
+	if entry != nil && time.Since(entry.updated) < spec.CacheTTL {
+		path, parseErr := entry.parse(ref, spec, limit)
+
+		return path, nil, parseErr
+	}
+	if !spec.queryAuthFallback {
+		return "", entry, nil
+	}
+	// Only a fresh query-auth hit can satisfy a Bearer request. Never send
+	// its validators or use its stale bytes on a different auth path.
+	u, err := queryTokenURL(spec.URLOrPath, tokenQueryParam, spec.Token)
+	if err != nil {
+		return "", nil, err
+	}
+	spec.BearerAuth = false
+	spec.queryAuthFallback = false
+	queryRef, err := requestPath(filepath.Dir(ref), u, spec)
+	if err != nil {
+		return "", nil, err
+	}
+	path, _, err := readCache(queryRef, spec, limit)
+
+	return path, entry, err
+}
+
+func readCacheEntry(ref string) (*cacheEntry, error) {
 	file, err := OpenReadNoFollow(ref)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return nil, errCacheMiss
 	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer closeQuietly(file)
 	info, err := file.Stat()
 	if err != nil {
-		return "", fmt.Errorf("%w: stat cache reference: %w", ErrDownload, err)
+		return nil, fmt.Errorf("%w: stat cache reference: %w", ErrDownload, err)
 	}
-	var record [cacheRecordSize]byte
-	if !info.Mode().IsRegular() || info.Size() != int64(len(record)) {
-		return "", fmt.Errorf("%w: invalid cache reference", ErrFormat)
+	// Allow for JSON escaping of a full-length entity tag.
+	const maxRecord = 8192
+	if info.Size() < cacheRecordSize || info.Size() > maxRecord || info.ModTime().After(time.Now()) {
+		return nil, fmt.Errorf("%w: invalid cache reference", ErrFormat)
 	}
-	age := time.Since(info.ModTime())
-	if age < 0 {
-		return "", fmt.Errorf("%w: future cache timestamp", ErrFormat)
+	record, err := io.ReadAll(io.LimitReader(file, maxRecord+1))
+	if err != nil {
+		return nil, fmt.Errorf("%w: read cache reference: %w", ErrDownload, err)
 	}
-	if age >= spec.CacheTTL {
-		return "", nil
+	if int64(len(record)) != info.Size() {
+		return nil, fmt.Errorf("%w: cache reference size changed", ErrFormat)
 	}
-	if _, err := io.ReadFull(file, record[:]); err != nil {
-		return "", fmt.Errorf("%w: read cache reference: %w", ErrDownload, err)
+	return decodeReference(ref, record, info.ModTime())
+}
+
+func decodeReference(ref string, record []byte, modified time.Time) (*cacheEntry, error) {
+	payload := record[:len(record)-sha256.Size]
+	if !bytes.Equal(record, cacheRecord(ref, payload)) {
+		return nil, fmt.Errorf("%w: cache reference checksum mismatch", ErrFormat)
 	}
-	digest := record[:sha256.Size]
-	if !bytes.Equal(record[:], cacheRecord(ref, digest)) {
-		return "", fmt.Errorf("%w: cache reference checksum mismatch", ErrFormat)
+	entry := &cacheEntry{updated: modified}
+	copy(entry.digest[:], payload)
+	copy(entry.checksum[:], record[len(payload):])
+	if len(record) == cacheRecordSize {
+		return entry, nil // Legacy entries have no validators and use the reference mtime.
 	}
-	path := blobPath(ref, digest)
-	if err := parseBlob(path, digest, limit, spec); err != nil {
+	var meta cacheMetadata
+	if json.Unmarshal(payload[sha256.Size:], &meta) != nil || meta.Updated.IsZero() ||
+		meta.Updated.After(time.Now()) || meta.Validators.Validate() != nil {
+		return nil, fmt.Errorf("%w: invalid cache metadata", ErrFormat)
+	}
+	// Touching the reference must never extend a generation's lifetime.
+	if meta.Updated.Before(entry.updated) {
+		entry.updated = meta.Updated
+	}
+	entry.validators = meta.Validators
+
+	return entry, nil
+}
+
+func encodeReference(ref string, digest []byte, validators sourcehttp.Validators) ([]byte, error) {
+	meta, err := json.Marshal(cacheMetadata{Updated: time.Now().UTC(), Validators: validators})
+	if err != nil {
+		return nil, fmt.Errorf("%w: encode cache metadata: %w", ErrFormat, err)
+	}
+
+	return cacheRecord(ref, append(bytes.Clone(digest), meta...)), nil
+}
+
+func (f *Fetcher) useCached(
+	ctx context.Context, spec RequestSpec, ref string, prior *cacheEntry, validators *sourcehttp.Validators,
+) (string, error) {
+	lock, err := fsio.AcquireLockWait(ctx, filepath.Join(filepath.Dir(ref), CacheLockName))
+	if err != nil {
+		return "", fmt.Errorf("%w: lock cache: %w", ErrDownload, err)
+	}
+	defer closeQuietly(lock)
+	current, err := readCacheEntry(ref)
+	if err != nil && !errors.Is(err, errCacheMiss) {
 		return "", err
+	}
+	if current == nil || current.checksum != prior.checksum {
+		return "", fmt.Errorf("%w: cache generation changed", ErrFormat)
+	}
+	if validators == nil {
+		return f.serveStale(ctx, spec, ref, current)
+	}
+	path, err := current.parse(ref, spec, f.effectiveMaxBytes())
+	if err != nil {
+		return "", err
+	}
+	record, err := encodeReference(ref, current.digest[:], *validators)
+	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%w: revalidation canceled: %w", ErrDownload, err)
+	}
+	if err := fsio.AtomicWriteMode(ref, record, cacheFileMode); err != nil {
+		return "", fmt.Errorf("%w: renew reference: %w", ErrDownload, err)
+	}
+
+	return path, nil
+}
+
+func (f *Fetcher) serveStale(ctx context.Context, spec RequestSpec, ref string, entry *cacheEntry) (string, error) {
+	if time.Since(entry.updated) > f.MaxStaleAge {
+		return "", fmt.Errorf("%w: cache exceeds maximum stale age", ErrDownload)
+	}
+	path, err := entry.parse(ref, spec, f.effectiveMaxBytes())
+	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", fmt.Errorf("%w: fallback canceled: %w", ErrDownload, err)
+	}
+	age := time.Since(entry.updated)
+	if age < 0 || age > f.MaxStaleAge {
+		return "", fmt.Errorf("%w: invalid fallback age", ErrDownload)
+	}
+	slog.WarnContext(ctx, "serving stale provider cache",
+		slog.String("provider", spec.CacheKey), slog.Duration("age", age))
+	if f.OnStale != nil {
+		f.OnStale(spec.CacheKey)
 	}
 
 	return path, nil
@@ -195,26 +318,105 @@ func parseBlob(path string, digest []byte, limit int64, spec RequestSpec) error 
 	if info.Size() <= 0 || info.Size() > limit {
 		return fmt.Errorf("%w: invalid cache blob size", ErrDownload)
 	}
-	hash := sha256.New()
-	n, err := io.Copy(hash, io.LimitReader(file, limit+1))
-	if err != nil {
-		return fmt.Errorf("%w: hash cache blob: %w", ErrDownload, err)
+	reader := &blobReader{
+		file: file, size: info.Size(), digest: sha256.New(), offset: -1,
+		blocks: make([][sha256.Size]byte, 0, 1+(info.Size()-1)/blobBlockSize),
 	}
-	if n != info.Size() || !bytes.Equal(hash.Sum(nil), digest) {
+	if err = spec.validateRemote(io.NewSectionReader(reader, 0, info.Size())); err != nil {
+		return err
+	}
+	if reader.err != nil {
+		return reader.err
+	}
+	if err = reader.load(info.Size() - 1); err != nil {
+		return err
+	}
+	final, err := file.Stat()
+	if err != nil {
+		return fmt.Errorf("%w: restat cache blob: %w", ErrDownload, err)
+	}
+	if final.Size() != info.Size() || !bytes.Equal(reader.digest.Sum(nil), digest) {
 		return fmt.Errorf("%w: cache SHA-256 mismatch", ErrFormat)
 	}
 
-	return spec.validateRemote(io.NewSectionReader(file, 0, n))
+	return nil
+}
+
+// Hash blocks in file order. ZIP readers can seek backwards, so authenticate
+// each reread against the exact block used for the whole-file digest.
+const blobBlockSize = 64 << 10
+
+type blobReader struct {
+	digest hash.Hash
+	err    error
+	file   *os.File
+	blocks [][sha256.Size]byte
+	size   int64
+	offset int64
+	mu     sync.Mutex
+	buf    [blobBlockSize]byte
+}
+
+func (r *blobReader) ReadAt(p []byte, off int64) (int, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if off < 0 {
+		return 0, ErrFormat
+	}
+	if r.err != nil {
+		return 0, r.err
+	}
+	n := 0
+	for n < len(p) {
+		if off >= r.size {
+			return n, io.EOF
+		}
+		if r.err = r.load(off); r.err != nil {
+			return n, r.err
+		}
+		end := min(blobBlockSize, r.size-r.offset)
+		count := copy(p[n:], r.buf[off-r.offset:end])
+		n += count
+		off += int64(count)
+	}
+
+	return n, nil
+}
+
+func (r *blobReader) load(off int64) error {
+	target := off / blobBlockSize
+	for r.offset != target*blobBlockSize {
+		index := min(target, int64(len(r.blocks)))
+		start := index * blobBlockSize
+		block := r.buf[:min(blobBlockSize, r.size-start)]
+		if _, err := r.file.ReadAt(block, start); err != nil {
+			return fmt.Errorf("%w: read cache block: %w", ErrDownload, err)
+		}
+		sum := sha256.Sum256(block)
+		if index == int64(len(r.blocks)) {
+			if _, err := r.digest.Write(block); err != nil {
+				return fmt.Errorf("%w: hash cache block: %w", ErrDownload, err)
+			}
+			r.blocks = append(r.blocks, sum)
+		} else if r.blocks[index] != sum {
+			return fmt.Errorf("%w: cache block changed", ErrFormat)
+		}
+		r.offset = start
+	}
+
+	return nil
 }
 
 // Bind the digest to its request so a misplaced reference fails closed.
-func cacheRecord(ref string, digest []byte) []byte {
-	checksum := sha256.Sum256(append([]byte(filepath.Base(ref)), digest...))
+func cacheRecord(ref string, payload []byte) []byte {
+	checksum := sha256.Sum256(append([]byte(filepath.Base(ref)), payload...))
 
-	return append(bytes.Clone(digest), checksum[:]...)
+	return append(bytes.Clone(payload), checksum[:]...)
 }
 
-func publishCache(ctx context.Context, tmp, ref string, digest []byte) (string, func(), error) {
+func publishCache(
+	ctx context.Context, tmp, ref string, digest []byte, validators sourcehttp.Validators,
+) (string, func(), error) {
 	dir, err := openDirectory(filepath.Dir(ref))
 	if err != nil {
 		return "", nil, fmt.Errorf("%w: open cache directory: %w", ErrDownload, err)
@@ -230,12 +432,16 @@ func publishCache(ctx context.Context, tmp, ref string, digest []byte) (string, 
 		return "", nil, fmt.Errorf("%w: publish canceled: %w", ErrDownload, cancelErr)
 	}
 
+	record, err := encodeReference(ref, digest, validators)
+	if err != nil {
+		return "", nil, err
+	}
 	index, err := os.CreateTemp(filepath.Dir(tmp), ".ref-*")
 	if err != nil {
 		return "", nil, fmt.Errorf("%w: stage cache reference: %w", ErrDownload, err)
 	}
 	indexPath := index.Name()
-	if _, err = index.Write(cacheRecord(ref, digest)); err != nil {
+	if _, err = index.Write(record); err != nil {
 		return "", nil, errors.Join(fmt.Errorf("%w: write cache reference: %w", ErrDownload, err),
 			index.Close(), fsio.RemoveTemp(os.Remove, indexPath))
 	}

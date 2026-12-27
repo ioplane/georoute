@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -36,6 +37,15 @@ func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "test-vtysh" {
 		os.Exit(testVtysh(os.Args))
 	}
+	// CLI tests use the system roots, so trust only the shared httptest certificate.
+	srv := httptest.NewTLSServer(http.NotFoundHandler())
+	roots := x509.NewCertPool()
+	roots.AddCert(srv.Certificate())
+	srv.Close()
+	if err := os.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1"); err != nil {
+		panic(err)
+	}
+	x509.SetFallbackRoots(roots)
 	goleak.VerifyTestMain(m)
 }
 
@@ -358,7 +368,7 @@ func TestRIPEEmptyAndDefaultRouteFailClosed(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(w, tc.body)
 			}))
 			t.Cleanup(srv.Close)
@@ -395,7 +405,7 @@ func TestRIPEEmptyAndDefaultRouteFailClosed(t *testing.T) {
 
 func TestDryRunProducesZeroDiskSideEffects(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, minimalRipeBody)
 	}))
 	t.Cleanup(srv.Close)
@@ -442,7 +452,7 @@ func testVtyshPath(t *testing.T, dir string) string {
 func TestIncrementalRun(t *testing.T) {
 	t.Parallel()
 	falseBin := mustLookPath(t, "false")
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
 			t.Error(err)
 		}
@@ -497,7 +507,7 @@ func TestIncrementalRun(t *testing.T) {
 
 func telemetryFlags(t *testing.T) Flags {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
 			t.Error(err)
 		}
@@ -545,7 +555,7 @@ func TestHealthServerFailureCancelsCycles(t *testing.T) {
 	t.Parallel()
 	f := telemetryFlags(t)
 	f.RefreshInterval = time.Hour
-	f.HTTPAddr = strings.TrimPrefix(f.FeedURL, "http://")
+	f.HTTPAddr = strings.TrimPrefix(f.FeedURL, "https://")
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	if code := ExecuteRuntime(ctx, f, "test", discardLogger()); code != 1 || ctx.Err() != nil {
@@ -772,7 +782,7 @@ func assertReadyStatus(t *testing.T, hs *telemetry.Server, want int) {
 
 func TestFailedRollbackExitsWithoutWritingLastSuccess(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
 			t.Error(err)
 		}
@@ -856,7 +866,7 @@ func TestGoBGPFeedTargetAndPipeline(t *testing.T) {
 		slices.Reverse(ps)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, minimalRipeBody)
 	}))
 	t.Cleanup(srv.Close)
@@ -901,7 +911,7 @@ func seedBGPTools(t *testing.T, f *Flags) {
 
 func TestBGPToolsPublishAfterTarget(t *testing.T) {
 	t.Parallel()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if _, err := io.WriteString(w, minimalRipeBody); err != nil {
 			t.Errorf("write RIPE response: %v", err)
 		}
