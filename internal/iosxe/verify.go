@@ -11,6 +11,9 @@ import (
 	"strings"
 )
 
+const showScript = "terminal length 0\n" +
+	"show running-config | section ^(ip prefix-list |ip route |route-map |router bgp |end$)\nexit\n"
+
 const (
 	prefixCommand = "ip prefix-list "
 	routeCommand  = "ip route "
@@ -20,6 +23,10 @@ const (
 
 // ManagedState tracks the full prefix-list, named routes, static map and required policy clauses.
 type ManagedState struct {
+	ipv4 managedFamily
+}
+
+type managedFamily struct {
 	prefixes  map[int]string
 	routes    map[string]struct{}
 	policy    map[string]struct{}
@@ -38,7 +45,7 @@ func targetState(cfg Config, candidate string) (ManagedState, error) {
 		return ManagedState{}, fmt.Errorf("parse candidate: %w", err)
 	}
 	const minEntries = 2 // At least one permit and the explicit tail deny.
-	if len(state.prefixes) < minEntries || len(state.policy) == 0 {
+	if len(state.ipv4.prefixes) < minEntries || len(state.ipv4.policy) == 0 {
 		return ManagedState{}, fmt.Errorf("%w: incomplete candidate", ErrConfig)
 	}
 
@@ -51,14 +58,19 @@ func VerifyApplyOutput(cfg Config, want ManagedState, out string) error {
 	if err != nil {
 		return err
 	}
+
+	return verifyFamily(ipv4Target(cfg), want.ipv4, got.ipv4)
+}
+
+func verifyFamily(target FamilyTarget, want, got managedFamily) error {
 	if len(want.prefixes) == 0 || !maps.Equal(got.prefixes, want.prefixes) {
-		return fmt.Errorf("%w: prefix-list %q differs", ErrPostcheckFailed, cfg.PrefixList)
+		return fmt.Errorf("%w: prefix-list %q differs", ErrPostcheckFailed, target.PrefixList)
 	}
 	if !maps.Equal(got.routes, want.routes) {
-		return fmt.Errorf("%w: static routes named %q differ", ErrPostcheckFailed, cfg.StaticRouteName)
+		return fmt.Errorf("%w: static routes named %q differ", ErrPostcheckFailed, target.StaticRouteName)
 	}
 	if len(want.staticMap) > 0 && !slices.Equal(got.staticMap, want.staticMap) {
-		return fmt.Errorf("%w: static route-map %q differs", ErrPostcheckFailed, cfg.StaticRouteMap)
+		return fmt.Errorf("%w: static route-map %q differs", ErrPostcheckFailed, target.StaticRouteMap)
 	}
 	for clause := range want.policy {
 		if _, ok := got.policy[clause]; !ok {
@@ -161,7 +173,7 @@ func hasTokenPrefix(line, prefix string) bool {
 }
 
 func parseState(cfg Config, config string) (ManagedState, error) {
-	state := ManagedState{
+	state := managedFamily{
 		prefixes: make(map[int]string),
 		routes:   make(map[string]struct{}),
 		policy:   make(map[string]struct{}),
@@ -200,10 +212,10 @@ func parseState(cfg Config, config string) (ManagedState, error) {
 		}
 	}
 
-	return state, nil
+	return ManagedState{ipv4: state}, nil
 }
 
-func (s ManagedState) addPrefix(entry string) error {
+func (s managedFamily) addPrefix(entry string) error {
 	rest, ok := strings.CutPrefix(entry, "seq ")
 	number, rule, _ := strings.Cut(rest, " ")
 	seq, err := strconv.Atoi(number)
@@ -232,7 +244,7 @@ func validPrefixRule(seq int, rule string) bool {
 		prefix.Bits() > 0 && prefix == prefix.Masked()
 }
 
-func (s ManagedState) recordPolicy(section, line string, cfg Config) string {
+func (s managedFamily) recordPolicy(section, line string, cfg Config) string {
 	if strings.HasPrefix(section, mapCommand) {
 		switch line {
 		case section:
@@ -258,7 +270,7 @@ func (s ManagedState) recordPolicy(section, line string, cfg Config) string {
 	return section
 }
 
-func (s ManagedState) addRoute(line, name string) error {
+func (s managedFamily) addRoute(line, name string) error {
 	if !strings.Contains(line+" ", " name "+name+" ") {
 		return nil
 	}

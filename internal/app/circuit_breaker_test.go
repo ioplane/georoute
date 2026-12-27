@@ -1103,7 +1103,10 @@ func TestBreakerIOSXEApplyPostcheck(t *testing.T) {
 	f := breakerIOSXEApplyFlags(t)
 	path := breakerPath(t, f, "ipv4", "aggregate")
 	c := targetCovers{v4: feedPrefixes(t, testPrefix1)}
-	installed := iosxe.RenderCandidate(f.IOSXEConfig(), c.v4)
+	installed, renderErr := iosxe.Render(f.IOSXEConfig(), c.v4)
+	if renderErr != nil {
+		t.Fatal(renderErr)
+	}
 	var before []byte
 	calls := 0
 	ops := targetOps{syncParent: fsio.SyncParent}

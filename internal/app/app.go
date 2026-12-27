@@ -636,14 +636,34 @@ func renderTargetCandidate(f *Flags, covers *targetCovers) (string, error) {
 
 		return candidate, nil
 	case TargetIOSXE:
-		if f.TargetMode != TargetModeRender && f.TargetMode != TargetModeApply {
-			return "", fmt.Errorf("%w: target %q supports %q or %q",
-				ErrUnsupportedTargetMode, TargetIOSXE, TargetModeRender, TargetModeApply)
-		}
-		covers.v6 = nil
-
-		return iosxe.RenderCandidate(f.IOSXEConfig(), covers.v4), nil
+		return renderIOSXE(f, covers)
 	default:
 		return "", fmt.Errorf("%w: %q", ErrUnsupportedTarget, f.Target)
 	}
+}
+
+func targetSupportsIPv6(target string) bool {
+	return target == TargetFRR || target == TargetGoBGPFeed
+}
+
+func renderIOSXE(f *Flags, covers *targetCovers) (string, error) {
+	if f.TargetMode != TargetModeRender && f.TargetMode != TargetModeApply {
+		return "", fmt.Errorf("%w: target %q supports %q or %q",
+			ErrUnsupportedTargetMode, TargetIOSXE, TargetModeRender, TargetModeApply)
+	}
+	// Breaker baselines must track only the families published by this target.
+	if !targetSupportsIPv6(f.Target) {
+		covers.v6 = nil
+	}
+	cfg := f.IOSXEConfig()
+	state, err := iosxe.BuildDesiredState(cfg, covers.v4, covers.v6)
+	if err != nil {
+		return "", fmt.Errorf("build iosxe state: %w", err)
+	}
+	candidate, err := iosxe.RenderDesiredState(cfg, state)
+	if err != nil {
+		return "", fmt.Errorf("render iosxe candidate: %w", err)
+	}
+
+	return candidate, nil
 }

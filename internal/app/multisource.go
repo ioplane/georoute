@@ -310,7 +310,7 @@ func runMultiSource(
 	if f.Breaker.Enabled {
 		policies = make(policyCovers)
 		cycle.output.emit = func(pol provenance.Policy, p netip.Prefix) error {
-			if pol != "" && (p.Addr().Is4() || f.Target != TargetIOSXE) {
+			if pol != "" && (p.Addr().Is4() || targetSupportsIPv6(f.Target)) {
 				policies[pol] = append(policies[pol], p)
 			}
 

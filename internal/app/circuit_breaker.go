@@ -34,7 +34,7 @@ type breakerSlice struct {
 
 func (c targetCovers) breakerSlices(target string) []breakerSlice {
 	keys := []breakerSlice{{cover.FamilyIPv4, cover.BreakerPolicyAggregate, c.v4}}
-	if target == TargetFRR || target == TargetGoBGPFeed {
+	if targetSupportsIPv6(target) {
 		keys = append(keys, breakerSlice{cover.FamilyIPv6, cover.BreakerPolicyAggregate, c.v6})
 	}
 	if c.policies == nil {

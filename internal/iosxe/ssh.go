@@ -23,8 +23,6 @@ const (
 	iosxePTYWidth  = 512
 	maxSSHKeyBytes = 64 << 10
 	maxOutputBytes = 8 << 20
-	showScript     = "terminal length 0\n" +
-		"show running-config | section ^(ip prefix-list |ip route |route-map |router bgp |end$)\nexit\n"
 )
 
 var (
@@ -124,62 +122,6 @@ func applyScripts(cfg Config, candidate string, logger *slog.Logger, run func(st
 
 		return run(script)
 	})
-}
-
-type scriptRunner func(string, func() error) (shellResult, error)
-
-func runScripts(cfg Config, candidate string, logger *slog.Logger, run scriptRunner) error {
-	want, err := targetState(cfg, candidate)
-	if err != nil {
-		return err
-	}
-	before, err := run(showScript, nil)
-	if err != nil {
-		return fmt.Errorf("iosxe ssh preflight: %w", err)
-	}
-	if cliRejected(before.stderr) {
-		return fmt.Errorf("iosxe preflight: %w", ErrApplyRejected)
-	}
-	current, err := runningState(cfg, before.stdout)
-	if err != nil {
-		return fmt.Errorf("iosxe preflight: %w", err)
-	}
-	applied, err := run(buildApplyScript(cfg, candidate, current, want), cfg.BeforeApply)
-	if err != nil {
-		return fmt.Errorf("iosxe ssh apply: %w", err)
-	}
-	if cliRejected(applied.stdout) || cliRejected(applied.stderr) {
-		return ErrApplyRejected
-	}
-	out, err := run(showScript, nil)
-	if err != nil {
-		return fmt.Errorf("iosxe ssh postcheck: %w", err)
-	}
-	if cliRejected(out.stderr) {
-		return ErrApplyRejected
-	}
-	if err = VerifyApplyOutput(cfg, want, out.stdout); err != nil {
-		return err
-	}
-	logger.Info("iosxe apply postcheck passed",
-		slog.String("host", cfg.SSHHost),
-		slog.String("prefix_list", cfg.PrefixList),
-		slog.String("route_map", cfg.RouteMap),
-		slog.Bool("save_config", cfg.SaveConfig))
-	if !cfg.SaveConfig {
-		return nil
-	}
-
-	out, err = run("terminal length 0\nwrite memory\nexit\n", nil)
-	if err != nil {
-		return fmt.Errorf("iosxe ssh save: %w", err)
-	}
-
-	if cliRejected(out.stderr) {
-		return ErrSaveRejected
-	}
-
-	return VerifySaveOutput(out.stdout)
 }
 
 func runSSHScript(ctx context.Context, cfg Config, script string, check func() error) (shellResult, error) {

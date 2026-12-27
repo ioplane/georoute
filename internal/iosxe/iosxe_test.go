@@ -48,7 +48,7 @@ func TestRenderPrefixListAndCandidates(t *testing.T) {
 	}
 
 	single := []netip.Prefix{mustPrefix(t, "203.0.113.0/24")}
-	gotReplace := RenderCandidate(Config{
+	gotReplace := mustRender(t, Config{
 		PrefixList:        iosxeRUPrefixListTest,
 		RouteMap:          iosxeRUOutRouteMapTest,
 		ReplacePrefixList: true,
@@ -62,10 +62,10 @@ func TestRenderPrefixListAndCandidates(t *testing.T) {
 		" match ip address prefix-list " + iosxeRUPrefixListTest + "\n" +
 		"route-map RM-RU-GEOROUTE-OUT deny 9999"
 	if gotReplace != wantReplace {
-		t.Fatalf("RenderCandidate(replace) = %q, want %q", gotReplace, wantReplace)
+		t.Fatalf("Render(replace) = %q, want %q", gotReplace, wantReplace)
 	}
 
-	gotStatic := RenderCandidate(Config{
+	gotStatic := mustRender(t, Config{
 		PrefixList:      iosxeRUPrefixListTest,
 		RouteMap:        iosxeRUOutRouteMapTest,
 		StaticNextHop:   "192.0.2.1",
@@ -92,10 +92,10 @@ func TestRenderPrefixListAndCandidates(t *testing.T) {
 		"  redistribute static route-map " + iosxeRUStaticRouteMapTest + "\n" +
 		" exit-address-family"
 	if gotStatic != wantStatic {
-		t.Fatalf("RenderCandidate(static) = %q, want %q", gotStatic, wantStatic)
+		t.Fatalf("Render(static) = %q, want %q", gotStatic, wantStatic)
 	}
 
-	gotVRF := RenderCandidate(Config{
+	gotVRF := mustRender(t, Config{
 		PrefixList:         iosxeRUPrefixListTest,
 		RouteMap:           iosxeRUOutRouteMapTest,
 		VRFLeakRouteMap:    iosxeGlobalToTransitTest,
@@ -111,7 +111,7 @@ func TestRenderPrefixListAndCandidates(t *testing.T) {
 		" match ip address prefix-list " + iosxeRUPrefixListTest + "\n" +
 		"route-map RM-RU-GEOROUTE-OUT deny 9999"
 	if gotVRF != wantVRF {
-		t.Fatalf("RenderCandidate(vrf) = %q, want %q", gotVRF, wantVRF)
+		t.Fatalf("Render(vrf) = %q, want %q", gotVRF, wantVRF)
 	}
 }
 

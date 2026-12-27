@@ -61,7 +61,7 @@ func (d *dialogue) run(script string) (shellResult, error) {
 func TestApplyDialogue(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 	without := func(line string) string { return strings.Replace(candidate, line, "", 1) }
 	for _, tc := range []struct {
 		wantErr error
@@ -109,7 +109,7 @@ func TestApplyDialogue(t *testing.T) {
 func TestStaticRouteMapMismatchStopsSave(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 	header := "route-map " + cfg.StaticRouteMap
 	permit := header + " permit 10"
 	deny := header + " deny 9999"
@@ -134,7 +134,7 @@ func TestApplyAllowsConfigTextAndUnmanagedClauses(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
 	cfg.StaticRouteMap = "RM-Failed-STATIC"
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 	state := candidate + "\n neighbor 192.0.2.2 description 100% [Failed] recovery\n" +
 		"route-map " + cfg.VRFLeakRouteMap + " permit 30\n set tag 10\n" +
 		"route-map " + cfg.StaticRouteMap + "-OTHER permit 5"
@@ -173,7 +173,7 @@ func TestApplyWithoutStaticNextHop(t *testing.T) {
 	for _, asn := range []string{"", docBGPASN} {
 		cfg := Config{BGPAS: asn}
 		ApplyCountryDefaults(&cfg, "RU", true)
-		candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+		candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 		state := candidate
 		if asn == "" {
 			state += "\nroute-map " + cfg.StaticRouteMap + " permit 5"
@@ -194,7 +194,7 @@ func TestApplyWithoutStaticNextHop(t *testing.T) {
 func TestMalformedPrefixStopsPreflight(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 	for _, entry := range []string{
 		"", "seq 10 permit", "10 permit 203.0.113.0/24", "seq 0 permit 203.0.113.0/24",
 		"seq -1 permit 203.0.113.0/24", "seq invalid permit 203.0.113.0/24",
@@ -214,7 +214,7 @@ func TestMalformedPrefixStopsPreflight(t *testing.T) {
 func TestPreflightFailure(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 	for _, before := range []string{
 		"", "% Authorization failed", candidate, snapshot("configure terminal\n" + candidate),
 		snapshot("ip route name " + cfg.StaticRouteName), snapshot(staleLine + "\n" + staleLine),
@@ -250,7 +250,7 @@ func TestPreflightFailure(t *testing.T) {
 func TestExactRunningState(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{
+	candidate := mustRender(t, cfg, []netip.Prefix{
 		mustPrefix(t, "203.0.113.0/24"),
 		mustPrefix(t, "198.51.100.0/24"),
 	})
@@ -292,7 +292,7 @@ func TestExactRunningState(t *testing.T) {
 func TestInvalidCandidateDoesNotConnect(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 	for _, tc := range []struct {
 		cfg   *Config
 		state string
@@ -316,7 +316,7 @@ func TestUnchangedRoutesAndReplacement(t *testing.T) {
 		cfg.ReplacePrefixList = replace
 		cfg.StaticTag = 0
 		cfg.BGPAS = ""
-		candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+		candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 		state := strings.TrimPrefix(candidate, "no ip prefix-list "+cfg.PrefixList+"\n")
 		d := dialogue{before: snapshot(state), after: snapshot(state), saved: "[OK]"}
 		if err := applyScripts(cfg, candidate, slog.Default(), d.run); err != nil {

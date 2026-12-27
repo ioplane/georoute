@@ -37,7 +37,7 @@ func TestLockedBufferLimit(t *testing.T) {
 func TestSSHInterleavedDiagnosticStopsSave(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 	d := dialogue{before: snapshot(""), after: snapshot(candidate)}
 	_, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
@@ -77,7 +77,7 @@ func (d *dialogue) withReply(phase int, result shellResult) func(string) (shellR
 func TestSSHSaveRejectsEarlyStderrConfirmation(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 	d := dialogue{before: snapshot(""), after: snapshot(candidate)}
 	_, cancel := context.WithCancelCause(t.Context())
 	defer cancel(nil)
@@ -100,7 +100,7 @@ func TestSSHSaveRejectsEarlyStderrConfirmation(t *testing.T) {
 func TestSSHStderrCannotValidateReply(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 	const diagnostic = "% Invalid input\r\n"
 	for _, tc := range []struct {
 		want  error
@@ -196,7 +196,7 @@ func TestSSHPostcheckOverflowStopsSave(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {
 		cfg := dialogueConfig()
-		candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
+		candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, "203.0.113.0/24")})
 		d := dialogue{before: snapshot("")}
 		conn := &stalledConn{requests: make(chan *ssh.Request), inputDone: make(chan struct{})}
 		response := snapshot(candidate)

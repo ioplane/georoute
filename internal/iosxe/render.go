@@ -302,19 +302,42 @@ func (cfg Config) renderedStaticMap() string {
 	return ""
 }
 
-// RenderCandidate assembles the complete Cisco IOS XE configuration candidate.
-func RenderCandidate(cfg Config, prefixes []netip.Prefix) string {
-	staticRouteMap := cfg.renderedStaticMap()
-	parts := []string{
-		RenderPrefixList(cfg.PrefixList, prefixes, DefaultSeqStep),
-		RenderStaticRoutes(prefixes, cfg.StaticNextHop, cfg.StaticRouteName, cfg.StaticTag),
-		RenderRouteMap(staticRouteMap, cfg.PrefixList, DefaultRouteMapSeq, cfg.RouteMapDenySeq),
-		RenderRouteMapPermit(cfg.VRFLeakRouteMap, cfg.PrefixList, cfg.VRFLeakRouteMapSeq),
-		RenderRouteMap(cfg.RouteMap, cfg.PrefixList, cfg.RouteMapSeq, cfg.RouteMapDenySeq),
-		RenderBGPRedistributeStatic(cfg.BGPAS, staticRouteMap),
+// Render builds and renders a checked IPv4 candidate.
+func Render(cfg Config, prefixes []netip.Prefix) (string, error) {
+	state, err := BuildDesiredState(cfg, prefixes, nil)
+	if err != nil {
+		return "", err
 	}
-	if cfg.ReplacePrefixList && cfg.PrefixList != "" {
-		parts = append([]string{"no ip prefix-list " + cfg.PrefixList}, parts...)
+
+	return renderIPv4(state.IPv4), nil
+}
+
+// RenderDesiredState rejects edits that would redirect a validated cover.
+func RenderDesiredState(cfg Config, state DesiredState) (string, error) {
+	if err := validatePrefixes(state.IPv4.Prefixes, state.IPv6.Prefixes); err != nil {
+		return "", err
+	}
+	if state.IPv4.Target != ipv4Target(cfg) {
+		return "", fmt.Errorf("%w: IPv4 target differs from configuration", ErrConfig)
+	}
+
+	return renderIPv4(state.IPv4), nil
+}
+
+func renderIPv4(family FamilyState) string {
+	target := family.Target
+	prefixes := family.Prefixes
+	staticRouteMap := target.StaticRouteMap
+	parts := []string{
+		RenderPrefixList(target.PrefixList, prefixes, DefaultSeqStep),
+		RenderStaticRoutes(prefixes, target.StaticNextHop, target.StaticRouteName, target.StaticTag),
+		RenderRouteMap(staticRouteMap, target.PrefixList, DefaultRouteMapSeq, target.RouteMapDenySeq),
+		RenderRouteMapPermit(target.VRFLeakRouteMap, target.PrefixList, target.VRFLeakRouteMapSeq),
+		RenderRouteMap(target.RouteMap, target.PrefixList, target.RouteMapSeq, target.RouteMapDenySeq),
+		RenderBGPRedistributeStatic(target.BGPAS, staticRouteMap),
+	}
+	if target.ReplacePrefixList && target.PrefixList != "" {
+		parts = append([]string{"no ip prefix-list " + target.PrefixList}, parts...)
 	}
 	out := make([]string, 0, len(parts))
 	for _, part := range parts {
@@ -326,8 +349,20 @@ func RenderCandidate(cfg Config, prefixes []netip.Prefix) string {
 	return strings.Join(out, "\n")
 }
 
-func buildApplyScript(cfg Config, candidate string, current, want ManagedState) string {
-	commands := []string{"terminal length 0", "configure terminal"}
+// RenderApplyScript wraps the candidate and ordered removals in configuration mode.
+func RenderApplyScript(cfg Config, candidate string, current, want ManagedState) string {
+	removals := ipv4Removals(cfg, current.ipv4, want.ipv4)
+	const fixedLines = 5
+	commands := make([]string, 0, len(removals)+fixedLines)
+	commands = append(commands, "terminal length 0", "configure terminal")
+	commands = append(commands, removals...)
+	commands = append(commands, candidate, "end", "exit")
+
+	return strings.Join(commands, "\n") + "\n"
+}
+
+func ipv4Removals(cfg Config, current, want managedFamily) []string {
+	var commands []string
 	if !cfg.ReplacePrefixList {
 		for seq, entry := range current.prefixes {
 			if want.prefixes[seq] != entry {
@@ -345,8 +380,6 @@ func buildApplyScript(cfg Config, candidate string, current, want ManagedState) 
 		}
 	}
 	slices.Sort(removals)
-	commands = append(commands, removals...)
-	commands = append(commands, candidate, "end", "exit")
 
-	return strings.Join(commands, "\n") + "\n"
+	return append(commands, removals...)
 }

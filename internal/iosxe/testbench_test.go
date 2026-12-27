@@ -451,7 +451,7 @@ func applyRouter(t *testing.T, cfg Config, cidrs ...string) error {
 	for _, cidr := range cidrs {
 		prefixes = append(prefixes, mustPrefix(t, cidr))
 	}
-	return ApplyOverSSH(t.Context(), cfg, RenderCandidate(cfg, prefixes), slog.Default())
+	return ApplyOverSSH(t.Context(), cfg, mustRender(t, cfg, prefixes), slog.Default())
 }
 
 const expectedShow = "terminal length 0\nshow running-config | section ^(ip prefix-list |ip route |route-map |router bgp |end$)\nexit\n"
@@ -468,7 +468,7 @@ func TestRouterApply(t *testing.T) {
 				t.Fatal(err)
 			}
 			r.stop()
-			candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
+			candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
 			want := []string{expectedShow, "terminal length 0\nconfigure terminal\n" + candidate + "\nend\nexit\n", expectedShow}
 			if save {
 				want = append(want, "terminal length 0\nwrite memory\nexit\n")
@@ -498,7 +498,7 @@ func TestRouterIncremental(t *testing.T) {
 		}
 	}
 	r.stop()
-	want := otherRoute + "\n" + RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
+	want := otherRoute + "\n" + mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
 	if len(r.scripts) != 9 || strings.Join(r.running, "\n") != want {
 		t.Fatalf("scripts=%q state=%q", r.scripts, r.running)
 	}
@@ -604,7 +604,7 @@ func TestRouterHandshakeCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	r, cfg := startRouter(t, "", map[int]sshFault{1: {cancelHandshake: cancel}})
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
 	err := ApplyOverSSH(ctx, cfg, candidate, slog.Default())
 	r.stop()
 	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "ssh handshake canceled") || len(r.scripts) != 0 {
@@ -814,7 +814,7 @@ func TestRouterRenderDefaults(t *testing.T) {
 func TestExchangeHookFailure(t *testing.T) {
 	t.Parallel()
 	cfg := dialogueConfig()
-	candidate := RenderCandidate(cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
+	candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
 	calls := 0
 	cfg.Exchange = func(_ context.Context, script string) (string, string, error) {
 		calls++
@@ -826,5 +826,62 @@ func TestExchangeHookFailure(t *testing.T) {
 	cfg.BeforeApply = func() error { return context.Canceled }
 	if err := ApplyOverSSH(t.Context(), cfg, candidate, slog.Default()); !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatalf("error=%v calls=%d", err, calls)
+	}
+}
+
+func TestApplySessionOrder(t *testing.T) {
+	const save = "terminal length 0\nwrite memory\nexit\n"
+	for _, tc := range []struct {
+		probeErr   error
+		confirmErr error
+		wantErr    error
+		name       string
+		omit       string
+	}{
+		{name: "verified"},
+		{name: "probe failed", probeErr: context.Canceled, wantErr: context.Canceled},
+		{name: "verify failed", omit: permitLine, wantErr: ErrPostcheckFailed},
+		{name: "confirm failed", confirmErr: context.Canceled, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, cfg := startRouter(t, "", map[int]sshFault{2: {omit: tc.omit}})
+			candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
+			var steps []string
+			session := applySession{
+				cfg:       cfg,
+				candidate: candidate,
+				logger:    slog.Default(),
+				run: func(script string, check func() error) (shellResult, error) {
+					steps = append(steps, script)
+
+					return runSSHScript(t.Context(), cfg, script, check)
+				},
+				probe: func() error {
+					steps = append(steps, "probe")
+
+					return tc.probeErr
+				},
+				confirm: func() error {
+					steps = append(steps, "confirm")
+
+					return tc.confirmErr
+				},
+			}
+			err := session.execute()
+			r.stop()
+			want := []string{expectedShow, "probe"}
+			if tc.probeErr == nil {
+				want = append(want, "terminal length 0\nconfigure terminal\n"+candidate+"\nend\nexit\n", expectedShow)
+			}
+			if tc.probeErr == nil && tc.omit == "" {
+				want = append(want, "confirm")
+			}
+			if tc.wantErr == nil {
+				want = append(want, save)
+			}
+			if !errors.Is(err, tc.wantErr) || !slices.Equal(steps, want) {
+				t.Fatalf("steps=%q error=%v, want %q error=%v", steps, err, want, tc.wantErr)
+			}
+		})
 	}
 }

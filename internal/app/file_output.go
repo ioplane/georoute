@@ -58,7 +58,7 @@ func (o *multiOutput) stage(pol provenance.Policy, p netip.Prefix) error {
 	}
 	if p.Addr().Is6() {
 		o.count6++
-		if o.target == TargetFRR || o.target == TargetGoBGPFeed {
+		if targetSupportsIPv6(o.target) {
 			o.v6 = append(o.v6, p)
 		}
 
