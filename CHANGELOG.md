@@ -4,6 +4,13 @@ All notable changes to GeoRoute are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.2.1](https://github.com/ioplane/georoute/compare/v2.2.0...v2.2.1) (2026-12-27)
+
+### Fixed
+
+- In `.goreleaser.yml`, the `dockers_v2.tags` condition for `latest` now uses the documented GoReleaser v2 field `.Prerelease` instead of `.IsPrerelease`. This restores OCI image publishing for both stable and prerelease tags.
+- Before tagging a release, `cmd/repoquality` checks `.goreleaser.yml`. The `internal/repoquality` package decodes YAML scalars and statically validates each template’s AST with `text/template/parse`. The check fails on decoding errors and rejects unknown fields, nested field chains, `with`, `range`, `index`, `call` and named template definitions.
+
 ## [2.2.0](https://github.com/ioplane/georoute/compare/v2.1.0...v2.2.0) (2026-12-27)
 
 ### Added
