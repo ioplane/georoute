@@ -111,7 +111,7 @@ dockers_v2:
     tags:
       - "v{{ .Version }}"
       - "{{ .Version }}"
-      - "{{ if not .IsPrerelease }}latest{{ end }}"
+      - "{{ if not .Prerelease }}latest{{ end }}"
     platforms:
       - linux/amd64
       - linux/arm64

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"text/template"
 
 	"go.uber.org/goleak"
 )
@@ -458,6 +459,206 @@ jobs:
 	}
 }
 
+func TestGoReleaserTemplates(t *testing.T) {
+	t.Parallel()
+	raw, err := os.ReadFile("../../.goreleaser.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diags := checkGoReleaserTemplates(string(raw)); len(diags) != 0 {
+		t.Fatalf("release configuration rejected: %v", diags)
+	}
+
+	var latest int
+	for _, tag := range dockerTags(t, string(raw)) {
+		tmpl, err := template.New("tag").Option("missingkey=error").Parse(tag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		render := func(prerelease string) string {
+			var out strings.Builder
+			if err := tmpl.Execute(&out, goReleaserFields(prerelease)); err != nil {
+				t.Fatal(err)
+			}
+
+			return out.String()
+		}
+		stable, rc := render(""), render("rc.1")
+		if stable == "latest" {
+			latest++
+			if rc != "" {
+				t.Errorf("latest tag %q rendered %q for a prerelease", tag, rc)
+			}
+		} else if rc == "latest" {
+			t.Errorf("unexpected prerelease latest tag: %q", tag)
+		}
+	}
+	if latest != 1 {
+		t.Fatalf("expected one stable latest tag, got %d", latest)
+	}
+}
+
+func dockerTags(t *testing.T, content string) []string {
+	t.Helper()
+	var parents []releaseScalar
+	var tags []string
+	for s, msg := range releaseScalars(content) {
+		if msg != "" {
+			t.Fatalf("line %d: %s", s.line, msg)
+		}
+		for len(parents) > 0 && parents[len(parents)-1].indent >= s.indent {
+			if s.list && s.key == "" && parents[len(parents)-1].indent == s.indent {
+				break
+			}
+			parents = parents[:len(parents)-1]
+		}
+		if s.key != "" {
+			parents = append(parents, s)
+		} else if s.list && len(parents) == 2 && parents[0].key == "dockers_v2" && parents[1].key == "tags" {
+			tags = append(tags, s.value)
+		}
+	}
+
+	return tags
+}
+
+func TestDockerTagsScope(t *testing.T) {
+	t.Parallel()
+	config := `tags:
+  - latest
+dockers_v2:
+  - images:
+      - latest
+    tags:
+      - 'v{{ .Version }}'
+    labels:
+      tags:
+        - latest
+other:
+  tags:
+    - latest
+`
+	if got := dockerTags(t, config); !slices.Equal(got, []string{"v{{ .Version }}"}) {
+		t.Fatalf("unexpected Docker tags: %q", got)
+	}
+	equalIndent := "dockers_v2:\n  - tags:\n    - latest\n    labels:\n    - ignored\n"
+	if got := dockerTags(t, equalIndent); !slices.Equal(got, []string{"latest"}) {
+		t.Fatalf("unexpected equal-indent Docker tags: %q", got)
+	}
+}
+
+func TestGoReleaserRejectsInvalidTemplates(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ value, want string }{
+		{"{{ .Version }}-{{ .Unknown }}", "Unknown"},
+		{`"\u007b\u007b .Unknown }}"`, "Unknown"},
+		{`"\x7b\U0000007b .Unknown \x7d\u007d"`, "Unknown"},
+		{`'{{ if eq .Arch "arm64" }}{{ .Unknown }}{{ end }}'`, "Unknown"},
+		{`'{{ index . "Unknown" }}'`, "index"},
+		{`'{{ if false }}{{ call .Version }}{{ end }}'`, "call"},
+		{`'{{ if false }}{{ .Version.Bad }}{{ end }}'`, "Bad"},
+		{`'{{ if false }}{{ (.Version).Bad }}{{ end }}'`, "Bad"},
+		{`'{{ if false }}{{ (.Unknown).Version }}{{ end }}'`, "Unknown"},
+		{`'{{ if .Version }}ok{{ else }}{{ $.Unknown }}{{ end }}'`, "Unknown"},
+		{`'{{ if false }}{{ $v := (.Unknown | printf "%s") }}{{ end }}'`, "Unknown"},
+		{`'{{ if eq .Arch "arm64" }}{{ with .Version }}{{ .ProjectName }}{{ end }}{{ end }}'`, "with and range actions"},
+		{`'{{ range .Version }}{{ end }}'`, "with and range actions"},
+		{`'{{ if false }}{{ template "other" . }}{{ end }}'`, "template"},
+		{`'{{ block "extra" . }}ok{{ end }}'`, "template"},
+		{`'{{ define "other" }}{{ .Unknown }}{{ end }}'`, "template"},
+		{`'{{ define "release" }}latest{{ end }}'`, "named release templates"},
+		{`'{{ define "\x00goreleaser-root" }}latest{{ end }}'`, "named release templates"},
+		{`'{{ if .Prerelease }}{{ len .IsSnapshot }}{{ end }}'`, `Prerelease="rc.1"`},
+		{`'{{ if not .Prerelease }}{{ len .IsSnapshot }}{{ end }}'`, `Prerelease=""`},
+		{`"\q{{ .Version }}"`, "escape"},
+		{`"\uD800"`, "Unicode"},
+		{`"{{ .Version }}`, "unterminated"},
+		{`'{{ .Version }}`, "unterminated"},
+		{`'{{ .Version }}' extra`, "trailing"},
+		{`"\u007d\u007d"`, "}}"},
+		{`"\xZZ"`, "hex"},
+		{`["\u007b\u007b .Unknown }}"]`, "unsupported"},
+		{`- "\u007b\u007b .Unknown }}"`, "unsupported"},
+		{`nested: "\u007b\u007b .Unknown }}"`, "mapping"},
+		{`|2`, "header"},
+		{"|\n     \n\n  text\n", "leading blank line"},
+		{"{{ if .Prerelease }}{{ .OnlyRC }}{{ end }}", "OnlyRC"},
+		{"{{ if not .Prerelease }}{{ .OnlyStable }}{{ end }}", "OnlyStable"},
+		{"{{ if .Prerelease }}", "unexpected EOF"},
+		{"{{ .Version", "unclosed action"},
+	} {
+		diags := checkGoReleaserTemplates("# {{ .Ignored }}\nname_template: " + tc.value)
+		if len(diags) != 1 || diags[0].Rule != ruleGoReleaserTemplate || diags[0].Line != 2 ||
+			!strings.Contains(diags[0].Message, tc.want) || strings.ContainsRune(diags[0].Message, '\x00') {
+			t.Errorf("%q: expected %q at line 2, got %v", tc.value, tc.want, diags)
+		}
+	}
+}
+
+func TestGoReleaserScalarValues(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ raw, want string }{
+		{`name: 'it''s # {{ .Arch }}' # {{ .Ignored }}`, "it's # {{ .Arch }}"},
+		{`name: "{{ if eq .Arch \"amd64\" }}\\\n\r\t{{ end }}"`, "{{ if eq .Arch \"amd64\" }}\\\n\r\t{{ end }}"},
+		{`name: "\x7b\u007b .Version \U0000007d\x7d"`, "{{ .Version }}"},
+		{`- v{{ .Version }}#suffix # {{ .Ignored }}`, "v{{ .Version }}#suffix"},
+		{`name: 'defined-{{ .Version }}'`, "defined-{{ .Version }}"},
+		{"name: don't skip\t# {{ .Ignored }}", "don't skip"},
+		{`name: '{{ $v := $.Version }}{{ $v }}{{ (.).Arch }}'`, "{{ $v := $.Version }}{{ $v }}{{ (.).Arch }}"},
+		{"- name: |-\n    # {{ .Version }}\n    next\n", "# {{ .Version }}\nnext"},
+		{"name: |\r\n  first\r\n  next\r\n\r\n", "first\nnext\n"},
+		{"name: |+\n  first\n\n", "first\n\n"},
+		{"name: >-\n  one\n  two\n\n  three\n    four\n  five\n", "one two\nthree\n  four\nfive"},
+		{"name: >\n  first\n  next\n\n", "first next\n"},
+		{"name: >+\n  first\n  next\n\n", "first next\n\n"},
+		{"name: |\n  last", "last"},
+		{"name: |-\n    first\n  # {{ .Ignored }}\n", "first"},
+		{"name: |-\n  \n  first\n", "\nfirst"},
+	} {
+		var got []string
+		for s, msg := range releaseScalars(tc.raw) {
+			if msg != "" {
+				t.Fatalf("%q: %s", tc.raw, msg)
+			}
+			got = append(got, s.value)
+		}
+		if !slices.Equal(got, []string{tc.want}) {
+			t.Errorf("%q: got %q, want %q", tc.raw, got, tc.want)
+		}
+		if diags := checkGoReleaserTemplates(tc.raw); len(diags) != 0 {
+			t.Errorf("%q: valid template rejected: %v", tc.raw, diags)
+		}
+	}
+}
+
+func TestGoReleaserScalarBoundaries(t *testing.T) {
+	t.Parallel()
+	config := "name: >-\n  valid\n  {{ .Version }}\nnext: |\n\n  heading\n  {{ .Unknown }}\n" +
+		`"\u007b\u007b .BadKey }}": "{{ .BadValue }}"`
+	diags := checkGoReleaserTemplates(config)
+	if len(diags) != 3 || diags[0].Line != 7 || diags[1].Line != 8 || diags[2].Line != 8 {
+		t.Fatalf("expected three diagnostics on lines 7, 8, 8, got %v", diags)
+	}
+	if got := checkGoReleaserTemplates("# comment\rname: '{{ .Unknown }}'"); len(got) != 1 || got[0].Line != 2 {
+		t.Fatalf("expected unknown field after CR on line 2, got %v", got)
+	}
+}
+
+func TestGoReleaserBlockTemplates(t *testing.T) {
+	t.Parallel()
+	for _, style := range []string{"|", ">", "|-", ">-", "|+", ">+"} {
+		config := "tags:\n  - " + style + " # header\n    {{ if .Prerelease }}\n    # {{ .Version }}\n    {{ end }}\n  - stable\n"
+		if diags := checkGoReleaserTemplates(config); len(diags) != 0 {
+			t.Errorf("%s: valid block rejected: %v", style, diags)
+		}
+		bad := strings.Replace(config, ".Version", ".Unknown", 1)
+		diags := checkGoReleaserTemplates(bad)
+		if len(diags) != 1 || diags[0].Line != 4 || !strings.Contains(diags[0].Message, "Unknown") {
+			t.Errorf("%s: expected Unknown on line 4, got %v", style, diags)
+		}
+	}
+}
+
 func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
@@ -492,6 +693,7 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 
 	writeRepoFile("go.mod", "module github.com/ioplane/georoute\n\ngo 1.27.5\n")
 	writeRepoFile("cmd/georoute/main.go", "package main\n\nfunc main() {}\n")
+	writeRepoFile(goReleaserPath, "version: 2\ntags:\n  - '{{ if not .Prerelease }}latest{{ end }}'\n")
 	writeRepoFile("docs/en/index.md", "# Docs\n\n```text\nok\n```\n")
 	writeRepoFile("docs/ru/index.md", "# Документация\n\n```text\nok\n```\n")
 	writeRepoFile(".github/workflows/ci.yml", "name: CI\npermissions:\n  contents: read\njobs:\n  t:\n    runs-on: blacksmith-4vcpu-ubuntu-2404\n    steps:\n      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1\n      - run: go test ./...\n")
@@ -514,6 +716,17 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 		t.Fatalf("expected 0 diagnostics and 1 Go file, got %+v", report)
 	}
 
+	writeRepoFile(goReleaserPath, "version: 2\ntags:\n  - '{{ if not .IsPrerelease }}latest{{ end }}'\n")
+	report, err = CheckRepository(t.Context(), Options{Root: dir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Diagnostics) != 1 || report.Diagnostics[0].Path != goReleaserPath ||
+		report.Diagnostics[0].Line != 3 || !strings.Contains(report.Diagnostics[0].Message, "IsPrerelease") {
+		t.Fatalf("expected invalid GoReleaser tag diagnostic, got %+v", report.Diagnostics)
+	}
+	writeRepoFile(goReleaserPath, "version: 2\n")
+
 	// Introduce a deliberate violation and prove the gate rejects it.
 	writeRepoFile("docs/en/index.md", "# Broken\n\n```\nuntagged\n```\n")
 	report, err = CheckRepository(context.Background(), Options{
@@ -529,7 +742,7 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 		t.Fatal("quality gate accepted deliberately invalid fixture")
 	}
 
-	// Restore valid docs and prove NUL, invalid UTF-8, and oversize workflow YAMLs fail CheckRepository.
+	// Restore valid docs and prove NUL, invalid UTF-8, and oversize YAML files fail CheckRepository.
 	writeRepoFile("docs/en/index.md", "# Docs\n\n```text\nok\n```\n")
 	for _, badRaw := range []struct {
 		name    string
@@ -540,6 +753,7 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 		{name: "oversize >8MiB", payload: strings.Repeat("#", maxScannedFileBytes+1)},
 	} {
 		writeRepoFile(".github/workflows/ci.yml", badRaw.payload)
+		writeRepoFile(goReleaserPath, badRaw.payload)
 		badReport, badErr := CheckRepository(context.Background(), Options{
 			Root:               dir,
 			LinearHistoryBase:  "ROOT",
@@ -549,8 +763,9 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 		if badErr != nil {
 			t.Fatalf("CheckRepository %s workflow error: %v", badRaw.name, badErr)
 		}
-		if len(badReport.Diagnostics) != 1 || badReport.Diagnostics[0].Rule != ruleWorkflowBlockYAML {
-			t.Fatalf("%s: expected workflow-block-yaml diagnostic, got %+v",
+		if len(badReport.Diagnostics) != 2 || badReport.Diagnostics[0].Rule != ruleWorkflowBlockYAML ||
+			badReport.Diagnostics[1].Rule != ruleGoReleaserTemplate {
+			t.Fatalf("%s: expected workflow and GoReleaser diagnostics, got %+v",
 				badRaw.name, badReport.Diagnostics)
 		}
 	}
