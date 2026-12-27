@@ -4,6 +4,13 @@
 Формат основан на [Keep a Changelog](https://keepachangelog.com/ru/1.1.0/),
 версионирование следует [SemVer](https://semver.org/lang/ru/spec/v2.0.0.html).
 
+## [2.2.1](https://github.com/ioplane/georoute/compare/v2.2.0...v2.2.1) (2026-12-27)
+
+### Исправлено
+
+- В файле `.goreleaser.yml` условие для тега `latest` в `dockers_v2.tags` теперь использует документированное поле GoReleaser v2 `.Prerelease` вместо `.IsPrerelease`. Это восстанавливает публикацию образов OCI для тегов стабильных и предварительных выпусков.
+- До создания тега выпуска `cmd/repoquality` проверяет `.goreleaser.yml`. Пакет `internal/repoquality` декодирует скалярные значения YAML и статически проверяет синтаксическое дерево (AST) каждого шаблона с помощью `text/template/parse`. Проверка завершается ошибкой при сбое декодирования и отклоняет неизвестные поля, вложенные цепочки полей, `with`, `range`, `index`, `call` и определения именованных шаблонов.
+
 ## [2.2.0](https://github.com/ioplane/georoute/compare/v2.1.0...v2.2.0) (2026-12-27)
 
 ### Добавлено
