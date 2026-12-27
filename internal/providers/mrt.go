@@ -32,9 +32,13 @@ const (
 	maxMRTRecordBytes       = 16 << 20
 	maxMRTDecompressedBytes = 2048 << 20
 	bgpAttrExtLenBit        = 0x10
+	bgpAttrTransitiveBit    = 0x40
 	bgpAttrTypeASPath       = 2
+	bgpAttrHeaderLen        = 3
+	asPathSegSet            = 1
 	asPathSegSequence       = 2
-	asPathSegConfedSeq      = 3
+	asPathSegConfedSet      = 4
+	asPathSegHeaderLen      = 2
 	bzip2Magic0             = 'B'
 	bzip2Magic1             = 'Z'
 	bitsPerByte             = 8
@@ -57,7 +61,7 @@ type MRTConfig struct {
 }
 
 // FetchMRT downloads or opens MRT RIB dumps (discovering collector URLs through
-// BGPKIT Broker when Collectors is set) and extracts DFZ prefixes and target-ASN routes.
+// BGPKIT Broker when Collectors is set) and extracts DFZ routes and target-ASN observations.
 func FetchMRT(ctx context.Context, fetcher *Fetcher, cfg MRTConfig) (*Snapshot, error) {
 	ttl := cfg.CacheTTL
 	if ttl <= 0 {
@@ -229,7 +233,7 @@ func openMRTDecompressed(path string) (io.Reader, func(), error) {
 }
 
 // ParseMRTTableDumpV2 streams an RFC 6396 TABLE_DUMP_V2 RIB dump, collecting all
-// DFZ-announced prefixes and emitting SourceBGPRPKI observations for prefixes
+// DFZ routes and emitting SourceBGPRPKI observations for prefixes
 // originated by targetASNs.
 func ParseMRTTableDumpV2(
 	r io.Reader,
@@ -337,11 +341,6 @@ func parseMRTRIBUnicast(
 	if !ok {
 		return fmt.Errorf("%w: invalid NLRI prefix", ErrFormat)
 	}
-	if p.Bits() == 0 {
-		return nil
-	}
-	snap.DFZPrefixes = append(snap.DFZPrefixes, p)
-
 	entryCount := int(binary.BigEndian.Uint16(body[5+octets : 7+octets]))
 	rest := body[7+octets:]
 	return extractRIBOrigins(rest, entryCount, p, targetCC, targetASNs, snap)
@@ -385,77 +384,96 @@ func extractRIBOrigins(
 		if offset+attrLen > len(rest) {
 			return fmt.Errorf("%w: truncated BGP attributes in RIB entry", ErrFormat)
 		}
-		if len(targetASNs) > 0 && targetCC != "" {
-			originASN := extractOriginASN4(rest[offset : offset+attrLen])
-			if pt, match := targetASNs[originASN]; match && originASN != 0 && !emitted[originASN] {
-				emitted[originASN] = true
-				snap.Observations = append(snap.Observations, provenance.Observation{
-					Prefix:    prefix,
-					Source:    provenance.SourceBGPRPKI,
-					Country:   targetCC,
-					Policy:    provenance.Policy201,
-					Provider:  pt,
-					OriginASN: originASN,
-				})
-			}
+		originASN, err := extractOriginASN4(rest[offset : offset+attrLen])
+		if err != nil {
+			return err
 		}
 		offset += attrLen
+		if prefix.Bits() == 0 || originASN == 0 || emitted[originASN] {
+			continue
+		}
+		emitted[originASN] = true
+		snap.DFZRoutes = append(snap.DFZRoutes, provenance.DFZRoute{Prefix: prefix, OriginASN: originASN})
+		if pt, match := targetASNs[originASN]; match && targetCC != "" {
+			snap.Observations = append(snap.Observations, provenance.Observation{
+				Prefix:    prefix,
+				Source:    provenance.SourceBGPRPKI,
+				Country:   targetCC,
+				Policy:    provenance.Policy201,
+				Provider:  pt,
+				OriginASN: originASN,
+			})
+		}
+	}
+	if offset != len(rest) {
+		return fmt.Errorf("%w: trailing RIB entry data", ErrFormat)
 	}
 
 	return nil
 }
 
-// extractOriginASN4 walks 4-byte-ASN BGP path attributes (RFC 6396 §4.3.4) and
-// returns the trailing AS_SEQUENCE origin ASN, or 0 if absent / AS_SET-terminated.
-func extractOriginASN4(attrs []byte) uint32 {
-	i := 0
-	for i+3 <= len(attrs) {
-		flags := attrs[i]
-		typeCode := attrs[i+1]
-		i += 2
-		var length int
+// Validate the complete attribute list before accepting even a well-formed AS_PATH.
+func extractOriginASN4(attrs []byte) (uint32, error) {
+	var path []byte
+	for len(attrs) > 0 {
+		if len(attrs) < bgpAttrHeaderLen {
+			return 0, fmt.Errorf("%w: truncated BGP attribute header", ErrFormat)
+		}
+		flags, code := attrs[0], attrs[1]
+		header, length := bgpAttrHeaderLen, int(attrs[2])
 		if flags&bgpAttrExtLenBit != 0 {
-			if i+2 > len(attrs) {
-				return 0
+			header++
+			if len(attrs) < header {
+				return 0, fmt.Errorf("%w: truncated BGP extended length", ErrFormat)
 			}
-			length = int(binary.BigEndian.Uint16(attrs[i : i+2]))
-			i += 2
-		} else {
-			length = int(attrs[i])
-			i++
+			length = int(binary.BigEndian.Uint16(attrs[2:header]))
 		}
-		if i+length > len(attrs) {
-			return 0
+		if header+length > len(attrs) {
+			return 0, fmt.Errorf("%w: truncated BGP attribute value", ErrFormat)
 		}
-		if typeCode == bgpAttrTypeASPath {
-			return parseASPath4Origin(attrs[i : i+length])
+		if code == bgpAttrTypeASPath {
+			if path != nil || flags&^bgpAttrExtLenBit != bgpAttrTransitiveBit {
+				return 0, fmt.Errorf("%w: duplicate AS_PATH or invalid flags", ErrFormat)
+			}
+			path = attrs[header : header+length]
 		}
-		i += length
+		attrs = attrs[header+length:]
 	}
 
-	return 0
+	return parseASPath4Origin(path)
 }
 
-func parseASPath4Origin(asPath []byte) uint32 {
+// Only a final AS_SEQUENCE on a set-free path supplies an explicit origin.
+func parseASPath4Origin(path []byte) (uint32, error) {
 	var origin uint32
-	i := 0
-	for i+2 <= len(asPath) {
-		segType := asPath[i]
-		count := int(asPath[i+1])
-		i += 2
-		segBytes := count * fourByteASNLen
-		if count <= 0 || i+segBytes > len(asPath) {
-			return 0
+	eligible := true
+	hasSet := false
+	for len(path) > 0 {
+		if len(path) < asPathSegHeaderLen {
+			return 0, fmt.Errorf("%w: truncated AS_PATH segment header", ErrFormat)
 		}
-		if segType == asPathSegSequence || segType == asPathSegConfedSeq {
-			lastOffset := i + (count-1)*fourByteASNLen
-			origin = binary.BigEndian.Uint32(asPath[lastOffset : lastOffset+fourByteASNLen])
-		} else {
-			// Trailing AS_SET produces an ambiguous origin per RFC 6811 §2.
+		kind, count := path[0], int(path[1])
+		path = path[asPathSegHeaderLen:]
+		if kind < asPathSegSet || kind > asPathSegConfedSet || count == 0 || count*fourByteASNLen > len(path) {
+			return 0, fmt.Errorf("%w: invalid AS_PATH segment", ErrFormat)
+		}
+		for range count {
+			origin = binary.BigEndian.Uint32(path[:fourByteASNLen])
+			path = path[fourByteASNLen:]
+			if !provenance.ValidDFZASN(origin) {
+				eligible = false
+			}
+		}
+		if kind == asPathSegSet || kind == asPathSegConfedSet {
+			hasSet = true
+		}
+		if kind != asPathSegSequence {
 			origin = 0
 		}
-		i += segBytes
+	}
+	if hasSet || !eligible {
+		return 0, nil
 	}
 
-	return origin
+	return origin, nil
 }

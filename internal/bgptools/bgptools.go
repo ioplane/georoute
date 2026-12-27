@@ -274,7 +274,7 @@ func collectTableObservations(
 	matched := 0
 	err := scanBGP(r, maxTable, func(line []byte) error {
 		var row bgpTableRow
-		if json.Unmarshal(line, &row, json.RejectUnknownMembers(true)) != nil || row.ASN == 0 {
+		if json.Unmarshal(line, &row, json.RejectUnknownMembers(true)) != nil || !provenance.ValidDFZASN(row.ASN) {
 			return ErrData
 		}
 		p, parseErr := netip.ParsePrefix(row.CIDR)
@@ -284,7 +284,7 @@ func collectTableObservations(
 		if p.Bits() == 0 {
 			return nil
 		}
-		snap.DFZPrefixes = append(snap.DFZPrefixes, p)
+		snap.DFZRoutes = append(snap.DFZRoutes, provenance.DFZRoute{Prefix: p, OriginASN: row.ASN})
 		if want[row.ASN] {
 			if matched >= maxBGPPrefixes {
 				return ErrData

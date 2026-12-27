@@ -7,11 +7,15 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"go.uber.org/goleak"
+
+	"github.com/ioplane/georoute/internal/provenance"
+	"github.com/ioplane/georoute/internal/providers"
 )
 
 func TestMain(m *testing.M) {
@@ -89,6 +93,48 @@ func TestBGPInvalidData(t *testing.T) {
 	}
 	if scanBGP(strings.NewReader("abc\ndef"), 6, func([]byte) error { return nil }) == nil {
 		t.Fatal("accepted oversized stream")
+	}
+}
+
+func TestCollectMultiSourceDFZOrigins(t *testing.T) {
+	t.Parallel()
+	const first = `{"CIDR":"192.0.2.0/24","ASN":64496}` + "\n"
+	for _, tc := range []struct {
+		name string
+		row  string
+		bad  bool
+	}{
+		{"non-target origin", `{"CIDR":"192.0.2.0/24","ASN":65536}`, false},
+		{"AS0", `{"CIDR":"192.0.2.0/24","ASN":0}`, true},
+		{"missing ASN", `{"CIDR":"192.0.2.0/24"}`, true},
+		{"string ASN", `{"CIDR":"192.0.2.0/24","ASN":"64496"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := Config{CacheDir: t.TempDir(), ASNs: "64496", UserAgent: "test ops@example.org"}
+			for name, data := range map[string]string{
+				"asns.csv":    "asn,name,class\nAS64496,Test,Unknown",
+				"table.jsonl": first + tc.row,
+			} {
+				if err := os.WriteFile(filepath.Join(cfg.CacheDir, name), []byte(data), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			snap, err := CollectMultiSource(t.Context(), cfg, "UZ", providers.NewSnapshot())
+			if tc.bad {
+				if !errors.Is(err, ErrData) || snap != nil {
+					t.Fatalf("invalid row produced %+v, %v", snap, err)
+				}
+
+				return
+			}
+			p := netip.MustParsePrefix("192.0.2.0/24")
+			want := []provenance.DFZRoute{{Prefix: p, OriginASN: 64496}, {Prefix: p, OriginASN: 65536}}
+			if err != nil || !slices.Equal(snap.DFZRoutes, want) || len(snap.Observations) != 1 ||
+				snap.Observations[0].OriginASN != 64496 {
+				t.Fatalf("unexpected origins: %+v, %v", snap, err)
+			}
+		})
 	}
 }
 

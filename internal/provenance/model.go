@@ -238,6 +238,19 @@ func isUpperASCII(ch byte) bool {
 	return ch >= 'A' && ch <= 'Z'
 }
 
+// DFZRoute keeps the announced prefix and its origin together until RPKI validation.
+type DFZRoute struct {
+	Prefix    netip.Prefix
+	OriginASN uint32
+}
+
+// ValidDFZASN excludes AS0 and the reserved last ASNs (RFC 7607 and RFC 7300).
+func ValidDFZASN(asn uint32) bool {
+	const last16 = 1<<16 - 1
+
+	return asn != 0 && asn != last16 && asn != ^uint32(0)
+}
+
 // MergeOptions configures multi-source sweep-line resolution for a target country.
 type MergeOptions struct {
 	VRPs                   *VRPTable
@@ -245,7 +258,7 @@ type MergeOptions struct {
 	TraceOracle            func(start bool) // Optional synchronous entry and exit notification per family.
 	TargetCountry          string
 	AdditionalExclusions   []netip.Prefix
-	DFZAnnounced           []netip.Prefix
+	DFZAnnounced           []DFZRoute
 	ExcludeSpecialUse      bool
 	ExcludeDocumentation   bool
 	StrictIPv6Global       bool

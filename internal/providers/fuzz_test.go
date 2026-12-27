@@ -53,17 +53,22 @@ func FuzzParseMRTTableDumpV2(f *testing.F) {
 		0, 0, // view name len
 		0, 0, // peer count 0
 	})
-	f.Add(buildSyntheticMRTTableDumpV2(netip.MustParsePrefix("192.0.2.0/25"), 64496))
+	f.Add(buildMRTEntries(netip.MustParsePrefix("192.0.2.0/25"), mrtASPath(64496)))
 
 	targetASNs := map[uint32]provenance.ProviderType{64496: provenance.ProviderISP}
 	f.Fuzz(func(t *testing.T, raw []byte) {
 		snap, err := ParseMRTTableDumpV2(bytes.NewReader(raw), "UZ", targetASNs)
 		if err != nil {
+			if snap != nil {
+				t.Fatalf("published MRT snapshot on error: %v", err)
+			}
+
 			return
 		}
-		for _, p := range snap.DFZPrefixes {
-			if !p.IsValid() || p != p.Masked() {
-				t.Fatalf("ParseMRTTableDumpV2 emitted non-canonical DFZ prefix %v", p)
+		for _, route := range snap.DFZRoutes {
+			p := route.Prefix
+			if !p.IsValid() || p != p.Masked() || p.Bits() == 0 || !provenance.ValidDFZASN(route.OriginASN) {
+				t.Fatalf("ParseMRTTableDumpV2 emitted invalid DFZ route %+v", route)
 			}
 		}
 		for _, o := range snap.Observations {

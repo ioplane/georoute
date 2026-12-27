@@ -1,6 +1,7 @@
 package provenance
 
 import (
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
@@ -150,7 +151,7 @@ func TestProviderClassificationAndDFZIntersection(t *testing.T) {
 	res, err := Merge(obs, MergeOptions{
 		TargetCountry:          "UZ",
 		ExcludedProviderTypes:  map[ProviderType]bool{ProviderVPN: true},
-		DFZAnnounced:           []netip.Prefix{netip.MustParsePrefix("198.51.100.0/25")},
+		DFZAnnounced:           []DFZRoute{{Prefix: netip.MustParsePrefix("198.51.100.0/25"), OriginASN: 64496}},
 		RequireDFZAnnounced:    true,
 		AssignPolicyByProvider: true,
 	})
@@ -160,6 +161,135 @@ func TestProviderClassificationAndDFZIntersection(t *testing.T) {
 	want := []netip.Prefix{netip.MustParsePrefix("198.51.100.0/25")}
 	if !slices.Equal(res.IPv4, want) {
 		t.Fatalf("IPv4 = %v, want %v", res.IPv4, want)
+	}
+}
+
+func TestDFZOriginValidation(t *testing.T) {
+	t.Parallel()
+	p := netip.MustParsePrefix("192.0.2.0/24")
+	other := netip.MustParsePrefix("198.51.100.0/24")
+	vrps, err := NewVRPTable([]VRP{{Prefix: p, ASN: 64496, MaxLength: 24}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := DFZRoute{Prefix: p, OriginASN: 64496}
+	invalid := DFZRoute{Prefix: p, OriginASN: 64497}
+	zero := DFZRoute{Prefix: p}
+	obs := []Observation{
+		{Prefix: p, Source: SourceDBIP, Country: "UZ"},
+		{Prefix: other, Source: SourceDBIP, Country: "UZ"},
+	}
+	for _, tc := range []struct {
+		name   string
+		routes []DFZRoute
+		want   []netip.Prefix
+		reject bool
+	}{
+		{"empty", nil, nil, true},
+		{"invalid only", []DFZRoute{invalid}, nil, true},
+		{"invalid and AS0", []DFZRoute{invalid, zero}, nil, true},
+		{"valid then invalid", []DFZRoute{valid, invalid}, []netip.Prefix{p}, true},
+		{"invalid then valid", []DFZRoute{invalid, valid}, []netip.Prefix{p}, true},
+		{"not found", []DFZRoute{{Prefix: other, OriginASN: 65536}}, []netip.Prefix{other}, true},
+		{"AS0", []DFZRoute{zero}, nil, false},
+		{"AS0 not found", []DFZRoute{{Prefix: other}}, nil, true},
+		{"reserved 16-bit", []DFZRoute{{Prefix: p, OriginASN: uint32(^uint16(0))}}, nil, false},
+		{"reserved 32-bit", []DFZRoute{{Prefix: p, OriginASN: ^uint32(0)}}, nil, false},
+		{"validation off", []DFZRoute{invalid}, []netip.Prefix{p}, false},
+		{"over maxLength before aggregation", []DFZRoute{
+			{Prefix: netip.MustParsePrefix("192.0.2.0/25"), OriginASN: 64496},
+			{Prefix: netip.MustParsePrefix("192.0.2.128/25"), OriginASN: 64496},
+		}, nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			var trace []bool
+			res, mergeErr := Merge(obs, MergeOptions{
+				TargetCountry: "UZ", RequireDFZAnnounced: true, DFZAnnounced: tc.routes,
+				VRPs: vrps, RejectRPKIInvalid: tc.reject,
+				TraceOracle: func(start bool) { trace = append(trace, start) },
+			})
+			if mergeErr != nil || !slices.Equal(res.IPv4, tc.want) || !slices.Equal(res.ByPolicyV4[Policy201], tc.want) {
+				t.Fatalf("got %+v, %v, want %v", res, mergeErr, tc.want)
+			}
+			if !slices.Equal(trace, []bool{true, false}) {
+				t.Fatalf("oracle trace: %v", trace)
+			}
+		})
+	}
+}
+
+func TestDFZInvalidPrefixDiscardsMerge(t *testing.T) {
+	t.Parallel()
+	p := netip.MustParsePrefix("192.0.2.0/24")
+	res, err := Merge([]Observation{{Prefix: p, Source: SourceRIR, Country: "UZ"}}, MergeOptions{
+		TargetCountry: "UZ", RequireDFZAnnounced: true,
+		DFZAnnounced: []DFZRoute{{Prefix: p, OriginASN: 64496}, {Prefix: netip.MustParsePrefix("192.0.2.1/24")}},
+	})
+	if !errors.Is(err, ErrInvalidObservation) || res.IPv4 != nil || res.ByPolicyV4 != nil {
+		t.Fatalf("noncanonical DFZ route produced %+v, %v", res, err)
+	}
+}
+
+func TestDFZPolicyBoundaries(t *testing.T) {
+	t.Parallel()
+	parent := netip.MustParsePrefix("2001:db8::/48")
+	first := netip.MustParsePrefix("2001:db8::/50")
+	second := netip.MustParsePrefix("2001:db8:0:4000::/50")
+	third := netip.MustParsePrefix("2001:db8:0:8000::/50")
+	block := netip.MustParsePrefix("2001:db8:0:9000::/52")
+	obs := []Observation{
+		{Prefix: parent, Source: SourceRIR, Country: "UZ"},
+		{Prefix: second, Source: SourceGeofeed, Country: "UZ", Policy: Policy202},
+		{Prefix: third, Source: SourceGeofeed, Country: "UZ", Policy: Policy203},
+		{Prefix: block, Source: SourceIP2Proxy, Policy: PolicyBlock},
+	}
+	left := netip.MustParsePrefix("2001:db8::/49")
+	right := netip.MustParsePrefix("2001:db8:0:8000::/51")
+	res, err := Merge(obs, MergeOptions{
+		TargetCountry: "UZ", RequireDFZAnnounced: true,
+		DFZAnnounced: []DFZRoute{{Prefix: left, OriginASN: 64496}, {Prefix: right, OriginASN: 65536}},
+	})
+	last := netip.MustParsePrefix("2001:db8:0:8000::/52")
+	if err != nil || !slices.Equal(res.IPv6, []netip.Prefix{left, last}) || len(res.ByPolicyV6) != 3 {
+		t.Fatalf("unexpected DFZ intersection: %+v, %v", res, err)
+	}
+	for pol, want := range map[Policy]netip.Prefix{Policy201: first, Policy202: second, Policy203: last} {
+		if !slices.Equal(res.ByPolicyV6[pol], []netip.Prefix{want}) {
+			t.Fatalf("policy %s: got %v, want %v", pol, res.ByPolicyV6[pol], want)
+		}
+	}
+}
+
+func TestDFZOracleDetectsMissingAndExtraCoverage(t *testing.T) {
+	t.Parallel()
+	parent := netip.MustParsePrefix("203.0.113.0/24")
+	inside := netip.MustParsePrefix("203.0.113.64/26")
+	start, end := prefixBounds(parent)
+	whole := []netip.Prefix{parent}
+	part := []netip.Prefix{inside}
+	for _, tc := range []struct {
+		byPolicy map[Policy][]netip.Prefix
+		name     string
+		dfz      []netip.Prefix
+		out      []netip.Prefix
+	}{
+		{nil, "missing interior DFZ island", part, nil},
+		{map[Policy][]netip.Prefix{Policy201: whole}, "outside DFZ", part, whole},
+		{map[Policy][]netip.Prefix{Policy202: part}, "wrong policy", part, part},
+		{map[Policy][]netip.Prefix{Policy201: whole, Policy203: part}, "overlapping policies", whole, whole},
+		{map[Policy][]netip.Prefix{PolicyBlock: part}, "published block", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := verifySweepOracle(sweepOracle{
+				intervals: []sweepInterval{{start: start, end: end, country: "UZ", policy: Policy201}},
+				byPolicy:  tc.byPolicy, targetCountry: "UZ", out: tc.out, dfz: tc.dfz, is4: true, requireDFZ: true,
+			})
+			if !errors.Is(err, ErrOracleMismatch) {
+				t.Fatalf("expected oracle mismatch, got %v", err)
+			}
+		})
 	}
 }
 

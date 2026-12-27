@@ -22,9 +22,12 @@ func BenchmarkVerifySweepOracleScaling(b *testing.B) {
 				}
 			}
 
+			oracle := sweepOracle{
+				byPolicy: map[Policy][]netip.Prefix{Policy201: out}, targetCountry: "UZ", intervals: intervals, out: out,
+			}
 			b.ReportAllocs()
 			for b.Loop() {
-				if err := verifySweepOracle(intervals, out, "UZ", false); err != nil {
+				if err := verifySweepOracle(oracle); err != nil {
 					b.Fatal(err)
 				}
 			}

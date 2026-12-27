@@ -174,6 +174,10 @@ func writeVRPs(w io.Writer, size int) error {
 	for i := 0; ; i++ {
 		p := corpusPrefix(i, 0, 0)
 		row := fmt.Sprintf(`%s{"asn":64496,"prefix":"%s","maxLength":%d}`, sep, p, p.Addr().BitLen())
+		// Authorize the first non-target MRT origin in each family, even at minimum scale.
+		if i < 2 {
+			row += fmt.Sprintf(`,{"asn":64511,"prefix":"%s"}`, corpusPrefix(i, 0, 1))
+		}
 		if len(row) > left {
 			_, err = io.WriteString(w, "]}"+strings.Repeat(" ", left))
 
@@ -442,8 +446,8 @@ func (p *cycleProfile) run(tb testing.TB, fetcher *providers.Fetcher) {
 	}
 	snap.Merge(rib)
 	p.finish(tb, "dfz", start)
-	if len(snap.DFZPrefixes) != p.Scale.MRTPrefixes {
-		tb.Fatalf("unexpected DFZ count %d", len(snap.DFZPrefixes))
+	if len(snap.DFZRoutes) != p.Scale.MRTPrefixes {
+		tb.Fatalf("unexpected DFZ count %d", len(snap.DFZRoutes))
 	}
 
 	start = startPhase(tb)
@@ -460,7 +464,7 @@ func (p *cycleProfile) run(tb testing.TB, fetcher *providers.Fetcher) {
 	enrichObservationsFromASNCatalog(snap.Observations, snap.ASNs)
 	result, err := provenance.Merge(snap.Observations, provenance.MergeOptions{
 		TargetCountry: f.Country, VRPs: vrps, RejectRPKIInvalid: true, AssignPolicyByProvider: true,
-		AdditionalExclusions: blocks, DFZAnnounced: snap.DFZPrefixes, RequireDFZAnnounced: p.DFZ,
+		AdditionalExclusions: blocks, DFZAnnounced: snap.DFZRoutes, RequireDFZAnnounced: p.DFZ,
 		TraceOracle: func(enter bool) {
 			if enter {
 				p.Calls++
@@ -500,12 +504,11 @@ func (p *cycleProfile) validate(tb testing.TB, result provenance.MergeResult, bl
 	tb.Helper()
 	for _, name := range []string{"ingest", "dfz", "rpki", "merge", "oracle", "render", "total"} {
 		phase, ok := p.Phases[name]
-		skipped := name == "oracle" && p.DFZ
-		if !ok || phase.CPUNS < 0 || (!skipped && phase.WallNS <= 0) || (skipped && phase != (phaseTime{})) {
+		if !ok || phase.CPUNS < 0 || phase.WallNS <= 0 {
 			tb.Fatalf("invalid %s timing %+v", name, phase)
 		}
 	}
-	if (p.DFZ && p.Calls != 0) || (!p.DFZ && p.Calls != 2) || p.Dropped < 2 || p.VRPs < 2 {
+	if p.Calls != 2 || p.Dropped < 2 || p.VRPs < 2 {
 		tb.Fatalf("oracle calls=%d, invalid origins=%d, VRPs=%d", p.Calls, p.Dropped, p.VRPs)
 	}
 	for i, prefixes := range [][]netip.Prefix{result.IPv4, result.IPv6} {

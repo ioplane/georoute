@@ -81,7 +81,7 @@ Use `phases.total.wall_ns` for the cycle deadline. The standard `ns/op` covers t
 | `dfz` | Binary MRT TABLE_DUMP_V2 parsing, origin selection and snapshot merge |
 | `rpki` | VRP JSON decoding and index construction |
 | `merge` | ASN enrichment, origin validation, sweep, policy aggregation and optional DFZ intersection, excluding the oracle |
-| `oracle` | Both [verifySweepOracle](../../internal/provenance/merge.go) calls when `RequireDFZAnnounced=false`. Zero calls and zero time when `true` |
+| `oracle` | Two [verifySweepOracle](../../internal/provenance/merge.go) calls per cycle in either DFZ mode, one per address family |
 | `render` | Cover selection and CIDR text for both families, without publication |
 | `total` | Elapsed time from ingestion through rendering, including intermediate sampling |
 
@@ -99,7 +99,7 @@ The [scaling benchmark](../../internal/provenance/bench_merge_test.go) times onl
 ## Decision gates
 
 Use #15 before #16 as the baseline for #16, #32 and #33. Repeat after #38 and #16.
-When #38 enables the oracle in both modes, update the call assertions before repeating.
+Since #38, the profile requires two oracle calls in both modes. Two additional VRPs authorize AS64511 for the first IPv4 and IPv6 announcements within the same JSON size limit.
 Keep the same inputs and limits. Attach the SHA, JSON and exit status for each run.
 
 - **#16** requires both `memory.peak` and VmHWM ≤ 128 MiB and each cycle ≤ 300 seconds without an out-of-memory kill.
@@ -107,6 +107,8 @@ Keep the same inputs and limits. Attach the SHA, JSON and exit status for each r
 - If the process dies, capture `memory.events` and the last phase marker before cgroup removal. Missing counters or an incomplete cycle cannot prove compliance. An out-of-memory kill alone cannot attribute a timeout to the oracle.
 
 ## Recorded baseline (`d2ca4a6` + benchmark harness)
+
+These measurements predate #38. Only the original harness skipped the oracle for `dfz=true`.
 
 Measured on base commit `d2ca4a6aa8c70389a8c6b27e6b417a1ef1e3d73f` with this benchmark harness (`Containerfile.dev` image `fcbf70446b22d0d91532901d30436446b935a5ac29e655707072af2fb1a12335`, `AMD EPYC 9374F`, `Linux 6.12.0-208.112.5.4.el10uek.x86_64`, `Go 1.27.5`, `Podman 6.1.4`, `cpu.max="50000 100000"` = `0.5 CPU`).
 

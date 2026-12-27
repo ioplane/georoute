@@ -41,7 +41,7 @@ func Merge(observations []Observation, opts MergeOptions) (MergeResult, error) {
 	if err != nil {
 		return MergeResult{}, err
 	}
-	v4DFZ, v6DFZ, err := partitionDFZ(opts.DFZAnnounced)
+	v4DFZ, v6DFZ, err := validDFZCover(opts)
 	if err != nil {
 		return MergeResult{}, err
 	}
@@ -147,13 +147,18 @@ func buildStaticExclusions(opts MergeOptions) ([]netip.Prefix, []netip.Prefix, e
 	return cover.Aggregate(v4), cover.Aggregate(v6), nil
 }
 
-func partitionDFZ(dfz []netip.Prefix) ([]netip.Prefix, []netip.Prefix, error) {
+func validDFZCover(opts MergeOptions) ([]netip.Prefix, []netip.Prefix, error) {
 	var v4, v6 []netip.Prefix
-	for _, p := range dfz {
+	for _, route := range opts.DFZAnnounced {
+		p := route.Prefix
 		if !p.IsValid() || p != p.Masked() || p.Addr().Is4In6() {
 			return nil, nil, fmt.Errorf("%w: noncanonical DFZ prefix %v", ErrInvalidObservation, p)
 		}
-		if p.Bits() == 0 {
+		if !opts.RequireDFZAnnounced || p.Bits() == 0 || !ValidDFZASN(route.OriginASN) {
+			continue
+		}
+		// Validation depends on the original prefix length and each individual origin.
+		if opts.RejectRPKIInvalid && opts.VRPs.Validate(p, route.OriginASN) == RPKIInvalid {
 			continue
 		}
 		if p.Addr().Is4() {
@@ -251,14 +256,15 @@ func resolveFamily(
 		}
 	}
 	merged := cover.Aggregate(all)
-	if !opts.RequireDFZAnnounced {
-		if opts.TraceOracle != nil {
-			opts.TraceOracle(true)
-			defer opts.TraceOracle(false)
-		}
-		if err := verifySweepOracle(intervals, merged, opts.TargetCountry, is4); err != nil {
-			return nil, err
-		}
+	if opts.TraceOracle != nil {
+		opts.TraceOracle(true)
+		defer opts.TraceOracle(false)
+	}
+	if err := verifySweepOracle(sweepOracle{
+		byPolicy: byPolicy, targetCountry: opts.TargetCountry, intervals: intervals,
+		out: merged, dfz: dfz, is4: is4, requireDFZ: opts.RequireDFZAnnounced,
+	}); err != nil {
+		return nil, err
 	}
 
 	return merged, nil
@@ -460,64 +466,62 @@ func intersectSortedCovers(a, b []netip.Prefix, is4 bool) []netip.Prefix {
 	return cover.Aggregate(out)
 }
 
-func verifySweepOracle(
-	intervals []sweepInterval,
-	out []netip.Prefix,
-	targetCountry string,
-	is4 bool,
-) error {
-	// Check boundary points {start, end, start-1, end+1} of all output prefixes
-	// and a sample/full boundary check on small/moderate interval counts.
-	const maxFullOracleIntervals = 4096
-	for _, p := range out {
-		s, e := prefixBounds(p)
-		if err := checkOraclePoints(intervals, out, targetCountry, is4, s, e); err != nil {
+type sweepOracle struct {
+	byPolicy      map[Policy][]netip.Prefix
+	targetCountry string
+	intervals     []sweepInterval
+	out           []netip.Prefix
+	dfz           []netip.Prefix
+	is4           bool
+	requireDFZ    bool
+}
+
+func verifySweepOracle(o sweepOracle) error {
+	// Each input and output can introduce a boundary hidden by aggregation in the others.
+	for _, iv := range o.intervals {
+		if err := o.checkOraclePoints(iv.start, iv.end); err != nil {
 			return err
 		}
 	}
-	step := 1
-	if len(intervals) > maxFullOracleIntervals {
-		step = len(intervals) / maxFullOracleIntervals
-	}
-	for idx := 0; idx < len(intervals); idx += step {
-		iv := intervals[idx]
-		if err := checkOraclePoints(intervals, out, targetCountry, is4, iv.start, iv.end); err != nil {
-			return err
+	for _, ps := range [][]netip.Prefix{
+		o.out, o.dfz, o.byPolicy[Policy201], o.byPolicy[Policy202], o.byPolicy[Policy203], o.byPolicy[PolicyBlock],
+	} {
+		for _, p := range ps {
+			if err := o.checkOraclePoints(prefixBounds(p)); err != nil {
+				return err
+			}
 		}
 	}
 
 	return nil
 }
 
-func checkOraclePoints(
-	intervals []sweepInterval,
-	out []netip.Prefix,
-	targetCountry string,
-	is4 bool,
-	s, e u128,
-) error {
-	var probes [boundaryProbeCount]u128
-	n := 0
-	probes[n] = s
-	n++
-	probes[n] = e
-	n++
+func (o *sweepOracle) checkOraclePoints(s, e u128) error {
+	probes := [boundaryProbeCount]u128{s, e}
+	n := 2
 	if s != (u128{}) {
 		probes[n] = s.subOne()
 		n++
 	}
-	if !e.isMax(is4) {
+	if !e.isMax(o.is4) {
 		probes[n] = e.addOne()
 		n++
 	}
 
-	for k := range n {
-		pt := probes[k]
-		got := coverContainsU128(out, pt)
-		want := bruteForceRoutableAt(intervals, pt, targetCountry)
-		if got != want {
+	for _, pt := range probes[:n] {
+		want := PolicyIgnore
+		if !o.requireDFZ || coverContainsU128(o.dfz, pt) {
+			want = bruteForcePolicyAt(o.intervals, pt, o.targetCountry)
+		}
+		if got := coverContainsU128(o.out, pt); got != want.Routable() {
 			return fmt.Errorf("%w: addr %s got=%t want=%t",
-				ErrOracleMismatch, u128ToAddr(pt, is4), got, want)
+				ErrOracleMismatch, u128ToAddr(pt, o.is4), got, want.Routable())
+		}
+		for _, pol := range []Policy{Policy201, Policy202, Policy203, PolicyBlock} {
+			if got := coverContainsU128(o.byPolicy[pol], pt); got != (pol == want) {
+				return fmt.Errorf("%w: addr %s policy=%s got=%t want=%t",
+					ErrOracleMismatch, u128ToAddr(pt, o.is4), pol, got, pol == want)
+			}
 		}
 	}
 
@@ -538,7 +542,7 @@ func coverContainsU128(ps []netip.Prefix, pt u128) bool {
 	return start.compare(pt) <= 0 && pt.compare(end) <= 0
 }
 
-func bruteForceRoutableAt(intervals []sweepInterval, pt u128, targetCountry string) bool {
+func bruteForcePolicyAt(intervals []sweepInterval, pt u128, targetCountry string) Policy {
 	var (
 		hasWinner bool
 		best      sweepInterval
@@ -552,7 +556,11 @@ func bruteForceRoutableAt(intervals []sweepInterval, pt u128, targetCountry stri
 		}
 	}
 
-	return hasWinner && best.country == targetCountry && best.policy.Routable()
+	if hasWinner && best.country == targetCountry && best.policy.Routable() {
+		return best.policy
+	}
+
+	return PolicyIgnore
 }
 
 // SpecialUsePrefixes returns RFC 6890 special-use / bogon address blocks that

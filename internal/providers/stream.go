@@ -53,12 +53,12 @@ type asnCountry struct {
 }
 
 // Snapshot collects normalized observations, discovered national ASNs, and DFZ
-// active prefixes emitted by one or more provider adapters.
+// routes emitted by one or more provider adapters.
 type Snapshot struct {
 	ASNs                map[uint32]ASNMeta
 	additionalCountries map[asnCountry]struct{}
 	Observations        []provenance.Observation
-	DFZPrefixes         []netip.Prefix
+	DFZRoutes           []provenance.DFZRoute
 }
 
 // NewSnapshot initializes an empty provider Snapshot.
@@ -93,7 +93,7 @@ func (s *Snapshot) Merge(src *Snapshot) {
 		return
 	}
 	s.Observations = append(s.Observations, src.Observations...)
-	s.DFZPrefixes = append(s.DFZPrefixes, src.DFZPrefixes...)
+	s.DFZRoutes = append(s.DFZRoutes, src.DFZRoutes...)
 	for asn, meta := range src.ASNs {
 		s.RecordASNInfo(asn, meta)
 	}

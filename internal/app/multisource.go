@@ -987,7 +987,7 @@ func mergeMultiSourceSnapshot(
 		RejectRPKIInvalid:      vrpTable != nil,
 		ExcludedProviderTypes:  exclProviders,
 		AdditionalExclusions:   extraBlocks,
-		DFZAnnounced:           combined.DFZPrefixes,
+		DFZAnnounced:           combined.DFZRoutes,
 		RequireDFZAnnounced:    f.Multi.RequireDFZAnnounced,
 		ExcludeSpecialUse:      f.Multi.ExcludeSpecialUse,
 		ExcludeDocumentation:   f.Multi.ExcludeDocumentation,

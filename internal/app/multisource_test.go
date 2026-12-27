@@ -15,6 +15,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/telemetry"
 )
 
@@ -97,6 +98,56 @@ func TestMultiSourceEndToEndPipeline(t *testing.T) {
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("rendered output = %v, want exact %v", got, want)
+	}
+}
+
+func TestMultiSourceDFZPublication(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	f := Flags{Country: "UZ", Source: SourceMulti, Target: TargetFile, TargetMode: TargetModeRender}
+	f.TargetOutput = filepath.Join(dir, "routes")
+	f.Multi = MultiSourceFlags{
+		Sources:             "rir,mrt",
+		SourcesCacheDir:     filepath.Join(dir, "cache"),
+		RIRSources:          filepath.Join(dir, "rir"),
+		MRTSources:          filepath.Join(dir, "rib"),
+		RPKIVRPSource:       filepath.Join(dir, "vrps.json"),
+		RequireDFZAnnounced: true,
+	}
+	f.ApplyDefaults()
+	var rib bytes.Buffer
+	if err := writeRIB(&rib, 1); err != nil {
+		t.Fatal(err)
+	}
+	const previous = "198.51.100.0/24\n"
+	for path, data := range map[string]string{
+		f.TargetOutput:        previous,
+		f.Multi.RIRSources:    "ripencc|UZ|ipv4|192.0.2.0|256|20200101|allocated\n",
+		f.Multi.MRTSources:    rib.String(),
+		f.Multi.RPKIVRPSource: `{"roas":[{"asn":64496,"prefix":"192.0.2.0/24","maxLength":25}]}`,
+	} {
+		if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Run(t.Context(), f, "test", discardLogger(), nil); !errors.Is(err, cover.ErrEmptyCover) {
+		t.Fatalf("expected invalid-only DFZ to yield an empty cover, got %v", err)
+	}
+	before, readErr := os.ReadFile(f.TargetOutput)
+	if readErr != nil || string(before) != previous {
+		t.Fatalf("previous output changed: %q, %v", before, readErr)
+	}
+
+	valid := `{"roas":[{"asn":64511,"prefix":"192.0.2.0/24","maxLength":25}]}`
+	if err := os.WriteFile(f.Multi.RPKIVRPSource, []byte(valid), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(f.TargetOutput)
+	if err != nil || string(after) != "192.0.2.0/25\n" {
+		t.Fatalf("unexpected DFZ output: %q, %v", after, err)
 	}
 }
 

@@ -15,7 +15,7 @@ Single-source feeds suffer from stale allocations, cross-border LIR sub-assignme
 1. **Authority rank (`Source.Rank()`):** smaller numeric rank wins at every address point.
 2. **Longest-prefix specificity (`SourceBits`):** when two observations share the same rank, the more specific original prefix wins.
 3. **Fail-closed hard blocks:** `PolicyBlock` observations (proxy feeds, anonymous/VPN flags, and `--exclude-provider-types` matches) are promoted to proxy-block authority (rank `15`), carving out RIR or BGP country blocks while remaining overridable by explicit operator extras (rank `10`).
-4. **Boundary-point oracle:** unless `--require-dfz-announced` post-intersects the cover with live BGP RIBs, `verifySweepOracle` checks `{start, end, start-1, end+1}` against brute-force interval evaluation before emitting routes.
+4. **Boundary-point oracle:** in both DFZ modes, `verifySweepOracle` checks `{start, end, start-1, end+1}` for each input interval, eligible DFZ prefix and output prefix. It finds the winning interval by direct comparison and checks the combined cover and policies `201`, `202` and `203`. A winning `block` excludes the address from every output.
 
 ```mermaid
 flowchart LR
@@ -110,6 +110,13 @@ It checks all 8 flags and rejects the feed if any flag has another value.
 - **IP2Location / IP2Proxy (`--ip2location-token-file`):** downloads `DB1LITEIPV6` (`--ip2location-db=DB1LITEIPV6`) and optional `PX2LITEIPV6` (`--ip2proxy-db=PX2LITEIPV6`) from `https://www.ip2location.com/download`, converting exact 128-bit decimal ranges and unmapping `::ffff:0:0/96` IPv4 rows.
 
 ### BGP RIBs (MRT + BGPKIT Broker) and RPKI VRPs
+
+With `--require-dfz-announced`, an address must belong to both the winning country policy and the eligible DFZ cover.
+MRT and bgp.tools retain each announced prefix and origin ASN together, including origins outside the target country.
+
+- An empty RIB record or a path without a final `AS_SEQUENCE` cannot confirm an announcement. MRT skips paths containing AS0 or a reserved last ASN (RFC 7300). A malformed MRT attribute or an invalid bgp.tools ASN stops ingestion.
+- With `--rpki-vrp-source`, GeoRoute checks each pair against the VRPs before aggregation. It accepts `Valid` and `NotFound` and rejects `Invalid`.
+- One eligible origin suffices. If all origins are invalid, the announcement cannot confirm a geographic observation, even when that observation has no ASN.
 
 For `--dry-run`, use a local MRT dump and fresh RIR and IPinfo cache entries.
 For live discovery, replace `--mrt-sources` with `--bgpkit-collectors=route-views2,rrc00` and omit `--dry-run`.

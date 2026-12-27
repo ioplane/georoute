@@ -437,7 +437,7 @@ func TestRIRGeofeedMRTandASNCatalog(t *testing.T) {
 		t.Fatalf("ParseASNCatalogJSON: %+v, err=%v", catSnap, err)
 	}
 
-	mrtStream := buildSyntheticMRTTableDumpV2(netip.MustParsePrefix("192.0.2.0/25"), 64496)
+	mrtStream := buildMRTEntries(netip.MustParsePrefix("192.0.2.0/25"), mrtASPath(64496))
 	mrtSnap, err := ParseMRTTableDumpV2(
 		bytes.NewReader(mrtStream),
 		"UZ",
@@ -446,7 +446,7 @@ func TestRIRGeofeedMRTandASNCatalog(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseMRTTableDumpV2: %v", err)
 	}
-	if len(mrtSnap.DFZPrefixes) != 1 || len(mrtSnap.Observations) != 1 || mrtSnap.Observations[0].OriginASN != 64496 {
+	if len(mrtSnap.DFZRoutes) != 1 || len(mrtSnap.Observations) != 1 || mrtSnap.Observations[0].OriginASN != 64496 {
 		t.Fatalf("unexpected MRT snapshot: %+v", mrtSnap)
 	}
 
@@ -734,7 +734,13 @@ func TestIPInfoASNBatchAndJSONL(t *testing.T) {
 	}
 }
 
-func buildSyntheticMRTTableDumpV2(p netip.Prefix, originASN uint32) []byte {
+func mrtASPath(originASN uint32) []byte {
+	attr := []byte{bgpAttrTransitiveBit, bgpAttrTypeASPath, 6, asPathSegSequence, 1}
+
+	return binary.BigEndian.AppendUint32(attr, originASN)
+}
+
+func buildMRTEntries(p netip.Prefix, attributes ...[]byte) []byte {
 	var out bytes.Buffer
 	writeMRTRecord := func(subType uint16, body []byte) {
 		var hdr [12]byte
@@ -750,27 +756,115 @@ func buildSyntheticMRTTableDumpV2(p netip.Prefix, originASN uint32) []byte {
 	writeMRTRecord(mrtSubPeerIndexTable, make([]byte, 8))
 
 	// Subtype 2: RIB_IPV4_UNICAST
-	var rib bytes.Buffer
-	_ = binary.Write(&rib, binary.BigEndian, uint32(1)) // sequence
+	rib := binary.BigEndian.AppendUint32(nil, 1) // sequence
 	b4 := p.Addr().As4()
 	octets := (p.Bits() + 7) / 8
-	rib.WriteByte(byte(p.Bits()))
-	rib.Write(b4[:octets])
-	_ = binary.Write(&rib, binary.BigEndian, uint16(1)) // 1 RIB entry
-
-	// BGP AS_PATH attribute: flags=0x40 (transitive), type=2, len=6 -> segType=2 (AS_SEQUENCE), count=1, ASN(4B)
-	var attr bytes.Buffer
-	attr.Write([]byte{0x40, bgpAttrTypeASPath, 6, asPathSegSequence, 1})
-	_ = binary.Write(&attr, binary.BigEndian, originASN)
-
-	_ = binary.Write(&rib, binary.BigEndian, uint16(0))          // peer index
-	_ = binary.Write(&rib, binary.BigEndian, uint32(1700000000)) // originated time
-	_ = binary.Write(&rib, binary.BigEndian, uint16(attr.Len()))
-	rib.Write(attr.Bytes())
-
-	writeMRTRecord(mrtSubRIBIPv4Unicast, rib.Bytes())
+	rib = append(rib, byte(p.Bits()))
+	rib = append(rib, b4[:octets]...)
+	rib = binary.BigEndian.AppendUint16(rib, uint16(len(attributes)))
+	for _, attr := range attributes {
+		rib = binary.BigEndian.AppendUint16(rib, 0)          // peer index
+		rib = binary.BigEndian.AppendUint32(rib, 1700000000) // originated time
+		rib = binary.BigEndian.AppendUint16(rib, uint16(len(attr)))
+		rib = append(rib, attr...)
+	}
+	writeMRTRecord(mrtSubRIBIPv4Unicast, rib)
 
 	return out.Bytes()
+}
+
+func TestMRTDFZOrigins(t *testing.T) {
+	t.Parallel()
+	p := netip.MustParsePrefix("192.0.2.0/24")
+	valid := mrtASPath(64496)
+	extended := slices.Concat([]byte{0x50, bgpAttrTypeASPath, 0}, valid[2:])
+	set := mrtASPath(64496)
+	set[3] = asPathSegSet
+	transit := slices.Concat(mrtASPath(0), valid[3:])
+	transit[2] = 12
+	multi := slices.Concat(mrtASPath(64497), valid[3:])
+	multi[2] = 12
+	setFirst := slices.Clone(multi)
+	setFirst[3] = asPathSegSet
+	confedSetFirst := slices.Clone(multi)
+	confedSetFirst[3] = asPathSegConfedSet
+	for _, tc := range []struct {
+		name  string
+		attrs [][]byte
+		want  []provenance.DFZRoute
+	}{
+		{name: "empty RIB"},
+		{name: "missing path", attrs: [][]byte{nil}},
+		{name: "empty path", attrs: [][]byte{{0x40, bgpAttrTypeASPath, 0}}},
+		{name: "AS0 origin", attrs: [][]byte{mrtASPath(0)}},
+		{name: "AS0 in earlier segment", attrs: [][]byte{transit}},
+		{name: "ambiguous set", attrs: [][]byte{set}},
+		{name: "set before sequence", attrs: [][]byte{setFirst}},
+		{name: "confederation set before sequence", attrs: [][]byte{confedSetFirst}},
+		{
+			name:  "last sequence after another attribute",
+			attrs: [][]byte{slices.Concat([]byte{0x40, 1, 1, 0}, multi)},
+			want:  []provenance.DFZRoute{{Prefix: p, OriginASN: 64496}},
+		},
+		{
+			name:  "multiple origins without target ASNs",
+			attrs: [][]byte{mrtASPath(0), extended, mrtASPath(65536), mrtASPath(65536)},
+			want:  []provenance.DFZRoute{{Prefix: p, OriginASN: 64496}, {Prefix: p, OriginASN: 65536}},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			data := buildMRTEntries(p, tc.attrs...)
+			snap, err := ParseMRTTableDumpV2(bytes.NewReader(data), "UZ", nil)
+			if err != nil || !slices.Equal(snap.DFZRoutes, tc.want) || len(snap.Observations) != 0 {
+				t.Fatalf("got %+v, %v, want DFZ routes %+v only", snap, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestMRTCorruptPathDiscardsSnapshot(t *testing.T) {
+	t.Parallel()
+	p := netip.MustParsePrefix("203.0.113.0/24")
+	valid := mrtASPath(64496)
+	trailing := slices.Concat(valid, []byte{asPathSegSequence})
+	trailing[2]++
+	afterSet := slices.Clone(trailing)
+	afterSet[3] = asPathSegSet
+	for name, attr := range map[string][]byte{
+		"short header":       {0x40, bgpAttrTypeASPath},
+		"short extended":     {0x50, bgpAttrTypeASPath, 0},
+		"truncated value":    valid[:len(valid)-1],
+		"short segment":      {0x40, bgpAttrTypeASPath, 2, asPathSegSequence, 1},
+		"zero count":         {0x40, bgpAttrTypeASPath, 2, asPathSegSequence, 0},
+		"unknown segment":    slices.Concat([]byte{0x40, bgpAttrTypeASPath, 6, 5}, valid[4:]),
+		"invalid flags":      slices.Concat([]byte{0x80}, valid[1:]),
+		"duplicate path":     slices.Concat(valid, valid),
+		"trailing segment":   trailing,
+		"short after set":    afterSet,
+		"trailing attribute": slices.Concat(valid, []byte{0x40}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			data := buildMRTEntries(p, valid, attr)
+			snap, err := ParseMRTTableDumpV2(bytes.NewReader(data), "UZ", nil)
+			if !errors.Is(err, ErrFormat) || snap != nil {
+				t.Fatalf("corrupt path produced %+v, %v", snap, err)
+			}
+		})
+	}
+}
+
+func TestMRTUncountedEntry(t *testing.T) {
+	t.Parallel()
+	attr := mrtASPath(64496)
+	data := buildMRTEntries(netip.MustParsePrefix("192.0.2.0/24"), attr)
+	countOffset := len(data) - len(attr) - ribEntryFixedHdrLen - 2
+	binary.BigEndian.PutUint16(data[countOffset:], 0)
+	snap, err := ParseMRTTableDumpV2(bytes.NewReader(data), "UZ", nil)
+	if !errors.Is(err, ErrFormat) || snap != nil {
+		t.Fatalf("uncounted entry produced %+v, %v", snap, err)
+	}
 }
 
 func TestFailClosedCountryAndASNParsing(t *testing.T) {
