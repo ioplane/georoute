@@ -2,6 +2,7 @@ package controlplane
 
 import (
 	"context"
+	"encoding/json/v2"
 	"net/http"
 	"strings"
 	"testing"
@@ -19,42 +20,34 @@ func TestHTTPRoleMatrix(t *testing.T) {
 		f.enroll(t, "operator", auth.RoleOperator, true), f.enroll(t, "reviewer", auth.RoleApprover, false),
 		f.enroll(t, "auditor", auth.RoleAuditor, true),
 	}
-	const count = 21
-	if len(routes()) != count {
-		t.Fatal("route count")
-	}
 	for _, a := range actors {
-		for _, v := range routes() {
-			path := strings.NewReplacer("{request_id}", uuid.NewString(), "{run_id}", uuid.NewString(),
-				"{key_id}", "missing", "{target_id}", "file", "{country}", "US", "{target}", "file",
-				"{family}", "ipv4", "{policy}", "aggregate", "{instance}", "default").Replace(v.path)
-			body := ""
-			if v.method == http.MethodPost {
-				body = reasonBody
-			}
-			if v.op == auth.OpListPrefixes {
-				path += "?country=US"
-			}
-			checkRole(t, f, a, v, path, body)
-		}
+		checkTransportRoles(t, f, a, nil)
 	}
 }
 
-func checkRole(t *testing.T, f *fixture, a signer, v route, path, body string) {
-	t.Helper()
+func resetLimit(f *fixture, a signer) {
 	f.svc.limits.mu.Lock()
 	delete(f.svc.limits.byPrincipal, a.key.Principal)
 	f.svc.limits.mu.Unlock()
-	r := f.request(t, a, path, body, "")
-	res, err := f.client.Do(r)
-	check(t, err)
-	check(t, res.Body.Close())
-	role := a.key.Role
-	allowed := roleAllowed(v.op, a.key.Role)
-	if allowed == (res.StatusCode == http.StatusForbidden) || res.StatusCode == http.StatusUnauthorized ||
-		res.StatusCode >= http.StatusTooManyRequests {
-		t.Errorf("%s %s: %d", role, v.op, res.StatusCode)
+}
+
+func checkRole(t *testing.T, f *fixture, a signer, op auth.Operation, path, body string) []byte {
+	t.Helper()
+	resetLimit(f, a)
+	if !roleAllowed(op, a.key.Role) {
+		data := f.call(t, a, path, body, http.StatusForbidden)
+		var problem auth.ProblemDetails
+		check(t, json.Unmarshal(data, &problem))
+		if problem.Reason != auth.ReasonPermissionDenied {
+			t.Fatalf("%s %s: %s", a.key.Role, op, data)
+		}
+		return nil
 	}
+	want := http.StatusOK
+	if op == auth.OpStartRun || op == auth.OpRequestBreakerOverride || op == auth.OpRequestKey {
+		want = http.StatusAccepted
+	}
+	return f.call(t, a, path, body, want)
 }
 
 func roleAllowed(op auth.Operation, role auth.Role) bool {

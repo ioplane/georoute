@@ -27,6 +27,7 @@ const (
 )
 
 type daemonControl struct {
+	events   cp.EventBroker
 	failed   error
 	halt     func()
 	grants   map[cp.BreakerKey]cp.OverrideGrant
@@ -184,6 +185,7 @@ func (d *daemonControl) begin(req cp.RunRequest) (cp.Run, error) {
 	if err := d.save(); err != nil {
 		return cp.Run{}, err
 	}
+	d.cycle(r)
 	return r, nil
 }
 
@@ -192,6 +194,7 @@ func (d *daemonControl) execute(ctx context.Context, r cp.Run) {
 	r.State, r.StartedAt = runRunning, time.Now().UTC()
 	d.runs[r.RunID] = r
 	d.target.LastRun = &r
+	d.cycle(r)
 	d.mu.Unlock()
 	d.work(telemetry.ContextWithRunID(ctx, r.RunID), r.DryRun)
 }
@@ -237,6 +240,9 @@ func (d *daemonControl) finish(id string, err error) {
 	d.target.LastRun = &r
 	d.active = ""
 	d.failed = d.save()
+	if d.failed == nil {
+		d.cycle(r)
+	}
 }
 
 func (d *daemonControl) Run(_ context.Context, id string) (cp.Run, error) {
@@ -282,6 +288,15 @@ func (d *daemonControl) Target(_ context.Context, k cp.TargetKind) (cp.Target, e
 	return d.target, nil
 }
 
-func (d *daemonControl) Watch(context.Context, cp.EventFilter, func(cp.Event) error) error {
-	return controlError(cp.ReasonUnavailable)
+func (d *daemonControl) cycle(r cp.Run) {
+	d.events.Publish(cp.Event{Type: cp.EventTypeCycle, Country: r.Country, Run: &r})
+}
+
+func (d *daemonControl) Broker() *cp.EventBroker { return &d.events }
+
+func (d *daemonControl) Watch(ctx context.Context, f cp.EventFilter, emit func(cp.Event) error) error {
+	if err := d.events.Watch(ctx, f, emit); err != nil {
+		return fmt.Errorf("watch daemon: %w", err)
+	}
+	return nil
 }

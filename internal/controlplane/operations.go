@@ -10,6 +10,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/language"
+
 	"github.com/ioplane/georoute/internal/controlplane/auth"
 )
 
@@ -289,7 +291,13 @@ var (
 func validState(v string) bool {
 	return v == pending || v == approved || v == expired || v == rejected || v == consumed
 }
-func validCountry(v string) bool { return countryPattern.MatchString(v) && v != "OT" && v != "ZZ" }
+
+func validCountry(v string) bool {
+	r, err := language.ParseRegion(v)
+	return err == nil && countryPattern.MatchString(v) && r.String() == v && r.IsCountry() && !r.IsPrivateUse() &&
+		r.ISO3() != "ZZZ"
+}
+
 func validTarget(v TargetKind) bool {
 	return v == "frr" || v == "gobgp-feed" || v == "file" || v == "iosxe" || v == "ocserv"
 }

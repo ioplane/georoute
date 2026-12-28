@@ -364,3 +364,17 @@ func TestAuditRedaction(t *testing.T) {
 		t.Fatal("credential retained")
 	}
 }
+
+func TestRevocationListeners(t *testing.T) {
+	var got []string
+	s := openTest(t, t.TempDir(), StoreOptions{OnKeyRevoked: func(id string) { got = append(got, id) }})
+	s.OnRevoke(func(id string) { got = append(got, id) })
+	bootstrap(t, s)
+	page, err := s.ListKeys(2, "")
+	check(t, err)
+	id := page.Items[0].KeyID
+	check(t, s.RevokeKey(id))
+	if len(got) != 2 || got[0] != id || got[1] != id {
+		t.Fatal(got)
+	}
+}

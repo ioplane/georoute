@@ -205,6 +205,9 @@ GeoRoute передаёт сохранённый `ETag` в `If-None-Match`, а `
 | `--refresh-interval` | `GEOROUTE_REFRESH_INTERVAL` | `0` | Интервал внутреннего тикера демона (`0` — однократный запуск). |
 | `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Адрес демона, например `127.0.0.1:9090`. По умолчанию HTTP выключен. |
 | `--control-plane-http-addr` | `GEOROUTE_CONTROL_PLANE_HTTP_ADDR` | `""` | Адрес HTTPS на loopback. |
+| `--control-plane-grpc-addr` | `GEOROUTE_CONTROL_PLANE_GRPC_ADDR` | `""` | Адрес gRPC с TLS на loopback. |
+| `--control-plane-uds-path` | `GEOROUTE_CONTROL_PLANE_UDS_PATH` | `""` | Абсолютный путь к сокету Unix для gRPC. |
+| `--control-plane-uds-mode` | `GEOROUTE_CONTROL_PLANE_UDS_MODE` | `0600` | Права на сокет Unix (`0600` или `0660`). |
 | `--control-plane-state-dir` | `GEOROUTE_CONTROL_PLANE_STATE_DIR` | `""` | Каталог состояния (0700). |
 | `--control-plane-audience` | `GEOROUTE_CONTROL_PLANE_AUDIENCE` | `""` | Получатель подписанных запросов. |
 | `--control-plane-tls-cert` | `GEOROUTE_CONTROL_PLANE_TLS_CERT` | `""` | Цепочка сертификатов сервера (PEM). |
@@ -219,9 +222,11 @@ GeoRoute передаёт сохранённый `ETag` в `If-None-Match`, а `
 | `--log-format` | `GEOROUTE_LOG_FORMAT` | `text` | Формат логов в stderr: `text` или `json`. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Уровень логирования: `debug`, `info`, `warn` или `error`. |
 
-HTTP/REST реализован и по умолчанию отключён. Для `--control-plane-http-addr` укажите адрес loopback, например `127.0.0.1:9443`. Сервер gRPC (#55) и `grctl` (#60) остаются в плане.
+Доступны HTTP/REST и gRPC поверх TLS 1.3, а также gRPC через UDS. По умолчанию все три сервера отключены. Клиент `grctl` запланирован в #60.
 
-Задайте положительный `--refresh-interval`, `--control-plane-state-dir`, `--control-plane-audience`, `--control-plane-tls-cert` и `--control-plane-tls-key`. При первом запуске укажите `--control-plane-bootstrap-keys`. Для обязательной проверки сертификатов клиентов укажите `--control-plane-client-ca`. Размещайте ключи автоматизации в `--control-plane-secrets-dir`.
+Задайте положительный `--refresh-interval`, каталог `--control-plane-state-dir` и значение `--control-plane-audience`. Для `--control-plane-http-addr` и `--control-plane-grpc-addr` укажите адреса loopback. Для каждого TCP-сервера нужны `--control-plane-tls-cert` и `--control-plane-tls-key`. При первом запуске укажите `--control-plane-bootstrap-keys`. Для обязательной проверки сертификатов клиентов укажите `--control-plane-client-ca`. Размещайте ключи автоматизации в `--control-plane-secrets-dir`.
+
+Для работы только через UDS укажите абсолютный путь без символических ссылок в `--control-plane-uds-path`. Файлы TLS не нужны. В Linux и Darwin UID клиента должен совпадать с эффективным UID демона даже при `--control-plane-uds-mode=0660`. Подписывайте каждый запрос. Все серверы используют общие ключи, лимиты запросов и записи идемпотентности.
 
 Для непустого `--http-addr` укажите порт и положительный `--refresh-interval`. При разовом запуске опустите адрес.
 Для `--enable-pprof` укажите адрес из `127.0.0.0/8`, `[::1]` или точное имя `localhost` с числовым портом.

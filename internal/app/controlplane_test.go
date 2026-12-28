@@ -239,6 +239,8 @@ func TestControlRuntime(t *testing.T) {
 	f := controlFlags(t)
 	c := &f.Control
 	c.HTTPAddr = "127.0.0.1:0"
+	c.GRPCAddr = c.HTTPAddr
+	c.UDSPath = filepath.Join(t.TempDir(), "control.sock")
 	dir := t.TempDir()
 	c.StateDir = filepath.Join(dir, "state")
 	c.BootstrapKeys = recoveryFile(t)
@@ -316,5 +318,109 @@ func TestRunRetention(t *testing.T) {
 	if len(reloaded.runs) != maxStoredRuns-2 || reloaded.runs["previous"].RunID != "previous" ||
 		reloaded.runs["running"].FailureReason != cp.ReasonOutcomeUnknown {
 		t.Fatal("unexpected recovered history", len(reloaded.runs))
+	}
+}
+
+func TestControlEndpoints(t *testing.T) {
+	f := controlFlags(t)
+	c := &f.Control
+	c.GRPCAddr = "192.0.2.1:9443"
+	if f.validateControl() == nil {
+		t.Fatal("non-loopback gRPC accepted")
+	}
+	c.GRPCAddr, c.HTTPAddr, c.TLSCert, c.TLSKey = "127.0.0.1:0", "", "", ""
+	if f.validateControl() == nil {
+		t.Fatal("missing TLS pair")
+	}
+	c.UDSPath = filepath.Join(t.TempDir(), "control.sock")
+	c.GRPCAddr = ""
+	controlCheck(t, f.validateControl())
+	c.UDSMode = "0666"
+	if f.validateControl() == nil {
+		t.Fatal("world writable socket accepted")
+	}
+	c.UDSMode = "0660"
+	controlCheck(t, f.validateControl())
+	f.RefreshInterval = 0
+	if f.validateControl() == nil {
+		t.Fatal("one-shot control server")
+	}
+	fs := flag.NewFlagSet("control", flag.ContinueOnError)
+	c.register(fs)
+	if c.UDSMode != "0600" || c.enabled() {
+		t.Fatal(c)
+	}
+	for _, bad := range []string{"", "666", " 0600", "0660 "} {
+		if fs.Set("control-plane-uds-mode", bad) == nil {
+			t.Fatal(bad)
+		}
+	}
+	env := map[string]string{
+		"GEOROUTE_CONTROL_PLANE_GRPC_ADDR": "127.0.0.1:0",
+		"GEOROUTE_CONTROL_PLANE_UDS_PATH":  "/tmp/test.sock",
+		"GEOROUTE_CONTROL_PLANE_UDS_MODE":  "0660",
+	}
+	controlCheck(t, ApplyEnvLookup(fs, func(k string) (string, bool) { v, ok := env[k]; return v, ok }))
+	if c.GRPCAddr != "127.0.0.1:0" || c.UDSPath != "/tmp/test.sock" || c.UDSMode != "0660" {
+		t.Fatal(c)
+	}
+}
+
+func TestWatchDaemonRun(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	f := controlFlags(t)
+	d := newDaemonControl(ctx, &f)
+	d.work = func(parent context.Context, _ bool) {
+		cfg := f.breakerThresholds()
+		prefixes := []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}
+		d.observe(cfg, nil, &cover.BreakerDecision{Key: cfg.Key, Cover: prefixes, TripReason: cover.ReasonNone}, false)
+		err := d.published(&f, targetCovers{v4: prefixes})
+		d.finish(telemetry.RunIDFromContext(parent), err)
+	}
+	events := make(chan cp.Event, 8)
+	done := make(chan error, 1)
+	go func() {
+		done <- d.Watch(ctx, cp.EventFilter{Country: f.Country}, func(e cp.Event) error {
+			events <- e
+			if e.Run != nil && e.Run.State == "succeeded" {
+				cancel()
+			}
+			return nil
+		})
+	}()
+	// A probe establishes a subscription barrier before starting the run.
+	tick := time.NewTicker(time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-tick.C:
+			d.Broker().Publish(cp.Event{Type: cp.EventTypeKey, Key: &cp.KeyEvent{}})
+		case <-events:
+			goto ready
+		}
+	}
+ready:
+	r, err := d.StartRun(ctx, cp.RunRequest{Country: f.Country, Target: TargetFile})
+	controlCheck(t, err)
+	d.wg.Wait()
+	if err = <-done; !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	close(events)
+	var got []string
+	for e := range events {
+		if e.Type != cp.EventTypeKey {
+			got = append(got, e.Type)
+		}
+		if e.Run != nil && e.Run.RunID != r.RunID {
+			t.Fatal(e)
+		}
+	}
+	if strings.Join(got, ",") != "cycle,cycle,breaker,target,cycle" {
+		t.Fatal(got)
 	}
 }

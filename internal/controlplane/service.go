@@ -11,6 +11,7 @@ import (
 
 // Service applies authentication and durable mutation policy to both transports.
 type Service struct {
+	events    *EventBroker
 	verifier  auth.Authenticator
 	ops       Operations
 	hooks     Hooks
@@ -27,9 +28,15 @@ func NewService(ctx context.Context, a auth.Authenticator, ops Operations, dir s
 		a.Clock = time.Now
 	}
 	s := &Service{verifier: a, ops: ops, hooks: h, limits: limiter{byPrincipal: make(map[string]bucket)}}
+	s.events = new(EventBroker)
+	if provider, ok := ops.(interface{ Broker() *EventBroker }); ok {
+		s.events = provider.Broker()
+	}
+	s.overrides.events = s.events
 	if err := s.restore(ctx, dir); err != nil {
 		return nil, operationError(err)
 	}
+	a.Store.OnRevoke(s.events.revoke)
 	return s, nil
 }
 
@@ -49,6 +56,7 @@ func failure(err error) *auth.Error {
 
 // Input contains only typed values decoded by the transport.
 type Input struct {
+	Events   EventFilter
 	Override OverrideRequest
 	Baseline BreakerKey
 	Key      KeyRequest
@@ -141,6 +149,9 @@ func (s *Service) mutate(ctx context.Context, r auth.AuthRequest, in Input, p au
 		return nil, operationError(err)
 	}
 	value, err := s.apply(ctx, r.Operation, in, p.ID)
+	if k, ok := value.(auth.KeyRecord); ok && err == nil && k.State == auth.KeyStateActive {
+		s.events.Publish(Event{Type: EventTypeKey, Key: &KeyEvent{k.KeyID, k.State}})
+	}
 	rec.Outcome = auth.AuditSucceeded
 	if err != nil {
 		rec.Outcome, rec.ErrorReason = auth.AuditFailed, failure(err).Reason
@@ -195,21 +206,29 @@ type page[T any] struct {
 	Items      []T    `json:"items"`
 }
 
+type entries[T any] struct {
+	Items []T `json:"items"`
+}
+type principalInfo struct {
+	Principal  string          `json:"principal"`
+	KeyID      string          `json:"key_id"`
+	AuthScheme auth.AuthScheme `json:"auth_scheme"`
+	Audience   string          `json:"audience"`
+	Roles      []auth.Role     `json:"roles"`
+}
+
 func collection[T any](items []T, err error) (any, error) {
-	return struct {
-		Items []T `json:"items"`
-	}{items}, err
+	return entries[T]{items}, err
 }
 
 func (s *Service) read(ctx context.Context, op auth.Operation, in Input, p auth.Principal) (any, error) {
 	switch op {
+	case auth.OpWatchEvents:
+		return s.events.open(ctx, in.Events, p, s.verifier.Store)
 	case auth.OpGetHealth:
 		return operationResult(s.ops.Health(ctx))
 	case auth.OpGetPrincipal:
-		return map[string]any{
-			"principal": p.ID, "roles": []auth.Role{p.Role},
-			"key_id": p.KeyID, "auth_scheme": p.AuthScheme, "audience": s.verifier.Audience,
-		}, nil
+		return principalInfo{p.ID, p.KeyID, p.AuthScheme, s.verifier.Audience, []auth.Role{p.Role}}, nil
 	case auth.OpGetStatus:
 		return collection(s.ops.Status(ctx, in.Country))
 	case auth.OpGetRun:

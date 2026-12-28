@@ -61,7 +61,10 @@ func (o *testOps) StartRun(_ context.Context, r RunRequest) (Run, error) {
 }
 func (o *testOps) Run(context.Context, string) (Run, error) { return Run{RunID: o.runID}, nil }
 func (o *testOps) Prefixes(context.Context, PrefixQuery) (PrefixPage, error) {
-	return PrefixPage{RunID: o.runID}, nil
+	return PrefixPage{RunID: o.runID, Items: []Prefix{
+		{Prefix: "192.0.2.0/24", Family: "ipv4", Policy: "201"},
+		{Prefix: "2001:db8::/32", Family: "ipv6", Policy: "202"},
+	}}, nil
 }
 func (o *testOps) Targets(context.Context) ([]Target, error)          { return nil, nil }
 func (o *testOps) Target(context.Context, TargetKind) (Target, error) { return Target{}, nil }

@@ -10,9 +10,11 @@ template: "../templates/reference.md"
 
 This reference is for developers who implement the `georoute` control plane API and for authors of its clients. It defines each operation, header, limit, status and role of the API. Use it to implement a server or a client that meets the contract.
 
-> **Availability:** HTTP/REST is implemented and disabled by default. Set `--control-plane-http-addr` to a loopback address such as `127.0.0.1:9443`. The gRPC server (#55) and `grctl` (#60) are pending.
+> **Availability:** HTTP/REST and gRPC over TLS 1.3 and gRPC over UDS are available. All three listeners are off by default. The `grctl` client is pending (#60).
 
-Set a positive `--refresh-interval`, `--control-plane-state-dir`, `--control-plane-audience`, `--control-plane-tls-cert` and `--control-plane-tls-key`. Use `--control-plane-bootstrap-keys` on first start. Set `--control-plane-client-ca` to require client certificates. Stage automation keys in `--control-plane-secrets-dir`.
+Set a positive `--refresh-interval`, `--control-plane-state-dir` and `--control-plane-audience`. Use loopback addresses for `--control-plane-http-addr` and `--control-plane-grpc-addr`. Either TCP listener requires `--control-plane-tls-cert` and `--control-plane-tls-key`. Use `--control-plane-bootstrap-keys` on first start. Set `--control-plane-client-ca` to require client certificates. Stage automation keys in `--control-plane-secrets-dir`.
+
+For UDS alone, set `--control-plane-uds-path` to an absolute path without symlinks. No TLS files are required. On Linux and Darwin the peer UID must match the daemon’s effective UID, even with `--control-plane-uds-mode=0660`. Sign every request. All listeners share keys, rate limits and idempotency records.
 
 [ADR-0007](../adr/0007-control-plane-api-contract.md) gives the reasons for this contract. The words `must`, `must not` and `can` are normative.
 
@@ -48,8 +50,8 @@ The SVG shows five zones, from Zone C0 to Zone C4:
 
 | Transport | Address example | `wire_protocol` | Operations |
 |---|---|---|---|
-| gRPC over TLS | `grpcs://192.0.2.10:8443` | `grpc-protobuf` | All |
-| HTTP/REST over TLS | `https://[2001:db8::10]:8444` | `http-json` | All unary operations |
+| gRPC over TLS | `grpcs://127.0.0.1:8443` | `grpc-protobuf` | All |
+| HTTP/REST over TLS | `https://[::1]:8444` | `http-json` | All unary operations |
 | gRPC over UDS | `unix:///run/georoute/control.sock` | `grpc-protobuf` | All |
 
 - The server must set `wire_protocol` from the transport. The value `local` is only for [local host events](#audit-records). The server must never accept it from a request.
@@ -183,6 +185,7 @@ Three operations return `202` in HTTP/REST. The response contains a `Location` h
 
 - `WatchEvents` authenticates one request when the stream opens. The nonce and time rules apply to this request.
 - Events have the types `cycle`, `breaker`, `target` and `key`. The stream starts with new events and has no replay.
+- The country filter applies to `cycle`, `breaker` and `target`. Key events contain only `key_id` and `state` and pass every country filter.
 - If a client reads too slowly, the server closes the stream with `ResourceExhausted`. It must not drop an event silently.
 - A key event contains only the key identifier and the state, because a `viewer` can read it.
 

@@ -88,11 +88,15 @@ func (in *Input) decodeBody(op auth.Operation, b []byte) error {
 		}
 		in.Reason = req.Reason
 	}
-	if utf8.RuneCountInString(in.Reason) > maxReason {
+	return validateReason(in.Reason)
+}
+
+func validateReason(reason string) error {
+	if utf8.RuneCountInString(reason) > maxReason {
 		return invalid("reason", auth.ViolationTooLong)
 	}
-	if !validReason(in.Reason) {
-		return fieldError("reason", in.Reason, auth.ViolationInvalidFormat)
+	if !validReason(reason) {
+		return fieldError("reason", reason, auth.ViolationInvalidFormat)
 	}
 	return nil
 }
@@ -103,6 +107,19 @@ func (in *Input) decodeKey(b []byte) error {
 	if err := strictJSONDecode(b, k); err != nil {
 		return err
 	}
+	present := false
+	if k.AuthScheme == auth.AuthSchemeHKDFHMACSHA256 {
+		var fields map[string]jsontext.Value
+		if err := json.Unmarshal(b, &fields); err != nil {
+			return invalid("body", auth.ViolationInvalidFormat)
+		}
+		present = fields["public_key"] != nil
+	}
+	return in.validateKey(present)
+}
+
+func (in *Input) validateKey(present bool) error {
+	k := &in.Key
 	in.Reason = k.Reason
 	if !namePattern.MatchString(k.Subject) {
 		return fieldError("subject", k.Subject, auth.ViolationInvalidFormat)
@@ -122,8 +139,7 @@ func (in *Input) decodeKey(b []byte) error {
 			return fieldError("public_key", k.PublicKey, auth.ViolationInvalidFormat)
 		}
 	case auth.AuthSchemeHKDFHMACSHA256:
-		var fields map[string]jsontext.Value
-		if err := json.Unmarshal(b, &fields); err != nil || fields["public_key"] != nil {
+		if present {
 			return invalid("public_key", auth.ViolationForbidden)
 		}
 		if k.Role.IsAutomationForbidden() {

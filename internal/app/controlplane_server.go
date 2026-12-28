@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"os"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -17,9 +18,12 @@ import (
 	"github.com/ioplane/georoute/internal/telemetry"
 )
 
-// ControlFlags configures HTTPS and offline key management.
+// ControlFlags configures HTTPS, gRPC and offline key management.
 type ControlFlags struct {
 	HTTPAddr      string
+	GRPCAddr      string
+	UDSPath       string
+	UDSMode       string
 	StateDir      string
 	Audience      string
 	TLSCert       string
@@ -32,6 +36,16 @@ type ControlFlags struct {
 
 func (c *ControlFlags) register(fs *flag.FlagSet) {
 	fs.StringVar(&c.HTTPAddr, "control-plane-http-addr", "", "Loopback HTTPS address")
+	fs.StringVar(&c.GRPCAddr, "control-plane-grpc-addr", "", "Loopback gRPC TLS address")
+	fs.StringVar(&c.UDSPath, "control-plane-uds-path", "", "Absolute gRPC Unix socket path")
+	c.UDSMode = "0600"
+	fs.Func("control-plane-uds-mode", "Unix socket mode (0600 by default or 0660)", func(mode string) error {
+		if mode != "0600" && mode != "0660" {
+			return ErrInvalidStartup
+		}
+		c.UDSMode = mode
+		return nil
+	})
 	fs.StringVar(&c.StateDir, "control-plane-state-dir", "", "Private state directory (0700)")
 	fs.StringVar(&c.Audience, "control-plane-audience", "", "Signed request audience")
 	fs.StringVar(&c.TLSCert, "control-plane-tls-cert", "", "Server certificate chain (PEM)")
@@ -44,21 +58,41 @@ func (c *ControlFlags) register(fs *flag.FlagSet) {
 
 var audiencePattern = regexp.MustCompile("^[ -~]{1,253}$")
 
+func (c *ControlFlags) enabled() bool { return c.HTTPAddr != "" || c.GRPCAddr != "" || c.UDSPath != "" }
+
 func (f *Flags) validateControl() error {
 	c := f.Control
-	if c.HTTPAddr == "" {
+	if c.UDSMode != "" && c.UDSMode != "0600" && c.UDSMode != "0660" {
+		return ErrInvalidStartup
+	}
+	if !c.enabled() {
 		return nil
 	}
-	if _, err := telemetry.ParsePprofAddr(c.HTTPAddr); err != nil {
-		return fmt.Errorf("%w: control plane: %w", ErrInvalidStartup, err)
+	if err := c.validateEndpoints(); err != nil {
+		return err
 	}
 	if !audiencePattern.MatchString(c.Audience) ||
-		c.StateDir == "" || strings.TrimSpace(c.Audience) == "" || c.TLSCert == "" || c.TLSKey == "" ||
+		c.StateDir == "" || strings.TrimSpace(c.Audience) == "" ||
 		f.RefreshInterval <= 0 {
 		return fmt.Errorf("%w: incomplete control plane configuration", ErrInvalidStartup)
 	}
 	if f.IOSXEAllowUnsafeNoRevert || f.Force || f.Breaker.Override {
 		return fmt.Errorf("%w: control plane requires safe target settings", ErrInvalidStartup)
+	}
+	return nil
+}
+
+func (c *ControlFlags) validateEndpoints() error {
+	for _, addr := range []string{c.HTTPAddr, c.GRPCAddr} {
+		if addr == "" {
+			continue
+		}
+		if _, err := telemetry.ParsePprofAddr(addr); err != nil {
+			return fmt.Errorf("%w: control plane: %w", ErrInvalidStartup, err)
+		}
+		if c.TLSCert == "" || c.TLSKey == "" {
+			return ErrInvalidStartup
+		}
 	}
 	return nil
 }
@@ -75,9 +109,15 @@ func (c *ControlFlags) recover() int {
 	return 0
 }
 
-func (c *ControlFlags) bind(ctx context.Context, s *controlplane.Service) (*controlplane.Server, error) {
+type controlServer interface {
+	PreBind(ctx context.Context) error
+	Start() error
+	Shutdown(ctx context.Context) error
+}
+
+func (c *ControlFlags) network(addr string, svc *controlplane.Service, rpc bool) (controlServer, error) {
 	const maxPEM = 1 << 20
-	addr, err := telemetry.ParsePprofAddr(c.HTTPAddr)
+	endpoint, err := telemetry.ParsePprofAddr(addr)
 	if err != nil {
 		return nil, fmt.Errorf("control address: %w", err)
 	}
@@ -101,14 +141,59 @@ func (c *ControlFlags) bind(ctx context.Context, s *controlplane.Service) (*cont
 			return nil, errors.Join(ErrInvalidStartup, err)
 		}
 	}
-	server, err := controlplane.NewServer(addr.String(), s, pair, ca)
+	var server controlServer
+	if rpc {
+		server, err = controlplane.NewGRPCServer(endpoint.String(), svc, pair, ca)
+	} else {
+		server, err = controlplane.NewServer(endpoint.String(), svc, pair, ca)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("control server: %w", err)
 	}
-	if err = server.PreBind(ctx); err != nil {
-		return nil, fmt.Errorf("control bind: %w", err)
-	}
 	return server, nil
+}
+
+func (c *ControlFlags) bind(ctx context.Context, svc *controlplane.Service) ([]controlServer, error) {
+	var servers []controlServer
+	for i, addr := range []string{c.HTTPAddr, c.GRPCAddr} {
+		if addr == "" {
+			continue
+		}
+		srv, err := c.network(addr, svc, i == 1)
+		if err != nil {
+			return nil, err
+		}
+		servers = append(servers, srv)
+	}
+	if c.UDSPath != "" {
+		mode := os.FileMode(0o600)
+		switch c.UDSMode {
+		case "", "0600":
+		case "0660":
+			mode = 0o660
+		default:
+			return nil, ErrInvalidStartup
+		}
+		srv, err := controlplane.NewUDSGRPCServer(c.UDSPath, mode, svc)
+		if err != nil {
+			return nil, fmt.Errorf("control socket: %w", err)
+		}
+		servers = append(servers, srv)
+	}
+	for i, srv := range servers {
+		if err := srv.PreBind(ctx); err != nil {
+			return nil, errors.Join(err, shutdownControl(ctx, servers[:i]))
+		}
+	}
+	return servers, nil
+}
+
+func shutdownControl(ctx context.Context, servers []controlServer) error {
+	var result error
+	for _, srv := range servers {
+		result = errors.Join(result, srv.Shutdown(ctx))
+	}
+	return result
 }
 
 type runtimeControl struct {
@@ -122,7 +207,7 @@ type runtimeControl struct {
 func serveCycles(ctx context.Context, stop context.CancelFunc, f Flags, version string, work func(context.Context),
 	logger *slog.Logger, hs *telemetry.Server, m *telemetry.Metrics, ok, rollback *atomic.Bool,
 ) error {
-	if f.Control.HTTPAddr == "" {
+	if !f.Control.enabled() {
 		return runCycles(ctx, stop, f.RefreshInterval, work, logger, hs, m)
 	}
 	runtime := runtimeControl{logger, hs, m, stop, f.RefreshInterval}
@@ -162,17 +247,22 @@ func (r runtimeControl) start(ctx context.Context, c ControlFlags, d *daemonCont
 	if err != nil {
 		return fmt.Errorf("create service: %w", err)
 	}
-	server, err := c.bind(ctx, svc)
+	servers, err := c.bind(ctx, svc)
 	if err != nil {
 		return err
 	}
-	done := make(chan error, 1)
-	go func() { done <- server.Start(); r.stop() }()
+	done := make(chan error, len(servers))
+	for _, server := range servers {
+		go func() { done <- server.Start(); r.stop() }()
+	}
 	err = runCycles(ctx, r.stop, r.interval, d.scheduled, r.logger, r.health, r.metrics)
 	r.stop()
 	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
-	err = errors.Join(err, server.Shutdown(shutdown), <-done)
+	err = errors.Join(err, shutdownControl(shutdown, servers))
+	for range servers {
+		err = errors.Join(err, <-done)
+	}
 	d.wg.Wait()
 	return errors.Join(err, d.failed)
 }

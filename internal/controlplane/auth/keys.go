@@ -245,13 +245,27 @@ func (s *Store) installSecret(key KeyRecord) error {
 	return nil
 }
 
+// OnRevoke adds a stream owner to the store's revocation callback.
+func (s *Store) OnRevoke(fn func(string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prior := s.options.OnKeyRevoked
+	s.options.OnKeyRevoked = func(id string) {
+		if prior != nil {
+			prior(id)
+		}
+		fn(id)
+	}
+}
+
 // RevokeKey releases the mutex before notifying stream owners.
 func (s *Store) RevokeKey(id string) error {
 	s.mu.Lock()
 	err := s.revoke(id)
+	notify := s.options.OnKeyRevoked
 	s.mu.Unlock()
-	if err == nil && s.options.OnKeyRevoked != nil {
-		s.options.OnKeyRevoked(id)
+	if err == nil && notify != nil {
+		notify(id)
 	}
 
 	return err

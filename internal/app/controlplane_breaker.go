@@ -72,6 +72,10 @@ func (d *daemonControl) observe(cfg cover.BreakerThresholds, prev *cover.Breaker
 		CandidateSHA256: digest, DecidedAt: time.Now().UTC(),
 	}
 	d.bases[key] = b
+	d.events.Publish(cp.Event{
+		Country: key.Country, Type: cp.EventTypeBreaker,
+		Breaker: &cp.BreakerEvent{Key: key, Decision: b.LastDecision},
+	})
 }
 
 func (d *daemonControl) GrantOverride(_ context.Context, g cp.OverrideGrant) error {
@@ -153,6 +157,8 @@ func (d *daemonControl) published(f *Flags, c targetCovers) error {
 			d.snapshot.Items = append(d.snapshot.Items, cp.Prefix{Prefix: p.String(), Family: key.Family, Policy: key.Policy})
 		}
 	}
+	target := d.target
+	d.events.Publish(cp.Event{Country: target.Country, Type: cp.EventTypeTarget, Target: &target})
 	return nil
 }
 

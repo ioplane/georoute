@@ -204,6 +204,9 @@ Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk 
 | `--refresh-interval` | `GEOROUTE_REFRESH_INTERVAL` | `0` | Internal daemon ticker (`>0` runs continuously; `0` runs once). |
 | `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Daemon only. Use `127.0.0.1:9090`. Empty disables HTTP. |
 | `--control-plane-http-addr` | `GEOROUTE_CONTROL_PLANE_HTTP_ADDR` | `""` | Loopback HTTPS address. |
+| `--control-plane-grpc-addr` | `GEOROUTE_CONTROL_PLANE_GRPC_ADDR` | `""` | Loopback gRPC TLS address. |
+| `--control-plane-uds-path` | `GEOROUTE_CONTROL_PLANE_UDS_PATH` | `""` | Absolute gRPC Unix socket path. |
+| `--control-plane-uds-mode` | `GEOROUTE_CONTROL_PLANE_UDS_MODE` | `0600` | Unix socket mode (`0600` or `0660`). |
 | `--control-plane-state-dir` | `GEOROUTE_CONTROL_PLANE_STATE_DIR` | `""` | Private state directory (0700). |
 | `--control-plane-audience` | `GEOROUTE_CONTROL_PLANE_AUDIENCE` | `""` | Signed request audience. |
 | `--control-plane-tls-cert` | `GEOROUTE_CONTROL_PLANE_TLS_CERT` | `""` | Server certificate chain (PEM). |
@@ -218,9 +221,11 @@ Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk 
 | `--log-format` | `GEOROUTE_LOG_FORMAT` | `text` | Log encoding on stderr: `text` or `json`. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Minimum level: `debug`, `info`, `warn`, or `error`. |
 
-HTTP/REST is implemented and disabled by default. Set `--control-plane-http-addr` to a loopback address such as `127.0.0.1:9443`. The gRPC server (#55) and `grctl` (#60) are pending.
+HTTP/REST and gRPC over TLS 1.3 and gRPC over UDS are available. All three listeners are off by default. The `grctl` client is pending (#60).
 
-Set a positive `--refresh-interval`, `--control-plane-state-dir`, `--control-plane-audience`, `--control-plane-tls-cert` and `--control-plane-tls-key`. Use `--control-plane-bootstrap-keys` on first start. Set `--control-plane-client-ca` to require client certificates. Stage automation keys in `--control-plane-secrets-dir`.
+Set a positive `--refresh-interval`, `--control-plane-state-dir` and `--control-plane-audience`. Use loopback addresses for `--control-plane-http-addr` and `--control-plane-grpc-addr`. Either TCP listener requires `--control-plane-tls-cert` and `--control-plane-tls-key`. Use `--control-plane-bootstrap-keys` on first start. Set `--control-plane-client-ca` to require client certificates. Stage automation keys in `--control-plane-secrets-dir`.
+
+For UDS alone, set `--control-plane-uds-path` to an absolute path without symlinks. No TLS files are required. On Linux and Darwin the peer UID must match the daemon’s effective UID, even with `--control-plane-uds-mode=0660`. Sign every request. All listeners share keys, rate limits and idempotency records.
 
 A nonempty `--http-addr` requires a port and a positive `--refresh-interval`. Omit the address for a oneshot run.
 With `--enable-pprof`, specify an address in `127.0.0.0/8`, `[::1]` or the literal `localhost` with a numeric port.

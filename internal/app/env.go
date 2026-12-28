@@ -17,7 +17,7 @@ var ErrInvalidEnv = errors.New("invalid GEOROUTE_* environment variable")
 
 // ApplyEnv populates any CLI flag not explicitly passed on the command line
 // from its matching GEOROUTE_<FLAG_NAME> environment variable. Empty values are
-// ignored except for breaker and IOS XE timer, family, IPv6 and exclusion settings.
+// ignored except for UDS mode, breaker and IOS XE timer, family, IPv6 and exclusion settings.
 func ApplyEnv(fs *flag.FlagSet) error {
 	return ApplyEnvLookup(fs, os.LookupEnv)
 }
@@ -40,13 +40,9 @@ func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error 
 		if !ok {
 			return
 		}
-		if !strings.HasPrefix(fl.Name, "circuit-breaker") && !strictIOSXEOption(fl.Name) && fl.Name != "iosxe-revert-timer" {
-			if !strings.HasPrefix(fl.Name, "ocserv-") {
-				raw = strings.TrimSpace(raw)
-			}
-			if raw == "" {
-				return
-			}
+		raw, ok = envFlagValue(fl.Name, raw)
+		if !ok {
+			return
 		}
 		// Record explicit environment settings, including false, for source validation.
 		if setErr := fs.Set(fl.Name, raw); setErr != nil {
@@ -64,6 +60,17 @@ func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error 
 	}
 
 	return nil
+}
+
+func envFlagValue(name, raw string) (string, bool) {
+	if strings.HasPrefix(name, "circuit-breaker") || strictIOSXEOption(name) ||
+		name == "iosxe-revert-timer" || name == "control-plane-uds-mode" {
+		return raw, true
+	}
+	if !strings.HasPrefix(name, "ocserv-") && name != "control-plane-uds-path" {
+		raw = strings.TrimSpace(raw)
+	}
+	return raw, raw != ""
 }
 
 // FlagEnvName converts a kebab-case flag name into its GEOROUTE_<UPPER_SNAKE> variable name.

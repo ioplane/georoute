@@ -94,6 +94,10 @@ func (in *Input) path(op auth.Operation, args []string) error {
 	in.ID = args[0]
 	switch op {
 	case auth.OpGetBreakerBaseline:
+		const keyParts = 5
+		if len(args) != keyParts {
+			return invalid("key", auth.ViolationInvalidFormat)
+		}
 		in.Baseline = BreakerKey{args[0], TargetKind(args[1]), args[2], args[3], args[4]}
 		return validateBreakerKey(in.Baseline)
 	case auth.OpGetTarget:

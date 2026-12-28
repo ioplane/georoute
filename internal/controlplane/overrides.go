@@ -29,6 +29,7 @@ const (
 )
 
 type overrideStore struct {
+	events  *EventBroker
 	clock   func() time.Time
 	entries map[string]BreakerOverride
 	path    string
@@ -84,6 +85,12 @@ func (o *overrideStore) save(v BreakerOverride) error {
 	if err != nil || len(b) > maxState || fsio.AtomicWriteMode(o.path, b, 0o600) != nil {
 		o.failed = true
 		return problem(auth.ReasonUnavailable)
+	}
+	if o.events != nil {
+		o.events.Publish(Event{
+			Type: EventTypeBreaker, Country: v.Key.Country,
+			Breaker: &BreakerEvent{Key: v.Key, OverrideRequestID: v.RequestID, OverrideState: v.State},
+		})
 	}
 	return nil
 }
