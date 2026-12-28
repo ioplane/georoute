@@ -13,6 +13,9 @@ import (
 )
 
 const (
+	pkgCmdGrctl            = "cmd/grctl"
+	pkgGrctl               = "internal/grctl"
+	pkgControlPlaneClient  = "internal/controlplane/client"
 	ruleNoRootGoFile       = "no-root-go-file"
 	ruleNoGenericPkgName   = "no-generic-package-name"
 	ruleArchImportBoundary = "architecture-import-boundary"
@@ -54,12 +57,15 @@ const (
 //   - Tier 3 (Command Entrypoints): cmd/georoute, cmd/repoquality, cmd/cimetadata
 func allowedInternalImports() map[string][]string {
 	return map[string][]string{
-		pkgAPIGen:           {},
-		pkgControlPlane:     {pkgAPIGen, pkgControlPlaneAuth, pkgFSIO},
-		pkgControlPlaneAuth: {pkgFSIO, pkgManifest},
-		pkgCmdCIMetadata:    {},
-		pkgCmdGeoroute:      {pkgApp},
-		pkgCmdRepoQuality:   {pkgRepoQuality},
+		pkgCmdGrctl:           {pkgGrctl},
+		pkgGrctl:              {pkgControlPlaneClient, pkgFSIO, pkgManifest, pkgCover, pkgExtras},
+		pkgControlPlaneClient: {pkgAPIGen},
+		pkgAPIGen:             {},
+		pkgControlPlane:       {pkgAPIGen, pkgControlPlaneAuth, pkgFSIO},
+		pkgControlPlaneAuth:   {pkgFSIO, pkgManifest},
+		pkgCmdCIMetadata:      {},
+		pkgCmdGeoroute:        {pkgApp},
+		pkgCmdRepoQuality:     {pkgRepoQuality},
 		pkgApp: {
 			pkgControlPlane,
 			pkgBGPTools,

@@ -715,6 +715,7 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 
 	writeRepoFile("go.mod", "module github.com/ioplane/georoute\n\ngo 1.27.5\n")
 	writeRepoFile("cmd/georoute/main.go", "package main\n\nfunc main() {}\n")
+	writeRepoFile("cmd/grctl/main.go", "package main\n\nfunc main() {}\n")
 	writeRepoFile(goReleaserPath, "version: 2\ntags:\n  - '{{ if not .Prerelease }}latest{{ end }}'\n")
 	writeRepoFile("docs/en/index.md", "# Docs\n\n```text\nok\n```\n")
 	writeRepoFile("docs/ru/index.md", "# Документация\n\n```text\nok\n```\n")
@@ -734,8 +735,8 @@ func TestCheckRepositoryEndToEndGate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckRepository clean fixture failed: %v", err)
 	}
-	if len(report.Diagnostics) != 0 || report.GoFiles != 1 {
-		t.Fatalf("expected 0 diagnostics and 1 Go file, got %+v", report)
+	if len(report.Diagnostics) != 0 || report.GoFiles != 2 {
+		t.Fatalf("expected 0 diagnostics and 2 Go files, got %+v", report)
 	}
 
 	writeRepoFile(goReleaserPath, "version: 2\ntags:\n  - '{{ if not .IsPrerelease }}latest{{ end }}'\n")

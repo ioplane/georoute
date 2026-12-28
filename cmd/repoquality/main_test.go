@@ -78,16 +78,11 @@ func TestRunCLIExitCodes(t *testing.T) {
 		}
 	}
 	git("init", "-b", "main")
-	if err := os.MkdirAll(filepath.Join(dir, "cmd", "georoute"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "cmd", "georoute", "main.go"), []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeCommands(t, dir)
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Doc\n\n```\nbad\n```\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	git("add", "cmd/georoute/main.go", "README.md")
+	git("add", "go.mod", "cmd", "README.md")
 	git("commit", "-m", "chore: synthetic repo missing anchor")
 
 	out.Reset()
@@ -182,16 +177,11 @@ func verifySyntheticPRMergeCLI(t *testing.T) {
 		return strings.TrimSpace(string(raw))
 	}
 	git("init", "-b", "main")
-	if err := os.MkdirAll(filepath.Join(dir, "cmd", "georoute"), 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "cmd", "georoute", "main.go"), []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeCommands(t, dir)
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("# Doc\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	git("add", "cmd/georoute/main.go", "README.md")
+	git("add", "go.mod", "cmd", "README.md")
 	git("commit", "-m", "chore: anchor commit")
 	anchorSHA := git("rev-parse", "HEAD")
 
@@ -222,5 +212,21 @@ func verifySyntheticPRMergeCLI(t *testing.T) {
 	})
 	if err != nil || len(repOK.Diagnostics) != 0 {
 		t.Fatalf("expected synthetic merge with PullRequestHeadSHA to pass, err=%v diags=%v", err, repOK.Diagnostics)
+	}
+}
+
+func writeCommands(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module github.com/ioplane/georoute\n\ngo 1.27.5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"grctl", "georoute"} {
+		path := filepath.Join(dir, "cmd", name)
+		if err := os.MkdirAll(path, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "main.go"), []byte("package main\nfunc main() {}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

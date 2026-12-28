@@ -10,7 +10,7 @@ template: "../templates/reference.md"
 
 This reference is for developers who implement `grctl` and for operators who will control `georoute` with it. It defines every command, flag, configuration key, exit code and security rule of the command-line interface (CLI). Use it to implement the CLI or to write automation against a stable contract.
 
-> **Availability:** `grctl` is not available yet. This document is the contract from issue #59. Issues #60 and #61 implement it. The remote commands also need the control plane server from issues #54, #49 and #55. Until then, use the [`georoute` CLI](../configuration.md).
+> **Availability:** Issue #60 delivers the MVP with local commands, authentication, health, status, runs, prefixes, and read-only breaker and target queries. Issue #61 covers streaming, administrative commands and GoReleaser packaging.
 
 [ADR-0006](../adr/0006-grctl-operator-cli-architecture.md) gives the reasons for this contract. The words `must`, `must not` and `can` are normative.
 
@@ -117,7 +117,7 @@ These flags apply to each command that uses the setting. An empty variable count
 - `grpcs://` and `https://` also require `--ca-file`.
 - `unix://` requires an absolute path, for example `unix:///run/georoute/control.sock`.
 - `GRCTL_COUNTRY` is the environment variable for the `--country` flag of the remote commands.
-- `SSH_AUTH_SOCK`, `unix://` and peer credentials are Unix interfaces. On Windows, `grctl` must reject them with code `2` until issue #60 defines an equivalent.
+- `SSH_AUTH_SOCK`, `unix://` and peer credentials are Unix interfaces. On Windows, `grctl` must reject them with code `2`.
 - `grctl` rejects `http://`, `grpc://` and user information in the endpoint.
 - No flag or variable accepts a key, a passphrase or a token as its value.
 
@@ -331,7 +331,7 @@ identity_fingerprint = "SHA256:<BASE64>"
 3. Confirm that the file owner is the effective user ID (EUID) of the process.
 4. Read no more than the size limit plus one byte.
 
-`ReadRegularBounded` in [fsio.go](../../../internal/fsio/fsio.go) already makes checks 1, 2 and 4. Issue #60 must add the owner check. The same rules apply to each private key file.
+`ReadRegularBounded` in [fsio.go](../../../internal/fsio/fsio.go) performs all four checks on Unix. The same rules apply to each private key file.
 
 A missing default file is not an error for a local command. If `--config` or `GRCTL_CONFIG` names a missing file, `grctl` exits with code `2`.
 

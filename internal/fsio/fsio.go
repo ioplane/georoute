@@ -1,5 +1,5 @@
-// Package fsio provides fail-closed atomic file replacement, O_NOFOLLOW
-// bounded file/secret readers, and exclusive flock coordination.
+//go:build unix
+
 package fsio
 
 import (
@@ -23,8 +23,6 @@ import (
 const (
 	// DefaultConfigMode is the default mode for newly created config/cache files.
 	DefaultConfigMode = os.FileMode(0o640)
-	// SecretFileMode is the mandatory permission mask for secret key files.
-	SecretFileMode = os.FileMode(0o600)
 	// DefaultDirMode is the default mode for newly created state directories.
 	DefaultDirMode   = os.FileMode(0o750)
 	privateDirMode   = os.FileMode(0o700)
@@ -36,8 +34,6 @@ const (
 var (
 	// ErrLocked indicates another georoute instance already holds the flock.
 	ErrLocked = errors.New("another georoute run holds the lock")
-	// ErrArtifact indicates an invalid or replaced file or directory.
-	ErrArtifact = errors.New("invalid file artifact")
 	// ErrPreserveOwner indicates failure to read or restore the target UID and GID.
 	ErrPreserveOwner = errors.New("cannot preserve file ownership")
 )
@@ -557,8 +553,8 @@ func detectExistingFileMeta(root *os.Root, base string, fallback os.FileMode) (o
 }
 
 // ReadRegularBounded opens path with O_NOFOLLOW | O_NONBLOCK, verifies it is a
-// regular file <= limit bytes (and exact 0600 mode when secret is true), and
-// returns its bytes, clearing partial buffers on read errors.
+// regular file <= limit bytes and clears partial buffers on read errors.
+// Secrets require exact mode 0600 and ownership by the effective user (EUID).
 func ReadRegularBounded(path string, limit int64, secret bool) ([]byte, error) {
 	file, err := os.OpenFile(path, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
@@ -569,30 +565,19 @@ func ReadRegularBounded(path string, limit int64, secret bool) ([]byte, error) {
 	return readRegularBounded(file, limit, secret)
 }
 
-func readRegularBounded(file *os.File, limit int64, secret bool) ([]byte, error) {
-	stat, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat artifact: %w", err)
+func checkFileAccess(_ *os.File, stat os.FileInfo, secret bool) error {
+	if !secret {
+		return nil
 	}
-	if secret && stat.Mode() != SecretFileMode {
-		return nil, fmt.Errorf("%w: expected regular 0600 key file", ErrArtifact)
-	}
-	if !stat.Mode().IsRegular() || stat.Size() > limit {
-		return nil, fmt.Errorf("%w: expected regular file up to %d bytes", ErrArtifact, limit)
-	}
-	raw, err := io.ReadAll(io.LimitReader(file, limit+1))
-	if err != nil {
-		clear(raw)
+	return checkSecretOwner(stat, os.Geteuid())
+}
 
-		return nil, fmt.Errorf("read artifact: %w", err)
+func checkSecretOwner(stat os.FileInfo, euid int) error {
+	owner, ok := stat.Sys().(*syscall.Stat_t)
+	if !ok || stat.Mode() != SecretFileMode || int64(owner.Uid) != int64(euid) {
+		return fmt.Errorf("%w: expected regular 0600 key file owned by effective user", ErrArtifact)
 	}
-	if int64(len(raw)) != stat.Size() {
-		clear(raw)
-
-		return nil, fmt.Errorf("%w: file size changed", ErrArtifact)
-	}
-
-	return raw, nil
+	return nil
 }
 
 // AcquireLock takes a non-blocking exclusive flock (LOCK_EX | LOCK_NB) on path.

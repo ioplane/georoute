@@ -45,6 +45,7 @@ func TestCheckLinearHistoryCommitMetadataAndEqualRefs(t *testing.T) {
 	gitRun("init", "-b", "main")
 	writeFile("go.mod", "module github.com/ioplane/georoute\n\ngo 1.27.5\n")
 	writeFile("cmd/georoute/main.go", "package main\n\nfunc main() {}\n")
+	writeFile("cmd/grctl/main.go", "package main\n\nfunc main() {}\n")
 	writeFile("docs/en/index.md", "# Docs\n\n```text\nok\n```\n")
 	writeFile("docs/ru/index.md", "# Документация\n\n```text\nok\n```\n")
 	gitRun("add", ".")

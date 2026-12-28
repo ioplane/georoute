@@ -1,3 +1,5 @@
+//go:build unix
+
 package fsio
 
 import (
@@ -839,5 +841,51 @@ func TestAcquireLockAndAcquireLockWait(t *testing.T) {
 	defer cancel()
 	if _, err := AcquireLockWait(ctx, lockPath); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected context.DeadlineExceeded on contended AcquireLockWait, got %v", err)
+	}
+}
+
+func TestSecretOwner(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "artifact")
+	if err := os.WriteFile(path, []byte("data"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	euid := os.Geteuid()
+	if err = checkSecretOwner(info, euid); err != nil {
+		t.Fatal(err)
+	}
+	if err = checkSecretOwner(info, euid+1); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("foreign secret: got %v, want ErrArtifact", err)
+	}
+	info.Sys().(*syscall.Stat_t).Uid = uint32(euid + 1)
+	if err = checkFileAccess(nil, info, true); !errors.Is(err, ErrArtifact) {
+		t.Fatalf("foreign secret: got %v, want ErrArtifact", err)
+	}
+	if err = checkFileAccess(nil, info, false); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadRegularBoundedSecretPolicy(t *testing.T) {
+	t.Parallel()
+	path := filepath.Join(t.TempDir(), "artifact")
+	if err := os.WriteFile(path, []byte("data"), SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularBounded(path, 4, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularBounded(path, 4, true); !errors.Is(err, ErrArtifact) {
+		t.Fatal(err)
+	}
+	if _, err := ReadRegularBounded(path, 4, false); err != nil {
+		t.Fatal(err)
 	}
 }

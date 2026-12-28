@@ -99,6 +99,9 @@ func CheckRepository(ctx context.Context, opts Options) (Report, error) {
 		return Report{}, err
 	}
 
+	if err = checkDependencies(ctx, root); err != nil {
+		return Report{}, err
+	}
 	var report Report
 	report.TrackedFiles = len(files)
 	report.Diagnostics = append(report.Diagnostics, CheckTrackedPaths(files)...)
