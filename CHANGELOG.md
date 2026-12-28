@@ -4,6 +4,39 @@ All notable changes to GeoRoute are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.4.0](https://github.com/ioplane/georoute/compare/v2.3.0...v2.4.0) (2026-12-28)
+
+
+### Added
+
+* **control-plane:** add cryptographic auth, RBAC, SoD, replay, idempotency, audit store, and generated protobuf stubs ([c52978f](https://github.com/ioplane/georoute/commit/c52978fe264800b21b1fa55a23ef2b79a6911f7f))
+* **control-plane:** add gRPC TLS 1.3 and UDS control plane server, WatchEvents streaming, and cross-transport parity tests ([ddeb757](https://github.com/ioplane/georoute/commit/ddeb757b8b0bd9822731aa39c37900b510d2c33c))
+* **control-plane:** add HTTP/REST control plane server, app Operations wiring, and OpenAPI/Protobuf parity gate ([149772f](https://github.com/ioplane/georoute/commit/149772f8dd45445a54d9b54fe71f0aeb55787b9b))
+* **gobgp:** implement multi-policy feed schema v2 with JSON and NDJSON ([050ce15](https://github.com/ioplane/georoute/commit/050ce150bd466297612108f49c1821ebd0216001))
+* **grctl,ci:** add watch, admin commands, GoReleaser packaging and 18-target dep gate ([088c56b](https://github.com/ioplane/georoute/commit/088c56bfbc2fb923508d12b4f98fb6cae747f0f5))
+* **grctl:** add operator CLI MVP and control-plane client ([0a4b837](https://github.com/ioplane/georoute/commit/0a4b83794a63ae2243af6d40820012aab8c98d3e))
+* **iosxe:** add transactional SSH apply with revert timer ([667452e](https://github.com/ioplane/georoute/commit/667452e7586480480f1b621d693a93aa2e1a9baf))
+* **iosxe:** support dual-stack IPv4 and IPv6 candidate generation ([e2e4d83](https://github.com/ioplane/georoute/commit/e2e4d83c36b192b06a2124a8a8159d4cde143ee2))
+* **ocserv:** implement render-only split-tunnel target slice ([f39d7f1](https://github.com/ioplane/georoute/commit/f39d7f1da12cc5b829692b6e22b59162736248d5))
+* **provenance,manifest,app:** add blocked cover partition and 4-domain manifest auth ([8cb356d](https://github.com/ioplane/georoute/commit/8cb356dcee37fc756bd59e5d7c3da327034da8fc))
+* **telemetry:** add OpenMetrics 1.0, trace exemplars, and slog correlation ([d2d07c1](https://github.com/ioplane/georoute/commit/d2d07c1a419df760e172ade1d957e4d2ac6d8416))
+* **telemetry:** add OTLP/gRPC and OTLP/HTTP exporters with cgroup v2 qualification ([9fd2c03](https://github.com/ioplane/georoute/commit/9fd2c03fd047c35db4bb2238563650be2d563526))
+
+
+### Changed
+
+* **iosxe,app:** split state model, renderer, and SSH dialogue lifecycle ([ccd6849](https://github.com/ioplane/georoute/commit/ccd6849ea6117242c132ffadd4b6e92cd9b4d472))
+
+
+### Documentation
+
+* **api:** add ADR-0007, OpenAPI 3.2.1, and Protobuf control plane contract ([e7b5c44](https://github.com/ioplane/georoute/commit/e7b5c444de2174362a47de87126e9aa1534dacfa))
+* **gobgp:** add ADR-0004 and GoBGP feed Schema v2 contract ([1f1c5da](https://github.com/ioplane/georoute/commit/1f1c5da9f0aceb6798a26da17e0bf104659b75e9))
+* **grctl:** add ADR-0006 and operator CLI contract ([a5fe3ca](https://github.com/ioplane/georoute/commit/a5fe3ca4c210091398ca9f1fc73ef76814ab24df))
+* **ocserv:** add ADR-0005 and split-tunnel export contract ([11f2882](https://github.com/ioplane/georoute/commit/11f28826dde135ba219010ce3b94db88c9783091))
+* standardize documentation with templates, code examples, Mermaid, and SVG ([0d66cb8](https://github.com/ioplane/georoute/commit/0d66cb80ed1b06847156eeee7d64490c5c495ace))
+* sync README, index, ADR registry, manpage and specs with main ([934f20f](https://github.com/ioplane/georoute/commit/934f20f282f03c48130034e72d56eebb099f48e7))
+
 ## [2.3.0](https://github.com/ioplane/georoute/compare/v2.2.1...v2.3.0) (2026-12-27)
 
 ### Added
