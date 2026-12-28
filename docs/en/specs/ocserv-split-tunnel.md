@@ -10,8 +10,6 @@ template: "../templates/reference.md"
 
 This reference is for developers who implement the `ocserv` target and for operators who deploy its profiles. It defines every directive, flag, limit and verification rule of the route profile. Use it to create, verify and install a profile for one access group.
 
-> **Availability:** This contract precedes its implementation in issue #26. A `georoute` binary without `--ocserv-group` rejects the `--target=ocserv` commands in this document. Check `georoute --help` before you use them.
-
 [ADR-0005](../adr/0005-ocserv-split-tunnel-export-contract.md) gives the reasons for this contract. The words `must`, `must not` and `can` are normative.
 
 ## Terms
@@ -341,11 +339,13 @@ sha256sum /var/lib/georoute/uz-split.conf
    sudo install -m 0600 /var/lib/georoute/uz-split.manifest /var/lib/georoute-deploy/uz-split.manifest
    ```
 
-2. Verify the private copy:
+2. Verify the private copy. GeoRoute compares the country and group on line 1 with each explicit flag or environment value. Keep the independent header check in step 3.
 
    ```bash
    sudo georoute \
      --target=ocserv \
+     --country=UZ \
+     --ocserv-group=uz-split \
      --verify-manifest=/var/lib/georoute-deploy/uz-split.manifest \
      --verify-feed=/var/lib/georoute-deploy/uz-split.conf \
      --manifest-key-file=/etc/georoute/manifest.key

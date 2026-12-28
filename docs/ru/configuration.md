@@ -72,7 +72,7 @@ GEOROUTE_LOG_FORMAT=json
 До создания файла блокировки и записи данных GeoRoute проверяет, что все пути различаются, включая пути по умолчанию.
 
 - `--frr-conf`, `--lock-file`, `--cache-file`, `--last-success-file`
-- `--extras-v4-file`, `--extras-v6-file`, `--gobgp-exclude-file`, `--manifest-key-file`
+- `--extras-v4-file`, `--extras-v6-file`, `--gobgp-exclude-file`, `--ocserv-exclude-file`, `--ocserv-mgmt-cidrs` (абсолютный путь), `--manifest-key-file`
 - `--target-output` (кроме стандартного вывода `-`), `--bgptools-output`, `--manifest-out`
 - Файлы `.ref`, `.blob` и `.georoute-cache.lock` в каталогах `--sources-cache-dir` и `--bgptools-cache-dir`
 - Прежние пути `asns.csv` и `table.jsonl` в каталоге `--bgptools-cache-dir`
@@ -240,15 +240,15 @@ GeoRoute заменяет `localhost` на `127.0.0.1` без DNS.
 
 | Флаг | По умолчанию | Целевой режим | Назначение |
 |---|---|---|---|
-| `--target` | `frr` | `frr`, `file`, `gobgp-feed`, `iosxe` | Выбор целевого адаптера. |
-| `--mode` / `--target-mode` | `apply` | `frr`: `apply`; `file`/`gobgp-feed`: `render`; `iosxe`: `render\|apply` | Режим работы (проверяется fail-closed при старте). |
+| `--target` | `frr` | `frr`, `file`, `gobgp-feed`, `iosxe`, `ocserv` | Выбор целевого адаптера. |
+| `--mode` / `--target-mode` | `apply` | `frr`: `apply`; `file`/`gobgp-feed`/`ocserv`: `render`; `iosxe`: `render\|apply` | Режим работы (проверяется fail-closed при старте). |
 | `--target-output` | `-` | цели `render` | Путь к файлу. Для stdout укажите `-` только без `--manifest-out`. |
 | `--gobgp-community` | `""` | `gobgp-feed` | Канонические BGP community `uint16:uint16` через запятую. |
 | `--gobgp-local-pref` | `""` | `gobgp-feed` | Десятичное `uint32` значение `local_pref`. |
 | `--gobgp-next-hop` | `""` | `gobgp-feed` | IPv4 или IPv6 next-hop, согласованный с `--gobgp-family`. |
 | `--gobgp-family` | `all` | `gobgp-feed` | Фильтр адресного семейства: `all`, `ipv4` или `ipv6`. |
 | `--gobgp-exclude-file` | `""` | `gobgp-feed` | Обязательный список защищённых CIDR для вычитания. |
-| `--manifest-out` | `""` | `gobgp-feed` | Путь записи подписанного манифеста RFC 8785 + HKDF-SHA-256. |
+| `--manifest-out` | `""` | `gobgp-feed`, `ocserv` | Путь к подписанному манифесту. |
 | `--manifest-key-file` | `""` | подпись / проверка | Файл `0600` с 64 hex-символами ключа (приоритетнее `GEOROUTE_MANIFEST_KEY_HEX`). |
 | `--verify-manifest` / `--verify-feed` | `""` | офлайн-проверка | Проверить подлинность фида по манифесту и завершиться. |
 | `--diff-prev` / `--diff-next` / `--max-drop-ratio` | `""` | офлайн-сравнение | Вывести канонический JSON разности CIDR и проверить порог потерь `num/den`. |
@@ -262,6 +262,19 @@ GeoRoute заменяет `localhost` на `127.0.0.1` без DNS.
 | `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` (`apply`) | Адрес, порт и пользователь SSH маршрутизатора IOS XE. |
 | `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Обязательный ключ `0600` и файл `known_hosts` для проверки ключа узла. |
 | `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | Таймаут SSH-сессии и сохранение `write memory` после пост-проверки. |
+
+### Профиль ocserv
+
+Укажите `--target=ocserv --mode=render`. См. [спецификацию профиля](specs/ocserv-split-tunnel.md).
+
+| Флаг | Переменная окружения | По умолчанию | Ограничение | Назначение |
+|---|---|---|---|---|
+| `--ocserv-group` | `GEOROUTE_OCSERV_GROUP` | `""` | Обязателен. `^[a-z0-9][a-z0-9._-]{0,63}$` | Задаёт имя группы |
+| `--ocserv-family` | `GEOROUTE_OCSERV_FAMILY` | `all` | `all`, `ipv4` или `ipv6` | Выбирает семейства адресов |
+| `--ocserv-exclude-file` | `GEOROUTE_OCSERV_EXCLUDE_FILE` | `""` | Обязателен. Непустой файл канонических CIDR | Задаёт множество `exclude` |
+| `--ocserv-mgmt-cidrs` | `GEOROUTE_OCSERV_MGMT_CIDRS` | `""` | Канонические CIDR через запятую или абсолютный путь к файлу | Задаёт множество `mgmt` |
+| `--ocserv-max-routes` | `GEOROUTE_OCSERV_MAX_ROUTES` | Нет | Обязательное целое число больше `0` | Ограничивает общее число строк `route =` |
+| `--ocserv-max-no-routes` | `GEOROUTE_OCSERV_MAX_NO_ROUTES` | `64` | Целое число больше `0` | Ограничивает общее число строк `no-route =` |
 
 ### GoBGP Schema v2
 

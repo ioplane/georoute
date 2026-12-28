@@ -117,7 +117,7 @@ The runtime compares the cover that the target is about to publish, not the sour
 | `gobgp-feed` | IPv4 and IPv6 covers of the feed | After `--gobgp-family` and after `--gobgp-exclude-file` | The feed is written, and the manifest too if `--manifest-out` is set |
 | `file` | Published IPv4 cover | Before publication | The file is replaced and verified, or the write to stdout completes |
 | `iosxe` | Managed prefixes after exclusions | Before `ApplyOverSSH` | `ApplyOverSSH` returns success with its postcheck, or the output is written in `render` mode |
-| `ocserv` | `route =` cover | After the RFC 6890 subtraction | The configuration is written and accepted by the service |
+| `ocserv` | `route =` cover in each selected family | After special-use, operator, management and block exclusions | After writing stdout or publishing the profile and optional manifest |
 
 The current `file` and `iosxe` targets publish IPv4 only. The runtime does not create `ipv6` keys for them.
 
@@ -326,8 +326,8 @@ level=INFO msg="circuit breaker decision" country=uz target=frr instance=default
 | Part | Status |
 |---|---|
 | Key, baseline format, and evaluator | Implemented in [internal/cover/breaker.go](../../internal/cover/breaker.go) |
-| CLI flags, state files, target integration, and metric | Implemented for `frr`, `gobgp-feed`, `file` and `iosxe` |
-| `ocserv` target | Reserved in the key vocabulary, no target adapter exists |
+| CLI flags, state files, target integration, and metric | Implemented for `frr`, `gobgp-feed`, `file`, `ocserv` and `iosxe` |
+| `ocserv` target | [Adapter](../../internal/app/ocserv.go) preserves inactive family baselines |
 
 ## Verification
 

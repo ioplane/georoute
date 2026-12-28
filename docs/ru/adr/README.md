@@ -47,7 +47,7 @@ stateDiagram-v2
 | [ADR-0002](0002-separate-bgp-origin-from-nftables-pbr.md) | Разделение BGP-анонсов и пересылки пакетов через nftables PBR | Принято | 2026-06-15 |
 | [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) | Декомпозиция монолитного пакета на четырёхуровневые вертикальные срезы | Принято | 2026-12-26 |
 | [ADR-0004](0004-gobgp-feed-schema-v2-multi-policy.md) | Публикуйте группы политик в фиде GoBGP Schema v2 | Принято | 2026-12-28 |
-| [ADR-0005](0005-ocserv-split-tunnel-export-contract.md) | Экспортируйте маршруты split-tunnel для ocserv подписанным профилем в режиме render | Предложено | 2026-12-28 |
+| [ADR-0005](0005-ocserv-split-tunnel-export-contract.md) | Экспортируйте маршруты split-tunnel для ocserv подписанным профилем в режиме render | Принято | 2026-12-28 |
 
 Следующий свободный номер — `0006`.
 

@@ -10,8 +10,6 @@ template: "../templates/reference.md"
 
 Справочник предназначен для разработчиков, которые реализуют цель `ocserv`, и для операторов, которые развёртывают её профили. Он определяет все директивы, флаги, пределы и правила проверки профиля маршрутов. Используйте его, чтобы создать, проверить и установить профиль одной группы доступа.
 
-> **Доступность:** контракт опережает реализацию в задаче #26. Бинарный файл `georoute` без `--ocserv-group` отклоняет команды `--target=ocserv` из этого документа. Перед их запуском проверьте `georoute --help`.
-
 [ADR-0005](../adr/0005-ocserv-split-tunnel-export-contract.md) объясняет причины контракта. Слова «должен», «не должен» и «может» имеют нормативный смысл.
 
 ## Термины
@@ -341,11 +339,13 @@ sha256sum /var/lib/georoute/uz-split.conf
    sudo install -m 0600 /var/lib/georoute/uz-split.manifest /var/lib/georoute-deploy/uz-split.manifest
    ```
 
-2. Проверьте закрытую копию:
+2. Проверьте закрытую копию. GeoRoute сверяет страну и группу в строке 1 с явно заданными флагами или переменными окружения. Сохраните независимую проверку заголовка на шаге 3.
 
    ```bash
    sudo georoute \
      --target=ocserv \
+     --country=UZ \
+     --ocserv-group=uz-split \
      --verify-manifest=/var/lib/georoute-deploy/uz-split.manifest \
      --verify-feed=/var/lib/georoute-deploy/uz-split.conf \
      --manifest-key-file=/etc/georoute/manifest.key

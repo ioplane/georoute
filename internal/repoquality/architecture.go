@@ -30,6 +30,7 @@ const (
 	pkgExtras         = "internal/extras"
 	pkgFRR            = "internal/frr"
 	pkgFSIO           = "internal/fsio"
+	pkgOcserv         = "internal/ocserv"
 	pkgGoBGP          = "internal/gobgp"
 	pkgIOSXE          = "internal/iosxe"
 	pkgIPIntel        = "internal/ipintel"
@@ -45,7 +46,7 @@ const (
 // allowedInternalImports defines the executable ADR-0003 4-tier dependency DAG:
 //   - Tier 0 (Primitives): internal/cover, internal/manifest, internal/provenance, internal/fsio, internal/sourcehttp
 //   - Tier 1 (Vertical Slices): internal/telemetry, Sources (extras, ripe, ipintel, providers, bgptools),
-//     Targets (frr, gobgp, iosxe)
+//     Targets (frr, gobgp, iosxe, ocserv)
 //   - Tier 2 (Composition & Policy): internal/app, internal/repoquality
 //   - Tier 3 (Command Entrypoints): cmd/georoute, cmd/repoquality, cmd/cimetadata
 func allowedInternalImports() map[string][]string {
@@ -60,6 +61,7 @@ func allowedInternalImports() map[string][]string {
 			pkgFRR,
 			pkgFSIO,
 			pkgGoBGP,
+			pkgOcserv,
 			pkgIOSXE,
 			pkgIPIntel,
 			pkgManifest,
@@ -74,6 +76,7 @@ func allowedInternalImports() map[string][]string {
 		pkgExtras:      {pkgCover, pkgFSIO},
 		pkgFRR:         {pkgCover, pkgFSIO, pkgTelemetry},
 		pkgFSIO:        {},
+		pkgOcserv:      {pkgCover, pkgExtras, pkgFSIO},
 		pkgGoBGP:       {pkgCover, pkgExtras, pkgFSIO},
 		pkgIOSXE:       {pkgFSIO},
 		pkgIPIntel:     {pkgCover},

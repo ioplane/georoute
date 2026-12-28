@@ -45,6 +45,7 @@ func coverageFloors() map[string]uint64 {
 		pkgFRR:            88,
 		pkgFSIO:           65,
 		pkgGoBGP:          90,
+		pkgOcserv:         90,
 		pkgIOSXE:          80,
 		pkgIPIntel:        87,
 		pkgManifest:       82,

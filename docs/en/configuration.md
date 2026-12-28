@@ -72,7 +72,7 @@ To apply multi-source filters, select providers with `--sources`.
 Before creating the lock or writing files, GeoRoute checks that these paths are distinct, including defaults.
 
 - `--frr-conf`, `--lock-file`, `--cache-file`, `--last-success-file`
-- `--extras-v4-file`, `--extras-v6-file`, `--gobgp-exclude-file`, `--manifest-key-file`
+- `--extras-v4-file`, `--extras-v6-file`, `--gobgp-exclude-file`, `--ocserv-exclude-file`, `--ocserv-mgmt-cidrs` (absolute path), `--manifest-key-file`
 - `--target-output` (except stdout `-`), `--bgptools-output`, `--manifest-out`
 - `.ref`, `.blob` and `.georoute-cache.lock` under both `--sources-cache-dir` and `--bgptools-cache-dir`
 - Legacy `asns.csv` and `table.jsonl` paths under `--bgptools-cache-dir`
@@ -238,15 +238,15 @@ See [baseline creation and recovery](circuit-breaker.md) and [decision logs and 
 
 | Flag | Default | Supported target / mode | Purpose |
 |---|---|---|---|
-| `--target` | `frr` | `frr`, `file`, `gobgp-feed`, `iosxe` | Output adapter selection. |
-| `--mode` / `--target-mode` | `apply` | `frr`: `apply`; `file`/`gobgp-feed`: `render`; `iosxe`: `render\|apply` | Execution mode validated fail-closed at startup. |
+| `--target` | `frr` | `frr`, `file`, `gobgp-feed`, `iosxe`, `ocserv` | Output adapter selection. |
+| `--mode` / `--target-mode` | `apply` | `frr`: `apply`; `file`/`gobgp-feed`/`ocserv`: `render`; `iosxe`: `render\|apply` | Execution mode validated fail-closed at startup. |
 | `--target-output` | `-` | `render` targets | File path. Use `-` for stdout only without `--manifest-out`. |
 | `--gobgp-community` | `""` | `gobgp-feed` | Comma-separated canonical `uint16:uint16` communities. |
 | `--gobgp-local-pref` | `""` | `gobgp-feed` | Decimal `uint32` BGP local preference. |
 | `--gobgp-next-hop` | `""` | `gobgp-feed` | IPv4 or IPv6 next-hop matching `--gobgp-family`. |
 | `--gobgp-family` | `all` | `gobgp-feed` | Address family filter: `all`, `ipv4`, or `ipv6`. |
 | `--gobgp-exclude-file` | `""` | `gobgp-feed` | Mandatory protected CIDR file subtracted before emission. |
-| `--manifest-out` | `""` | `gobgp-feed` | Output path for RFC 8785 + HKDF-SHA-256 signed manifest. |
+| `--manifest-out` | `""` | `gobgp-feed`, `ocserv` | Path to the signed manifest. |
 | `--manifest-key-file` | `""` | sign / verify | Regular `0600` file with 64 hex chars (overrides `GEOROUTE_MANIFEST_KEY_HEX`). |
 | `--verify-manifest` / `--verify-feed` | `""` | offline verify | Authenticate the feed against manifest and exit. |
 | `--diff-prev` / `--diff-next` / `--max-drop-ratio` | `""` | offline diff | Emit exact canonical CIDR set diff JSON and enforce `num/den` drop cap. |
@@ -260,6 +260,19 @@ See [baseline creation and recovery](circuit-breaker.md) and [decision logs and 
 | `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` (`apply`) | Router SSH endpoint and username. |
 | `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Mandatory `0600` private key and `known_hosts` verification file. |
 | `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | SSH session timeout and post-check `write memory` toggle. |
+
+### ocserv profile
+
+Use `--target=ocserv --mode=render`. See the [profile specification](specs/ocserv-split-tunnel.md).
+
+| Flag | Environment variable | Default | Constraint | Purpose |
+|---|---|---|---|---|
+| `--ocserv-group` | `GEOROUTE_OCSERV_GROUP` | `""` | Required. `^[a-z0-9][a-z0-9._-]{0,63}$` | Sets the group name |
+| `--ocserv-family` | `GEOROUTE_OCSERV_FAMILY` | `all` | `all`, `ipv4` or `ipv6` | Selects the address families |
+| `--ocserv-exclude-file` | `GEOROUTE_OCSERV_EXCLUDE_FILE` | `""` | Required. Canonical CIDR file that is not empty | Supplies the `exclude` set |
+| `--ocserv-mgmt-cidrs` | `GEOROUTE_OCSERV_MGMT_CIDRS` | `""` | Comma-separated canonical CIDRs or an absolute file path | Supplies the `mgmt` set |
+| `--ocserv-max-routes` | `GEOROUTE_OCSERV_MAX_ROUTES` | None | Required integer greater than `0` | Limits the total number of `route =` lines |
+| `--ocserv-max-no-routes` | `GEOROUTE_OCSERV_MAX_NO_ROUTES` | `64` | Integer greater than `0` | Limits the total number of `no-route =` lines |
 
 ### GoBGP Schema v2
 

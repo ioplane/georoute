@@ -85,7 +85,7 @@ func splitIPIntelRecords(
 		}
 	}
 	for _, p := range blocks {
-		if err := validateIPIntelPrefix(p, false); err != nil {
+		if err := validateIPIntelPrefix(p, f.Target == TargetOcserv); err != nil {
 			return sourceSnapshot{}, err
 		}
 	}

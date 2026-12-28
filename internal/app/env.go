@@ -1,7 +1,7 @@
 // Package app composes CLI flag parsing, GEOROUTE_* environment binding,
 // offline signed-manifest and CIDR-diff commands, source pipelines (RIPE Stat,
 // IP intelligence, and multi-source provenance), and target dispatch (FRR,
-// GoBGP JSON feed, Cisco IOS XE, and plain CIDR file).
+// GoBGP feed, ocserv profile, Cisco IOS XE, and plain CIDR file).
 package app
 
 import (
@@ -40,7 +40,9 @@ func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error 
 			return
 		}
 		if !strings.HasPrefix(fl.Name, "circuit-breaker") {
-			raw = strings.TrimSpace(raw)
+			if !strings.HasPrefix(fl.Name, "ocserv-") {
+				raw = strings.TrimSpace(raw)
+			}
 			if raw == "" {
 				return
 			}

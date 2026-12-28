@@ -1205,7 +1205,7 @@ func TestOfflineManifestDomain(t *testing.T) {
 			if err := f.WriteSignedOutput(t.Context(), tc.feed); err != nil {
 				t.Fatal(err)
 			}
-			if err := f.verifyArtifact(tc.domain, ""); err != nil {
+			if err := f.verifyArtifact(tc.domain, "", ""); err != nil {
 				t.Fatal(err)
 			}
 			if err := f.VerifySignedFeed(); err != nil {
@@ -1424,7 +1424,7 @@ func TestRejectIncompatibleFeedFlagsAndUnsupportedTarget(t *testing.T) {
 		{ErrInvalidStartup, TargetGoBGPFeed, "2", "json"},
 		{ErrInvalidStartup, TargetGoBGPFeed, "2", "ndjson"},
 		{ErrInvalidStartup, TargetGoBGPFeed, "1", "ndjson"},
-		{ErrUnsupportedTarget, TargetOcserv, "", ""},
+		{ErrUnsupportedTarget, "unknown", "", ""},
 	} {
 		f.Target, f.GoBGPSchemaVersion, f.GoBGPFormat = tc.target, tc.schema, tc.format
 		if err := ValidateStartup(f); !errors.Is(err, tc.want) {
@@ -1450,7 +1450,7 @@ func TestSingleSourceRejectsIncompatibleFlagsAndUnsupportedTarget(t *testing.T) 
 		t.Fatalf("schema v2 with v1 community and next hop: %v", err)
 	}
 	f.GoBGPSchemaVersion = ""
-	f.Target = TargetOcserv
+	f.Target = "unknown"
 	if err := ValidateStartup(f); !errors.Is(err, ErrUnsupportedTarget) {
 		t.Fatalf("unsupported live target: %v", err)
 	}

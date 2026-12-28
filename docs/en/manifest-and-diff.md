@@ -6,7 +6,7 @@ doc_type: "reference"
 template: "templates/reference.md"
 ---
 
-# Signed GoBGP manifests and CIDR set diffing
+# Signed GoBGP and ocserv manifests and CIDR set diffing
 
 This reference is for operators who import GoBGP feeds or compare prefix snapshots. It defines feed signing (`internal/manifest`) and exact CIDR set comparison (`internal/cover/diff.go`). Use it to authenticate a feed before injection and to block an anomalous prefix drop.
 
@@ -43,10 +43,10 @@ Verify each feed first. The comparison command does not authenticate manifests.
 
 | Flag | Input or output | Limit | Purpose |
 |---|---|---|---|
-| `--manifest-out` | Output file | — | Writes the signed manifest beside a `gobgp-feed` render |
+| `--manifest-out` | Output file | — | Writes the manifest for `gobgp-feed` or `ocserv` |
 | `--manifest-key-file` | Regular `0600` file | 64 hexadecimal characters and an optional LF | Supplies the master key |
 | `--verify-manifest` | Regular file | 4 KiB | Selects the manifest to verify |
-| `--verify-feed` | Regular file | 32 MiB | Selects the feed to authenticate |
+| `--verify-feed` | Regular file | GoBGP 32 MiB, ocserv 1 MiB | Selects the artifact to authenticate |
 | `--diff-prev`, `--diff-next` | CIDR or Schema v2 | 1 MiB per list, 32 MiB per feed | Select the previous and next snapshots |
 | `--max-drop-ratio` | Fraction `num/den` | At most `1/1` | Sets the largest allowed share of removed addresses |
 
@@ -172,7 +172,21 @@ sudo georoute \
   --manifest-key-file=/etc/georoute/manifest.key
 ```
 
-Verification accepts regular files up to 32 MiB for `--verify-feed` and 4 KiB for `--verify-manifest`. The command exits with code `0` only if the envelope and payload pass constant-time MAC verification. Any other result gives exit code `1`.
+A successful check returns `0`. Authentication failure returns `1`. Invalid startup options return `2`.
+
+## Verify an ocserv profile
+
+Select `--target=ocserv` to verify the exact bytes including the final LF in `georoute-ocserv-manifest-v1`. GeoRoute parses the authenticated profile. It checks each explicitly supplied country and group against line 1.
+
+```bash
+sudo georoute \
+  --target=ocserv \
+  --country=UZ \
+  --ocserv-group=uz-split \
+  --verify-manifest=/var/lib/georoute-deploy/uz-split.manifest \
+  --verify-feed=/var/lib/georoute-deploy/uz-split.conf \
+  --manifest-key-file=/etc/georoute/manifest.key
+```
 
 ## GoBGP Schema v2
 

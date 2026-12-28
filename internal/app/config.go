@@ -39,7 +39,7 @@ const (
 	TargetFile = "file"
 	// TargetGoBGPFeed renders a versioned GoBGP prefix feed.
 	TargetGoBGPFeed = "gobgp-feed"
-	// TargetOcserv selects offline verification of ocserv route lists.
+	// TargetOcserv renders or verifies ocserv split-tunnel profiles.
 	TargetOcserv = "ocserv"
 	// TargetIOSXE renders or applies Cisco IOS XE prefix-list/route-map configuration.
 	TargetIOSXE = "iosxe"
@@ -185,6 +185,12 @@ type Flags struct {
 	Target                  string
 	TargetMode              string
 	TargetOutput            string
+	OcservGroup             string
+	OcservFamily            string
+	OcservExcludeFile       string
+	OcservMgmtCIDRs         string
+	OcservMaxRoutes         string
+	OcservMaxNoRoutes       string
 	GoBGPSchemaVersion      string
 	GoBGPFormat             string
 	GoBGPCommunityASN       string
@@ -299,7 +305,7 @@ func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 	fs.DurationVar(&flags.RetryBaseDelay, "retry-base-delay", 0, "base delay before retry jitter (default 2s)")
 	fs.StringVar(&flags.FRRReloadScript, "frr-reload-script", "", "path to frr-reload.py")
 	fs.StringVar(&flags.NftBinary, "nft-binary", "", "path to nft binary (default /usr/sbin/nft)")
-	fs.StringVar(&flags.Target, "target", "", "prefix-loader target: frr|file|iosxe|gobgp-feed (default frr)")
+	fs.StringVar(&flags.Target, "target", "", "prefix-loader target: frr|file|iosxe|gobgp-feed|ocserv (default frr)")
 	flags.Breaker.register(fs)
 	RegisterFeedFlags(fs, flags)
 	fs.StringVar(&flags.TargetOutput, "target-output", "", "output path; '-' writes to stdout without --manifest-out")
@@ -382,9 +388,10 @@ func (f *Flags) validateBreaker() error {
 	return nil
 }
 
-// RegisterFeedFlags binds GoBGP feed and offline artifact flags onto fs.
+// RegisterFeedFlags binds GoBGP, ocserv and offline artifact flags onto fs.
 func RegisterFeedFlags(fs *flag.FlagSet, f *Flags) {
 	f.RegisterArtifacts(fs)
+	registerOcserv(fs, f)
 	var mode, alias string
 	bindMode := func(name, usage string, current, other *string) {
 		fs.Func(name, usage, func(value string) error {
@@ -569,6 +576,12 @@ func (f *Flags) applyTargetDefaults() {
 	}
 	if f.TargetOutput == "" {
 		f.TargetOutput = TargetOutputStdout
+	}
+	if f.Target == TargetOcserv && f.OcservFamily == "" {
+		f.OcservFamily = cover.FamilyAll
+	}
+	if f.Target == TargetOcserv && f.OcservMaxNoRoutes == "" {
+		f.OcservMaxNoRoutes = "64"
 	}
 	if f.GoBGPFamily == "" {
 		f.GoBGPFamily = gobgp.FamilyAll
@@ -829,7 +842,7 @@ func (f *Flags) validateCoverSelection() error {
 		return fmt.Errorf("%w: --gobgp-policy-filter requires multi-source or ipintel", ErrInvalidStartup)
 	}
 
-	return rejectMultiSourceGuards(f.Multi, nil)
+	return f.rejectMultiSourceGuards(nil)
 }
 
 func validateSourceFlags(f Flags, fs *flag.FlagSet) error {
@@ -839,7 +852,7 @@ func validateSourceFlags(f Flags, fs *flag.FlagSet) error {
 	if IsMultiSourceMode(f) {
 		return ValidateMultiSourceFlags(f)
 	}
-	if err := rejectMultiSourceGuards(f.Multi, fs); err != nil {
+	if err := f.rejectMultiSourceGuards(fs); err != nil {
 		return err
 	}
 	switch f.Source {
@@ -870,7 +883,8 @@ func validateSourceFlags(f Flags, fs *flag.FlagSet) error {
 	}
 }
 
-func rejectMultiSourceGuards(m MultiSourceFlags, fs *flag.FlagSet) error {
+func (f *Flags) rejectMultiSourceGuards(fs *flag.FlagSet) error {
+	m := f.Multi
 	explicit := make(map[string]bool)
 	if fs != nil {
 		fs.Visit(func(opt *flag.Flag) { explicit[opt.Name] = true })
@@ -889,6 +903,11 @@ func rejectMultiSourceGuards(m MultiSourceFlags, fs *flag.FlagSet) error {
 		{"exclude-documentation", m.ExcludeDocumentation},
 		{"strict-ipv6-global", m.StrictIPv6Global},
 	} {
+		if f.Target == TargetOcserv &&
+			(guard.name == "exclude-special-use" || guard.name == "exclude-documentation" ||
+				guard.name == "strict-ipv6-global") {
+			continue
+		}
 		if guard.set || explicit[guard.name] {
 			return fmt.Errorf("%w: --%s requires multi-source mode", ErrInvalidStartup, guard.name)
 		}
@@ -937,6 +956,8 @@ func validateEffectiveTargetFlags(f Flags) error {
 		}
 
 		return nil
+	case TargetOcserv:
+		return f.validateOcserv()
 	case TargetFile:
 		return validateFileTargetMode(f.TargetMode)
 	case TargetGoBGPFeed:

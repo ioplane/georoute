@@ -639,6 +639,8 @@ func renderTargetCandidate(f *Flags, covers *targetCovers) (string, error) {
 		covers.v6 = nil
 
 		return cover.RenderLines(covers.v4), nil
+	case TargetOcserv:
+		return renderOcserv(f, covers)
 	case TargetGoBGPFeed:
 		if f.GoBGPSchemaVersion == "2" {
 			return renderV2(f, covers)
@@ -666,7 +668,7 @@ func renderTargetCandidate(f *Flags, covers *targetCovers) (string, error) {
 }
 
 func targetSupportsIPv6(target string) bool {
-	return target == TargetFRR || target == TargetGoBGPFeed
+	return target == TargetFRR || target == TargetGoBGPFeed || target == TargetOcserv
 }
 
 func renderIOSXE(f *Flags, covers *targetCovers) (string, error) {

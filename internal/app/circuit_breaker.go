@@ -33,9 +33,12 @@ type breakerSlice struct {
 	prefixes []netip.Prefix
 }
 
-func (c targetCovers) breakerSlices(target string) []breakerSlice {
-	keys := []breakerSlice{{cover.FamilyIPv4, cover.BreakerPolicyAggregate, c.v4}}
-	if targetSupportsIPv6(target) {
+func (c targetCovers) breakerSlices(f *Flags) []breakerSlice {
+	var keys []breakerSlice
+	if f.Target != TargetOcserv || f.OcservFamily != cover.FamilyIPv6 {
+		keys = append(keys, breakerSlice{cover.FamilyIPv4, cover.BreakerPolicyAggregate, c.v4})
+	}
+	if targetSupportsIPv6(f.Target) && (f.Target != TargetOcserv || f.OcservFamily != cover.FamilyIPv4) {
 		keys = append(keys, breakerSlice{cover.FamilyIPv6, cover.BreakerPolicyAggregate, c.v6})
 	}
 	if c.policies == nil {
@@ -133,7 +136,7 @@ func evaluateCovers(
 	if err != nil {
 		return baselineBatch{}, err
 	}
-	batch.updates, err = batch.evaluateKeys(f.breakerThresholds(), covers.breakerSlices(f.Target), logger, m, churn)
+	batch.updates, err = batch.evaluateKeys(f.breakerThresholds(), covers.breakerSlices(f), logger, m, churn)
 	if churn != nil {
 		churn.log(logger)
 	}

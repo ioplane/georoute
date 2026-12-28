@@ -21,6 +21,7 @@ import (
 	"github.com/ioplane/georoute/internal/fsio"
 	"github.com/ioplane/georoute/internal/gobgp"
 	"github.com/ioplane/georoute/internal/manifest"
+	"github.com/ioplane/georoute/internal/ocserv"
 	"github.com/ioplane/georoute/internal/providers"
 	"github.com/ioplane/georoute/internal/ripe"
 )
@@ -38,7 +39,7 @@ var (
 
 // RegisterArtifacts binds offline manifest and CIDR-diff flags onto fs.
 func (f *ArtifactFlags) RegisterArtifacts(fs *flag.FlagSet) {
-	fs.StringVar(&f.ManifestOut, "manifest-out", "", "signed GoBGP manifest path")
+	fs.StringVar(&f.ManifestOut, "manifest-out", "", "signed manifest path")
 	fs.StringVar(&f.KeyFile, "manifest-key-file", "", "0600 hex key file")
 	fs.StringVar(&f.VerifyManifest, "verify-manifest", "", "manifest to verify")
 	fs.StringVar(&f.VerifyFeed, "verify-feed", "", "GoBGP feed or ocserv profile to authenticate")
@@ -58,6 +59,9 @@ func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, in
 		if err != nil {
 			return
 		}
+		if err = f.validateOcservOption(opt); err != nil {
+			return
+		}
 		if !f.Breaker.Enabled && strings.HasPrefix(opt.Name, "circuit-breaker-") {
 			err = fmt.Errorf("%w: --%s requires --circuit-breaker", ErrInvalidStartup, opt.Name)
 
@@ -66,10 +70,6 @@ func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, in
 		switch opt.Name {
 		case "country":
 			countrySet = true
-		case "gobgp-schema-version", "gobgp-format":
-			if f.Target == TargetOcserv {
-				err = fmt.Errorf("%w: --%s is incompatible with --target=ocserv", ErrInvalidStartup, opt.Name)
-			}
 		case "manifest-out", "manifest-key-file", "verify-manifest", "verify-feed",
 			"diff-prev", "diff-next", "max-drop-ratio", "gobgp-family":
 			if opt.Value.String() == "" {
@@ -94,7 +94,7 @@ func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, in
 }
 
 func (f *Flags) processCLIArtifacts(ctx context.Context, countrySet bool) (bool, error) {
-	if f.VerifyFeed == "" || f.GoBGPSchemaVersion != "2" {
+	if f.VerifyFeed == "" || (f.GoBGPSchemaVersion != "2" && f.Target != TargetOcserv) {
 		return f.ProcessArtifacts(ctx)
 	}
 	// The publisher's default country is not an offline verification constraint.
@@ -178,12 +178,15 @@ func (f *Flags) VerifySignedFeed() error {
 		return err
 	}
 
-	if config.GoBGPSchemaVersion == "2" && config.Country != "" {
+	if config.Target == TargetOcserv && config.OcservGroup != "" && !ocserv.ValidGroup(config.OcservGroup) {
+		return fmt.Errorf("%w: invalid ocserv group", ErrInvalidStartup)
+	}
+	if (config.GoBGPSchemaVersion == "2" || config.Target == TargetOcserv) && config.Country != "" {
 		if err = ValidateCountry(config.Country); err != nil {
 			return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
 		}
 	}
-	return f.verifyArtifact(domain, strings.ToUpper(config.Country))
+	return f.verifyArtifact(domain, strings.ToUpper(config.Country), config.OcservGroup)
 }
 
 func (f *Flags) validateManifestOutputFlags() (bool, error) {
@@ -197,7 +200,7 @@ func (f *Flags) validateManifestOutputFlags() (bool, error) {
 		return true, fmt.Errorf("%w: missing manifest operation", gobgp.ErrFeed)
 	}
 	if f.ManifestOut == TargetOutputStdout {
-		return true, fmt.Errorf("%w: expected a separate GoBGP manifest path", gobgp.ErrFeed)
+		return true, fmt.Errorf("%w: expected a separate manifest path", gobgp.ErrFeed)
 	}
 
 	return false, nil
@@ -247,6 +250,10 @@ func (f *Flags) artifactPaths(feed, signed *os.Root) ([]artifactPath, error) {
 		{nil, "extras-v4-file", f.ExtrasV4File},
 		{nil, "extras-v6-file", f.ExtrasV6File},
 		{nil, "gobgp-exclude-file", f.GoBGPExcludeFile},
+		{nil, "ocserv-exclude-file", f.OcservExcludeFile},
+	}
+	if filepath.IsAbs(f.OcservMgmtCIDRs) {
+		others = append(others, artifactFile{nil, "ocserv-mgmt-cidrs", f.OcservMgmtCIDRs})
 	}
 	seen, err := resolveArtifacts(make([]artifactPath, 0, len(outputs)+len(others)), outputs)
 	if err != nil {
@@ -726,7 +733,7 @@ func (f *ArtifactFlags) LoadKey() (*manifest.Key, error) {
 
 // VerifySignedFeed authenticates VerifyFeed against VerifyManifest using LoadKey.
 func (f *ArtifactFlags) VerifySignedFeed() error {
-	return f.verifyArtifact(manifest.DomainGoBGPV1, "")
+	return f.verifyArtifact(manifest.DomainGoBGPV1, "", "")
 }
 
 func maxArtifactBytes(domain manifest.Domain) int64 {
@@ -737,7 +744,7 @@ func maxArtifactBytes(domain manifest.Domain) int64 {
 	return ripe.MaxBodyBytes
 }
 
-func (f *ArtifactFlags) verifyArtifact(domain manifest.Domain, country string) error {
+func (f *ArtifactFlags) verifyArtifact(domain manifest.Domain, country, group string) error {
 	k, err := f.LoadKey()
 	if err != nil {
 		return err
@@ -757,6 +764,8 @@ func (f *ArtifactFlags) verifyArtifact(domain manifest.Domain, country string) e
 
 	var parsed *gobgp.FeedV2
 	switch domain {
+	case manifest.DomainOcservV1:
+		return verifyOcserv(feed, country, group)
 	case manifest.DomainGoBGPV2JSON:
 		parsed, err = gobgp.ParseFeedV2JSON(feed)
 	case manifest.DomainGoBGPV2NDJSON:
@@ -821,7 +830,7 @@ func (f *Flags) writeSignedOutput(ctx context.Context, candidate string, ops pai
 		return err
 	}
 	if f.ManifestOut == "" || f.ManifestOut == TargetOutputStdout {
-		return fmt.Errorf("%w: expected a separate GoBGP manifest path", ErrInvalidStartup)
+		return fmt.Errorf("%w: expected a separate manifest path", ErrInvalidStartup)
 	}
 	if int64(len(candidate)) > maxArtifactBytes(domain) {
 		return fmt.Errorf("%w: signed feed exceeds size limit", gobgp.ErrFeed)

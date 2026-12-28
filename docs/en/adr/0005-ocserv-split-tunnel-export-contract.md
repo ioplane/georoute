@@ -1,7 +1,7 @@
 ---
 owner: "@dantte-lp"
 last_reviewed: "2026-12-28"
-status: "proposed"
+status: "accepted"
 date: "2026-12-28"
 doc_type: "adr"
 template: "../templates/adr.md"
@@ -9,9 +9,9 @@ template: "../templates/adr.md"
 
 # ADR-0005: Export ocserv split-tunnel routes as a signed render-only profile
 
-This record is for maintainers and contributors who add the `ocserv` target or deploy its output. It records the decision to export country routes as a signed profile for OpenConnect server (`ocserv`). After reading it, you can implement `internal/ocserv` and check each invariant.
+This record explains how GeoRoute exports country routes for an OpenConnect server (`ocserv`) access group. It defines the invariants that maintainers must preserve.
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-28
 
 The [ocserv split-tunnel specification](../specs/ocserv-split-tunnel.md) defines every directive, flag and limit. This record gives the reasons.
@@ -40,8 +40,8 @@ stateDiagram-v2
 - `ocserv` reads the group file at each new client login. A changed file needs no daemon restart.
 - The Cisco Secure Client 5.1 admin guide documents 200 entries per IP protocol as a client UI route-display limit (recommending OS tools to inspect larger tables). Actual route ceilings depend on the client version, operating system, and tunnel mode, so operators must validate them on their fleet.
 - `ocserv` 0.10.6 and later has no fixed `MAX_CONFIG_ENTRIES` limit. The server therefore does not enforce a client route budget on its own.
-- [artifacts.go](../../../internal/app/artifacts.go) permits a signed manifest only for `gobgp-feed` at lines 121-134.
-- [breaker.go](../../../internal/cover/breaker.go) reserves the target name `ocserv`, but no target adapter exists.
+- [internal/app](../../../internal/app/ocserv.go) selects special-use blocks and passes the published routes to the circuit breaker.
+- [internal/ocserv](../../../internal/ocserv/ocserv.go) builds and parses the profile.
 
 ## Decision
 
@@ -137,13 +137,13 @@ The manifest keeps the fields `sha256`, `salt` and `hmacSha256`. HKDF is the HMA
 | GoBGP Schema v2 JSON | RFC 8785 form of the object | `georoute-gobgp-manifest-v2-json` |
 | GoBGP Schema v2 NDJSON | RFC 8785 form of each record with LF | `georoute-gobgp-manifest-v2-ndjson` |
 
-- Issue #26 must extend `validateManifestOutputFlags` to accept the `ocserv` target.
-- `Sign` and `Verify` in [manifest.go](../../../internal/manifest/manifest.go) canonicalize JSON. Issue #26 must add a path that signs raw bytes.
+- [internal/app](../../../internal/app/artifacts.go) selects the signature domain from the target.
+- [internal/manifest](../../../internal/manifest/manifest.go) signs the exact profile bytes with `DomainOcservV1`.
 - The verifier takes `--target=ocserv` from trusted configuration. It never detects the target from the file content.
 - The verifier compares the HMAC in constant time and reads the manifest twice.
 - Before installation, the deployment pipeline must parse line 1 and confirm that `target`, `schema`, `country`, `group` and `expansion` match its trusted configuration. This check prevents installing a valid profile of another group when groups share a key.
 
-`commitPair` in [artifacts.go](../../../internal/app/artifacts.go), lines 896-937, publishes the pair with two separate atomic `rename` calls:
+`commitPair` in [artifacts.go](../../../internal/app/artifacts.go) publishes the pair with two separate atomic `rename` calls:
 
 1. The publisher keeps hard-link snapshots of the previous files.
 2. The first `rename` replaces the profile.
@@ -242,8 +242,8 @@ sat
 
 - The queries I1-I4 negate an invariant. The result `unsat` means that no counterexample exists.
 - The query I5 asks for a valid published route. The result `sat` means that the rules do not reject every profile.
-- The model covers the decision rules and not the Go code. The implementation needs its own boundary oracle and tests.
-- This record stays `proposed` until issue #26 delivers `internal/ocserv` and its known-answer test (KAT) vectors.
+- The model covers the decision rules. `cover.SubtractAndVerifyFamily` checks the implementation at prefix boundaries.
+- [TestGolden](../../../internal/ocserv/ocserv_test.go) checks the 632-byte example and its SHA-256 digest.
 
 ## Consequences
 
@@ -253,8 +253,8 @@ sat
 - **Harder:** the operator must maintain the exclusion file and select a route budget.
 - **Harder:** a combined group file differs from the signed bytes. The pipeline must verify the profile before it combines the files.
 - **Maintenance:** maintainers support a fourth signature domain with its own KAT vectors and cross-domain rejection tests.
-- **Maintenance:** issue #26 must add `internal/ocserv` to the import rules in [architecture.go](../../../internal/repoquality/architecture.go).
-- **Maintenance:** the [circuit breaker contract](../circuit-breaker.md) sets the `ocserv` commit point after acceptance by the service. GeoRoute does not observe the service, so issue #26 must change it to successful publication.
+- **Maintenance:** [architecture.go](../../../internal/repoquality/architecture.go) restricts imports in `internal/ocserv` to `cover`, `extras` and `fsio`.
+- **Maintenance:** the [circuit breaker](../circuit-breaker.md) commits the baseline after successful publication.
 
 ## Alternatives
 
@@ -269,10 +269,11 @@ sat
 
 ## Evidence
 
+- [internal/ocserv](../../../internal/ocserv/ocserv.go) checks the route sets, budgets and profile encoding.
 - [artifacts.go](../../../internal/app/artifacts.go) implements the manifest flag check, the pair publication and the rollback.
-- [manifest.go](../../../internal/manifest/manifest.go) implements HKDF, HMAC and the double read at lines 141-162.
-- [merge.go](../../../internal/provenance/merge.go) defines the special-use prefixes at lines 677-721.
+- [manifest.go](../../../internal/manifest/manifest.go) implements HKDF, HMAC and the double read.
+- [merge.go](../../../internal/provenance/merge.go) defines the special-use prefixes.
 - [extras.go](../../../internal/extras/extras.go) defines `LoadNonEmptyCanonicalCIDRs`, which rejects an empty file.
-- [architecture.go](../../../internal/repoquality/architecture.go) defines the permitted imports at lines 45-87.
+- [architecture.go](../../../internal/repoquality/architecture.go) defines the permitted imports.
 - [Invariant model](#invariant-model) contains the solver input and output verified with Z3 5.5.0 (64-bit).
-- Official `ocserv` manual and changelog document `config-per-group` flat options, global route replacement and `append-routes`; Cisco Secure Client 5.1 admin guide documents the 200-route-per-IP-protocol UI display limit. Issue #26 must test deployed versions end to end.
+- Official `ocserv` manual and changelog document `config-per-group` flat options, global route replacement and `append-routes`; Cisco Secure Client 5.1 admin guide documents the 200-route-per-IP-protocol UI display limit. Test the deployed versions before rollout.
