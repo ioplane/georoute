@@ -221,6 +221,10 @@ func inspectGoFileImports(
 	}
 
 	isTestFile := strings.HasSuffix(rel, "_test.go")
+	// Server integration tests exercise the operator client over real transports.
+	if isTestFile && pkgDir == pkgControlPlane {
+		allowed = slices.Concat(allowed, []string{pkgControlPlaneClient})
+	}
 	for _, spec := range parsed.Imports {
 		diags = append(diags, checkSingleImport(fset, rel, pkgDir, spec, allowed, isTestFile, graph)...)
 	}

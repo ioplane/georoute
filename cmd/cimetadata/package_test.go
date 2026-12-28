@@ -111,11 +111,11 @@ func TestBuildFreeBSDPackage(t *testing.T) {
 		if !bytes.Equal(raw, build()) {
 			t.Fatal("package bytes changed")
 		}
-		verifyFreeBSDPackage(t, raw, payload, tc.abi, tc.legacy, strings.TrimPrefix(tc.version, "v"))
+		verifyFreeBSDPackage(t, raw, payload, "georoute", tc.abi, tc.legacy, strings.TrimPrefix(tc.version, "v"))
 	}
 }
 
-func verifyFreeBSDPackage(t *testing.T, raw []byte, payload map[string]string, abi, legacy, version string) {
+func verifyFreeBSDPackage(t *testing.T, raw []byte, payload map[string]string, pkg, abi, legacy, version string) {
 	t.Helper()
 	gz, err := gzip.NewReader(bytes.NewReader(raw))
 	if err != nil {
@@ -144,7 +144,7 @@ func verifyFreeBSDPackage(t *testing.T, raw []byte, payload map[string]string, a
 			t.Fatal(nextErr)
 		}
 		mode := int64(0o644)
-		if name == "/usr/local/bin/georoute" {
+		if name == "/usr/local/bin/"+pkg {
 			mode = 0o755
 		}
 		if h.Name != name || h.Typeflag != tar.TypeReg || h.Mode != mode || h.ModTime.Unix() != 1700000000 ||
@@ -172,13 +172,16 @@ func verifyFreeBSDPackage(t *testing.T, raw []byte, payload map[string]string, a
 	}
 	compact, full := manifests[0], manifests[1]
 	expected := map[string]any{
-		"name": "georoute", "origin": "net/georoute", "version": version, "abi": abi, "arch": legacy,
+		"name": pkg, "origin": "net/" + pkg, "version": version, "abi": abi, "arch": legacy,
 		"prefix": "/usr/local", "flatsize": float64(size), "licenselogic": "single", "licenses": []any{"MIT"},
 		"categories": []any{"net"}, "maintainer": "Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com>",
 		"www": "https://github.com/ioplane/georoute", "comment": compact["comment"], "desc": compact["desc"],
 	}
 	comment, _ := compact["comment"].(string)
 	desc, _ := compact["desc"].(string)
+	if pkg == "grctl" && (comment != "Operator CLI for the GeoRoute control plane" || desc != "Control and inspect GeoRoute daemons over gRPC, UDS and HTTPS.") {
+		t.Fatal(compact)
+	}
 	if comment == "" || desc == "" || !reflect.DeepEqual(compact, expected) {
 		t.Fatalf("invalid compact manifest: %v", compact)
 	}
@@ -322,5 +325,35 @@ func TestPackageRejectsRepoSymlink(t *testing.T) {
 	}, "", "")
 	if !errors.Is(err, errPackageInput) || string(packageBytes(t, "out")) != "out" {
 		t.Fatalf("expected repo symlink rejection and unchanged output, got %v", err)
+	}
+}
+
+func TestGrctlPackage(t *testing.T) {
+	t.Chdir(t.TempDir())
+	packageFixture(t, "docs/man/grctl.1", []byte(".TH GRCTL 1\n"))
+	if err := buildPackage([]string{"build-manpage", "-src", "docs/man/grctl.1", "-out", "man.gz"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(packageBytes(t, "man.gz")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gz.Name != "grctl.1" || gz.Close() != nil {
+		t.Fatal(gz.Name)
+	}
+	payload := map[string]string{"/usr/local/bin/grctl": "binary", "/usr/local/share/man/man1/grctl.1.gz": "man.gz", "/usr/local/share/doc/grctl/CHANGELOG.md": "CHANGELOG.md", "/usr/local/share/doc/grctl/README.md": "README.md", "/usr/local/share/doc/grctl/LICENSE": "LICENSE"}
+	for _, path := range payload {
+		if path != "man.gz" {
+			packageFixture(t, path, []byte(path))
+		}
+	}
+	args := []string{"build-freebsd-pkg", "-version", "2.2.1", "-arch", "amd64", "-binary", "binary", "-man", "man.gz", "-out", "test.pkg", "-package", "grctl"}
+	if err = buildPackage(args, "1700000000"); err != nil {
+		t.Fatal(err)
+	}
+	verifyFreeBSDPackage(t, packageBytes(t, "test.pkg"), payload, "grctl", "FreeBSD:*:amd64", "freebsd:*:x86:64", "2.2.1")
+	args[len(args)-1] = "other"
+	if buildPackage(args, "") == nil {
+		t.Fatal("unknown package")
 	}
 }

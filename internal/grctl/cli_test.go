@@ -116,7 +116,17 @@ func TestContexts(t *testing.T) {
 	if !strings.Contains(msg, `"code":4`) {
 		t.Fatal(msg)
 	}
-	invoke(t, 0, "context", "set", "other", "--country=UZ")
+	invoke(t, 0, "context", "set", "other", "--country=UZ", "--principal=bob")
+	t.Setenv("GRCTL_CONTEXT", "other")
+	selected, stderr := invoke(t, 0, "auth", "status", "-ojson")
+	if stderr != "" || !strings.Contains(selected, `"principal":"bob"`) {
+		t.Fatal(selected, stderr)
+	}
+	selected, stderr = invoke(t, 0, "auth", "status", "--context=lab", "-ojson")
+	if stderr != "" || !strings.Contains(selected, `"principal":"alice"`) {
+		t.Fatal(selected, stderr)
+	}
+	t.Setenv("GRCTL_CONTEXT", "")
 	invoke(t, 0, "context", "delete", "other")
 	invoke(t, 4, "context", "show", "other")
 	invoke(t, 2, "context", "use", "BAD")

@@ -27,6 +27,7 @@ import (
 	"golang.org/x/crypto/ssh"
 
 	"github.com/ioplane/georoute/internal/controlplane/auth"
+	"github.com/ioplane/georoute/internal/controlplane/client"
 )
 
 const (
@@ -136,6 +137,7 @@ func (a signer) sign(t *testing.T, r *http.Request, body, idem string) {
 }
 
 type fixture struct {
+	ca       []byte
 	client   *http.Client
 	store    *auth.Store
 	ops      *testOps
@@ -219,6 +221,7 @@ func (f *fixture) start(t *testing.T, mutual bool) {
 	check(t, srv.PreBind(t.Context()))
 	done := make(chan error, 1)
 	go func() { done <- srv.Start() }()
+	f.ca = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
 	f.url = "https://" + srv.Addr()
 	f.client = &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}, Timeout: readTimeout}
 	t.Cleanup(func() {
@@ -358,6 +361,77 @@ func TestKeyLifecycle(t *testing.T) {
 	}
 	check(t, json.Unmarshal(first, &k))
 	f.call(t, b, keysPath+"/"+k.KeyID+"/revoke", reasonBody, http.StatusOK)
+}
+
+func adminClient(t *testing.T, addr string, ca []byte, a signer) *client.Client {
+	t.Helper()
+	pub, err := ssh.NewPublicKey(a.priv.Public())
+	check(t, err)
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(a.priv, "", []byte("test"))
+	check(t, err)
+	id := client.Identity{
+		Audience: audience, Principal: a.key.Principal, KeyID: a.key.KeyID, Fingerprint: ssh.FingerprintSHA256(pub),
+		ReadIdentity: func() ([]byte, error) { return pem.EncodeToMemory(block), nil },
+		Prompt:       func(context.Context) ([]byte, error) { return []byte("test"), nil },
+	}
+	c, err := client.New(t.Context(), addr, "", id, ca, nil, nil)
+	check(t, err)
+	t.Cleanup(func() { check(t, c.Close()) })
+	return c
+}
+
+func TestClientKeyLifecycle(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+	for _, transport := range []string{"https", "unix"} {
+		t.Run(transport, func(t *testing.T) {
+			f := setup(t, false)
+			addr, ca := f.url, f.ca
+			if transport == "unix" {
+				addr, ca = f.rpc(t, true, false).conn.Target(), nil
+			}
+			a, b := adminClient(t, addr, ca, f.admins[0]), adminClient(t, addr, ca, f.admins[1])
+			ctx := t.Context()
+			req := client.KeyRequest{Subject: "reader", Role: "viewer", PublicKey: identity(t, "reader", auth.RoleViewer).key.PublicKey, Reason: "rotate"}
+			pendingKey, err := a.KeysRequestAdd(ctx, req, uuid.NewString())
+			check(t, err)
+			request, ok := pendingKey["request_id"].(string)
+			if !ok || pendingKey["state"] != "pending" || pendingKey["expires_at"] == nil {
+				t.Fatal(pendingKey)
+			}
+			active, err := b.KeysApproveAdd(ctx, request, "approve", uuid.NewString())
+			check(t, err)
+			id, ok := active["key_id"].(string)
+			if !ok {
+				t.Fatal(active)
+			}
+			verify := func(key client.Result, state string) {
+				t.Helper()
+				if _, exists := key["expires_at"]; exists || key["state"] != state || key["key_id"] != id {
+					t.Fatal(key)
+				}
+				page, listErr := a.KeysList(ctx, client.KeysQuery{})
+				check(t, listErr)
+				items, ok := page["items"].([]any)
+				if !ok {
+					t.Fatal(page)
+				}
+				for _, v := range items {
+					item, ok := v.(map[string]any)
+					if ok && item["key_id"] == id {
+						if _, exists := item["expires_at"]; exists || item["state"] != state {
+							t.Fatal(item)
+						}
+						return
+					}
+				}
+				t.Fatal("missing key", id)
+			}
+			verify(active, "active")
+			revoked, err := a.KeysRevoke(ctx, id, "revoke", uuid.NewString())
+			check(t, err)
+			verify(revoked, "revoked")
+		})
+	}
 }
 
 func TestOverrideLifecycle(t *testing.T) {

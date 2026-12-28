@@ -34,7 +34,7 @@ var (
 )
 
 type packageOptions struct {
-	version, arch, binary, man, root, out string
+	name, version, arch, binary, man, root, out string
 }
 
 func buildPackage(args []string, epoch string) error {
@@ -45,6 +45,7 @@ func buildPackage(args []string, epoch string) error {
 		fs.StringVar(&opts.man, "src", "docs/man/georoute.1", "roff source")
 		fs.StringVar(&opts.out, "out", "dist/man/georoute.1.gz", "compressed manual")
 	} else {
+		fs.StringVar(&opts.name, "package", appName, "georoute or grctl")
 		fs.StringVar(&opts.version, "version", "", "release version")
 		fs.StringVar(&opts.arch, "arch", "", "amd64 or arm64")
 		fs.StringVar(&opts.binary, "binary", "", "FreeBSD executable")
@@ -55,7 +56,7 @@ func buildPackage(args []string, epoch string) error {
 	if err := fs.Parse(args[1:]); err != nil {
 		return fmt.Errorf("parse %s: %w", args[0], err)
 	}
-	if fs.NArg() != 0 || (!manual && opts.root == "") {
+	if fs.NArg() != 0 || (!manual && (opts.root == "" || opts.name != appName && opts.name != "grctl")) {
 		return errUsage
 	}
 	if err := checkPackagePath(opts.out); err != nil {
@@ -84,7 +85,7 @@ func (opts packageOptions) compress(manual bool, stamp time.Time) error {
 	gz.ModTime = stamp
 	var err error
 	if manual {
-		gz.Name = "georoute.1"
+		gz.Name = filepath.Base(opts.man)
 		var src []byte
 		src, err = opts.read(nil, opts.man, maxManualBytes)
 		if err == nil {
@@ -293,13 +294,19 @@ func (opts packageOptions) manifest() (map[string]any, error) {
 	default:
 		return nil, fmt.Errorf("%w: unsupported architecture %q", errPackageInput, opts.arch)
 	}
+	comment := "Country prefix feed aggregator and routing controller"
+	desc := "Aggregate country prefixes for FRRouting, GoBGP, Cisco IOS XE and CIDR files."
+	if opts.name == "grctl" {
+		comment = "Operator CLI for the GeoRoute control plane"
+		desc = "Control and inspect GeoRoute daemons over gRPC, UDS and HTTPS."
+	}
 	return map[string]any{
-		"name": appName, "origin": "net/georoute", "version": version,
-		"comment":    "Country prefix feed aggregator and routing controller",
+		"name": opts.name, "origin": "net/" + opts.name, "version": version,
+		"comment":    comment,
 		"maintainer": "Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com>",
 		"www":        "https://github.com/ioplane/georoute", "abi": abi, "arch": arch,
 		"prefix": "/usr/local", "licenselogic": "single", "licenses": []string{"MIT"},
-		"desc":       "Aggregate country prefixes for FRRouting, GoBGP, Cisco IOS XE and CIDR files.",
+		"desc":       desc,
 		"categories": []string{"net"},
 	}, nil
 }
@@ -326,13 +333,13 @@ func (opts packageOptions) writeFreeBSD(w io.Writer, stamp time.Time) error {
 }
 
 func (opts packageOptions) writePayload(w io.Writer, stamp time.Time, repo *os.Root, manifest map[string]any) error {
-	const docs = "/usr/local/share/doc/georoute/"
+	docs := "/usr/local/share/doc/" + opts.name + "/"
 	sources := []struct {
 		root        *os.Root
 		name, path  string
 		mode, limit int64
 	}{
-		{nil, "/usr/local/bin/georoute", opts.binary, 0o755, maxBinaryBytes},
+		{nil, "/usr/local/bin/" + opts.name, opts.binary, 0o755, maxBinaryBytes},
 		{
 			repo, "/usr/local/etc/georoute/georoute.env.example", "deploy/systemd/georoute.env.example",
 			packageFileMode, maxDocumentBytes,
@@ -341,12 +348,15 @@ func (opts packageOptions) writePayload(w io.Writer, stamp time.Time, repo *os.R
 		{repo, docs + "LICENSE", "LICENSE", packageFileMode, maxDocumentBytes},
 		{repo, docs + "README.md", "README.md", packageFileMode, maxDocumentBytes},
 		{repo, docs + "frr-snippet.conf", "deploy/examples/frr-snippet.conf", packageFileMode, maxDocumentBytes},
-		{nil, "/usr/local/share/man/man1/georoute.1.gz", opts.man, packageFileMode, maxDocumentBytes},
+		{nil, "/usr/local/share/man/man1/" + opts.name + ".1.gz", opts.man, packageFileMode, maxDocumentBytes},
 	}
 	files := make(map[string]string, len(sources))
 	var size int64
 	payload := make([]packageEntry, 0, len(sources))
 	for _, src := range sources {
+		if src.root != nil && opts.name == "grctl" && strings.HasPrefix(src.path, "deploy/") {
+			continue
+		}
 		data, readErr := opts.read(src.root, src.path, src.limit)
 		if readErr != nil {
 			return readErr

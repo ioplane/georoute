@@ -60,7 +60,7 @@ type principalResponse struct {
 func (p principalResponse) valid() bool {
 	return responseName.MatchString(p.Principal) && responseName.MatchString(p.KeyID) &&
 		responseAudience.MatchString(p.Audience) && (p.Scheme == signatureScheme || p.Scheme == macScheme) &&
-		len(p.Roles) == 1 && slices.Contains([]string{"viewer", "operator", "approver", "auditor", "key-admin"}, p.Roles[0])
+		len(p.Roles) == 1 && slices.Contains([]string{"viewer", "operator", approverRole, "auditor", adminRole}, p.Roles[0])
 }
 
 type runResponse struct {
@@ -87,7 +87,7 @@ func (r runResponse) validFailureReason() bool {
 		return true
 	}
 	var reason string
-	return (r.State == "failed" || r.State == "blocked") && r.FailureReason.Kind() == '"' &&
+	return (r.State == failedState || r.State == "blocked") && r.FailureReason.Kind() == '"' &&
 		json.Unmarshal(r.FailureReason, &reason) == nil && reason != "" && pb.ErrorReason_value["ERROR_REASON_"+reason] != 0
 }
 
@@ -143,19 +143,19 @@ func (p prefixPage) valid() bool {
 }
 
 type decisionResponse struct {
-	Allowed    *bool     `json:"allowed"`
-	Overridden *bool     `json:"overridden"`
-	Drop       *string   `json:"drop_ratio"`
-	Churn      *string   `json:"churn_ratio"`
-	Reason     string    `json:"reason"`
-	Candidate  string    `json:"candidate_sha256"`
-	Decided    timestamp `json:"decided_at"`
+	Allowed    *bool          `json:"allowed"`
+	Overridden *bool          `json:"overridden"`
+	Drop       optionalString `json:"drop_ratio"`
+	Churn      optionalString `json:"churn_ratio"`
+	Reason     string         `json:"reason"`
+	Candidate  string         `json:"candidate_sha256"`
+	Decided    timestamp      `json:"decided_at"`
 }
 
 func (d decisionResponse) valid() bool {
 	return d.Allowed != nil && d.Overridden != nil && d.Decided != "" && digestPattern.MatchString(d.Candidate) &&
 		d.Reason == strings.ToLower(d.Reason) && pb.BreakerReason_value["BREAKER_REASON_"+strings.ToUpper(d.Reason)] != 0 &&
-		(d.Drop == nil || validRatio(*d.Drop)) && (d.Churn == nil || validRatio(*d.Churn))
+		(d.Drop == "" || validRatio(string(d.Drop))) && (d.Churn == "" || validRatio(string(d.Churn)))
 }
 
 func validRatio(v string) bool {
@@ -164,33 +164,27 @@ func validRatio(v string) bool {
 }
 
 type baselineResponse struct {
-	Decision *decisionResponse `json:"last_decision"`
-	Count    *string           `json:"addr_count"`
-	Digest   *string           `json:"cover_sha256"`
-	Recorded timestamp         `json:"recorded_at"`
-	Key      struct {
-		Country  string `json:"country"`
-		Target   string `json:"target"`
-		Instance string `json:"instance"`
-		Family   string `json:"family"`
-		Policy   string `json:"policy"`
-	} `json:"key"`
+	Decision   *decisionResponse `json:"last_decision"`
+	Count      optionalString    `json:"addr_count"`
+	Digest     optionalString    `json:"cover_sha256"`
+	Recorded   timestamp         `json:"recorded_at"`
+	Key        breakerKey        `json:"key"`
 	Thresholds struct {
-		Age   *uint32 `json:"max_baseline_age_seconds"`
-		Churn *string `json:"max_churn_ratio"`
-		Drop  string  `json:"max_drop_ratio"`
+		Age   *uint32        `json:"max_baseline_age_seconds"`
+		Churn optionalString `json:"max_churn_ratio"`
+		Drop  string         `json:"max_drop_ratio"`
 	} `json:"thresholds"`
 }
 
 func (b baselineResponse) valid() bool {
-	if b.Decision != nil && !b.Decision.valid() || b.Count != nil && !countPattern.MatchString(*b.Count) ||
-		b.Digest != nil && !digestPattern.MatchString(*b.Digest) {
+	if b.Decision != nil && !b.Decision.valid() || b.Count != "" && !countPattern.MatchString(string(b.Count)) ||
+		b.Digest != "" && !digestPattern.MatchString(string(b.Digest)) {
 		return false
 	}
 	k, t := b.Key, b.Thresholds
 	return ValidCountry(k.Country) && target(k.Target) != 0 && instance.MatchString(k.Instance) &&
 		family(k.Family) != 0 && policy(k.Policy) != 0 && t.Age != nil && validRatio(t.Drop) &&
-		(t.Churn == nil || validRatio(*t.Churn))
+		(t.Churn == "" || validRatio(string(t.Churn)))
 }
 
 type (
@@ -219,7 +213,10 @@ func (l responseList[T]) valid() bool {
 
 func validResponse(out proto.Message, b []byte) bool {
 	const maxCountries = 676
-	var schema responseSchema
+	schema := adminSchema(out)
+	if schema != nil {
+		return json.Unmarshal(b, schema, json.RejectUnknownMembers(true)) == nil && schema.valid()
+	}
 	switch out.(type) {
 	case *pb.GetHealthResponse:
 		schema = &healthResponse{}
@@ -243,4 +240,220 @@ func validResponse(out proto.Message, b []byte) bool {
 		return false
 	}
 	return json.Unmarshal(b, schema) == nil && schema.valid()
+}
+
+func adminSchema(out proto.Message) responseSchema {
+	switch out.(type) {
+	case *pb.ListKeysResponse:
+		return &keyPage{}
+	case *pb.ListAuditRecordsResponse:
+		return &auditPage{}
+	case *pb.RequestKeyResponse, *pb.ApproveKeyResponse, *pb.RevokeKeyResponse:
+		return &keyResponse{}
+	case *pb.RequestBreakerOverrideResponse, *pb.ApproveBreakerOverrideResponse:
+		return &breakerOverrideResponse{}
+	default:
+		return nil
+	}
+}
+
+type breakerKey struct {
+	Country  string `json:"country"`
+	Target   string `json:"target"`
+	Instance string `json:"instance"`
+	Family   string `json:"family"`
+	Policy   string `json:"policy"`
+}
+
+// Omission leaves the zero value. Supplied strings must be nonempty.
+type optionalString string
+
+func (s *optionalString) UnmarshalJSON(data []byte) error {
+	var value string
+	if json.Unmarshal(data, &value) != nil || value == "" {
+		return ErrResponse
+	}
+	*s = optionalString(value)
+	return nil
+}
+
+type breakerOverrideResponse struct {
+	ID        string         `json:"request_id"`
+	Key       breakerKey     `json:"key"`
+	Digest    string         `json:"candidate_sha256"`
+	State     string         `json:"state"`
+	Requester string         `json:"requested_by"`
+	Reason    string         `json:"request_reason"`
+	Requested timestamp      `json:"requested_at"`
+	Expires   timestamp      `json:"expires_at"`
+	Decider   optionalString `json:"decided_by"`
+	Decision  optionalString `json:"decision_reason"`
+	Decided   timestamp      `json:"decided_at"`
+}
+
+func (r breakerOverrideResponse) valid() bool {
+	return validUUID(r.ID) && digestPattern.MatchString(r.Digest) && r.Key.valid() &&
+		slices.Contains([]string{"pending", "approved", "rejected", "consumed", "expired"}, r.State) &&
+		responseName.MatchString(r.Requester) &&
+		validReason(r.Reason) &&
+		r.Requested != "" &&
+		r.Expires != "" &&
+		(r.Decider == "" ||
+			responseName.MatchString(string(r.Decider))) &&
+		(r.Decision == "" ||
+			validReason(string(r.Decision)))
+}
+
+func (k breakerKey) valid() bool {
+	return ValidCountry(k.Country) && target(k.Target) != 0 && instance.MatchString(k.Instance) &&
+		family(k.Family) != 0 && policy(k.Policy) != 0
+}
+
+type keyResponse struct {
+	ID        optionalString `json:"key_id"`
+	Request   optionalString `json:"request_id"`
+	Principal string         `json:"principal"`
+	Role      string         `json:"role"`
+	Scheme    string         `json:"auth_scheme"`
+	Public    optionalString `json:"public_key"`
+	State     string         `json:"state"`
+	Requester optionalString `json:"requested_by"`
+	Approver  optionalString `json:"approved_by"`
+	Created   timestamp      `json:"created_at"`
+	Expires   timestamp      `json:"expires_at"`
+	Revoked   timestamp      `json:"revoked_at"`
+}
+
+func (k keyResponse) valid() bool {
+	if !responseName.MatchString(k.Principal) ||
+		k.Principal == localAdmin ||
+		role(k.Role) == 0 ||
+		k.Created == "" ||
+		k.Request != "" &&
+			!validUUID(string(k.Request)) {
+		return false
+	}
+	for _, s := range []optionalString{k.ID, k.Requester, k.Approver} {
+		if s != "" && !responseName.MatchString(string(s)) {
+			return false
+		}
+	}
+	return k.validScheme() && k.validState()
+}
+
+func (k keyResponse) validScheme() bool {
+	switch k.Scheme {
+	case signatureScheme:
+		if k.Public != "" && !ValidPublicKey(string(k.Public)) {
+			return false
+		}
+	case macScheme:
+		if k.Public != "" || k.Role == approverRole || k.Role == adminRole {
+			return false
+		}
+	default:
+		return false
+	}
+	return true
+}
+
+func (k keyResponse) validState() bool {
+	switch k.State {
+	case "pending", "expired":
+		return k.Request != "" && k.Expires != "" && k.Revoked == ""
+	case "active", "revoked":
+		return k.ID != "" && k.Expires == "" && (k.Revoked == "" || k.State == "revoked")
+	default:
+		return false
+	}
+}
+
+type auditRecordResponse struct {
+	ID        string         `json:"record_id"`
+	Recorded  timestamp      `json:"recorded_at"`
+	Actor     string         `json:"actor"`
+	Key       *string        `json:"key_id"`
+	Action    optionalString `json:"action"`
+	Operation string         `json:"operation"`
+	Outcome   string         `json:"outcome"`
+	Reason    optionalString `json:"reason"`
+	Request   string         `json:"request_id"`
+	Protocol  string         `json:"wire_protocol"`
+	Resource  optionalString `json:"resource"`
+	Error     jsontext.Value `json:"error_reason"`
+}
+
+var remoteOperation = regexp.MustCompile(`^georoute\.v1\.ControlPlaneService\.[A-Za-z]+$`)
+
+func (a auditRecordResponse) valid() bool {
+	if !validUUID(a.ID) ||
+		!validUUID(a.Request) ||
+		a.Recorded == "" ||
+		!responseName.MatchString(a.Actor) ||
+		a.Key == nil ||
+		a.Action != "" &&
+			!validAction(string(a.Action)) ||
+		a.Reason != "" &&
+			!validReason(string(a.Reason)) ||
+		a.Resource != "" &&
+			!validReason(string(a.Resource)) {
+		return false
+	}
+	return a.validError() && a.validOrigin()
+}
+
+func (a auditRecordResponse) validError() bool {
+	if len(a.Error) > 0 {
+		var reason string
+		if a.Outcome != failedState &&
+			a.Outcome != "denied" ||
+			a.Error.Kind() != '"' || json.Unmarshal(a.Error, &reason) != nil ||
+			pb.ErrorReason_value["ERROR_REASON_"+reason] == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (a auditRecordResponse) validOrigin() bool {
+	if a.Protocol == "local" {
+		return a.Actor == localAdmin &&
+			*a.Key == "" &&
+			a.Action != "" &&
+			string(a.Action) == a.Operation &&
+			strings.HasPrefix(a.Operation, "bootstrap.") &&
+			(a.Outcome == "allowed" ||
+				a.Outcome == "denied")
+	}
+	return a.validRemote()
+}
+
+func (a auditRecordResponse) validRemote() bool {
+	return (a.Protocol == "grpc-protobuf" ||
+		a.Protocol == "http-json") &&
+		a.Actor != localAdmin &&
+		responseName.MatchString(*a.Key) &&
+		(a.Action == "" ||
+			!strings.HasPrefix(string(a.Action), "bootstrap.")) &&
+		len(a.Operation) <= 128 &&
+		remoteOperation.MatchString(a.Operation) &&
+		slices.Contains([]string{"started", "succeeded", failedState, "denied"}, a.Outcome)
+}
+
+type keyPage struct {
+	Cursor *string       `json:"next_cursor"`
+	Items  []keyResponse `json:"items"`
+}
+
+func (p keyPage) valid() bool {
+	return p.Cursor != nil && cursorPattern.MatchString(*p.Cursor) && validItems(p.Items, maxKeys)
+}
+
+type auditPage struct {
+	Cursor *string               `json:"next_cursor"`
+	Items  []auditRecordResponse `json:"items"`
+}
+
+func (p auditPage) valid() bool {
+	return p.Cursor != nil && cursorPattern.MatchString(*p.Cursor) && validItems(p.Items, maxItems)
 }

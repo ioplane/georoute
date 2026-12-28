@@ -1,0 +1,128 @@
+.TH GRCTL 1 "2026-12-28" "GeoRoute" "User Commands"
+.SH NAME
+grctl \- inspect and control GeoRoute daemons
+.SH SYNOPSIS
+.B grctl
+.RI [ "global options" ] " command " [ arguments ]
+.SH DESCRIPTION
+Use a named context or supply connection settings for each request.
+The endpoint selects gRPC over TLS (grpcs://), local gRPC (unix://),
+or HTTPS (https://). Remote requests require a principal, key ID and
+audience. TLS endpoints require a CA file.
+.PP
+Supply
+.B \-\-reason
+for each mutation. To retry an interrupted request, repeat its arguments
+and supply the reported UUID with
+.BR \-\-idempotency\-key .
+.SH COMMANDS
+.TP
+.B health
+Report liveness and readiness.
+.TP
+.B status \fR[\fB\-\-country \fICC\fR]
+Inspect recent runs and target state.
+.TP
+.B run \-\-country \fICC\fB \-\-target \fITARGET\fR [\fB\-\-dry\-run\fR] [\fB\-\-wait\fR]
+Start a cycle. Use wait to poll for completion.
+.TP
+.B prefixes \-\-country \fICC
+List prefixes. Filter by family or policy.
+.TP
+.B targets list \fR| \fBtargets show \fITARGET
+List targets or inspect one target.
+.TP
+.B breaker list \fR| \fBbreaker show \fIKEY
+Inspect baselines. A key has the form COUNTRY/TARGET/INSTANCE/FAMILY/POLICY.
+.TP
+.B breaker request\-override \fIKEY\fB \-\-candidate\-sha256 \fIDIGEST
+Request a single exception for the specified candidate.
+.TP
+.B breaker approve\-override \fIREQUEST_ID
+Approve another principal's request.
+.TP
+.B watch \fR[\fB\-\-country \fICC\fR] [\fB\-\-type \fITYPE\fR] ...
+Stream events over gRPC. Repeat the type option for cycle, breaker, target or key.
+JSON writes one object per line. YAML writes one document per event.
+.TP
+.B audit
+List audit records. Filter with
+.BR \-\-since ", " \-\-until " (RFC 3339), " \-\-actor " and " \-\-action .
+.TP
+.B keys list
+List keys and pending requests.
+For keys, audit and prefixes, use
+.B \-\-limit
+and pass the returned next_cursor to
+.BR \-\-page\-token .
+.TP
+.B keys request\-add \-\-subject \fINAME\fB \-\-role \fIROLE
+Supply one Ed25519 public key with
+.B \-\-public\-key\-file
+(up to 4096 bytes without control characters).
+For automation use
+.B \-\-auth\-scheme hkdf\-hmac\-sha256
+without a public key or a secret.
+.TP
+.B keys approve\-add \fIREQUEST_ID\fR | \fBkeys revoke \fIKEY_ID
+Approve a key request or revoke a key.
+.TP
+.B auth status \fR| \fBauth whoami \fR| \fBauth test
+Inspect local settings or check the remote identity.
+.TP
+.B context list \fR| \fBcontext show \fR[\fINAME\fR]
+Inspect saved contexts.
+.TP
+.B context set \fINAME\fR | \fBcontext use \fINAME\fR | \fBcontext delete \fINAME
+Save settings, select a context or delete an inactive context.
+.TP
+.B manifest verify \fR| \fBdiff
+Verify a local manifest or compare two prefix sets.
+.TP
+.B completion \fISHELL\fR | \fBversion
+Print bash, zsh or fish completions or show build information.
+.SH GLOBAL OPTIONS
+.TP
+.B \-\-config \fIPATH\fR, \fB\-\-context \fINAME
+Select a file and context.
+.TP
+.B \-\-endpoint \fIURL\fR, \fB\-\-audience \fINAME\fR, \fB\-\-principal \fINAME\fR, \fB\-\-key\-id \fIID
+Set the connection and signing identity.
+.TP
+.B \-\-ca\-file \fIPATH\fR, \fB\-\-client\-cert\-file \fIPATH\fR, \fB\-\-client\-key\-file \fIPATH
+Set the CA and optional mutual TLS certificate and key.
+.TP
+.B \-\-auth operator\fR | \fBautomation
+Select an Ed25519 identity with
+.B \-\-identity\-fingerprint
+or
+.BR \-\-identity\-file ,
+or an automation secret with
+.BR \-\-hmac\-key\-file .
+.TP
+.B \-\-timeout \fIDURATION
+Limit execution to 1s through 1h (default 30s).
+For watch the limit ends when the server sends response headers.
+.TP
+.B \-o, \-\-output \fIFORMAT
+Select table (default), json or yaml.
+.SH CONFIGURATION
+Store contexts in ~/.config/grctl/config.toml with mode 0600.
+Flags override environment variables, then context settings and file defaults.
+.SH ENVIRONMENT
+Use GRCTL_CONFIG, GRCTL_CONTEXT and GRCTL_COUNTRY.
+Other global flags map to GRCTL_ followed by the uppercase option name
+with underscores in place of hyphens, for example GRCTL_KEY_ID.
+SSH_AUTH_SOCK selects the Unix SSH agent. TRACEPARENT supplies trace context.
+.SH EXIT STATUS
+0 success, 1 runtime failure, 2 invalid input, 3 authentication or authorization
+failure, 4 conflict or missing resource, 5 timeout or interruption.
+.SH EXAMPLES
+.nf
+grctl \-\-context lab health
+grctl watch \-\-country NO \-\-type cycle \-o json
+grctl audit \-\-actor alice \-\-limit 20
+grctl keys list \-o yaml
+.fi
+.SH SEE ALSO
+.BR georoute (1)

@@ -17,7 +17,6 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 
@@ -147,6 +146,11 @@ func executeRemote(ctx context.Context, c *client.Client, cmd *cobra.Command, ar
 		return start(ctx, c, cmd, cc)
 	case "grctl prefixes":
 		return prefixes(ctx, c, cmd, cc)
+	case "grctl audit", "grctl keys list":
+		return page(ctx, c, cmd)
+	case "grctl breaker request-override", "grctl breaker approve-override",
+		"grctl keys request-add", "grctl keys approve-add", "grctl keys revoke":
+		return mutation(ctx, c, cmd, args)
 	case "grctl breaker list":
 		kind := flag(cmd, "target")
 		if cmd.Flags().Changed("target") && !validTarget(kind) {
@@ -207,23 +211,9 @@ func start(ctx context.Context, c *client.Client, cmd *cobra.Command, cc string)
 	if cc == "" || !validTarget(req.Target) || !validReason(req.Reason) {
 		return nil, invalid("run")
 	}
-	key := flag(cmd, "idempotency-key")
-	if !cmd.Flags().Changed("idempotency-key") {
-		key = uuid.NewString()
-	}
-	r, err := c.StartRun(ctx, req, key)
+	r, err := c.StartRun(ctx, req, flag(cmd, retryFlag))
 	if err == nil && flag(cmd, "wait") == "true" {
 		r, err = wait(ctx, c, r)
-	}
-	if err != nil {
-		f := client.Classify(err)
-		if ctx.Err() != nil {
-			f = client.Classify(ctx.Err())
-		}
-		if f.Code == client.Interrupted || f.Code == client.Runtime {
-			f.Message = fmt.Sprintf("%s (Idempotency-Key: %s)", f.Message, key)
-			return nil, &f
-		}
 	}
 	if err != nil && r == nil {
 		return nil, fmt.Errorf("run: %w", err)
@@ -275,4 +265,91 @@ func validReason(s string) bool {
 	const maxReason = 256
 	return s != "" && utf8.ValidString(s) && utf8.RuneCountInString(s) <= maxReason &&
 		strings.IndexFunc(s, unicode.IsControl) < 0
+}
+
+func page(ctx context.Context, c *client.Client, cmd *cobra.Command) (any, error) {
+	cursor := flag(cmd, "page-token")
+	if cmd.Flags().Changed("page-token") && !tokenPattern.MatchString(cursor) {
+		return nil, invalid("page-token")
+	}
+	limit := uint32(100)
+	if cmd.Flags().Changed("limit") {
+		n, err := strconv.ParseUint(flag(cmd, "limit"), 10, 32)
+		if err != nil || n == 0 {
+			return nil, invalid("limit")
+		}
+		limit = uint32(n)
+	}
+	if cmd.Name() == "list" {
+		return response(c.KeysList(ctx, client.KeysQuery{Limit: limit, Cursor: cursor}))
+	}
+	for _, k := range []string{"since", "until", "actor", "action"} {
+		if cmd.Flags().Changed(k) && flag(cmd, k) == "" {
+			return nil, invalid(k)
+		}
+	}
+	return response(c.Audit(ctx, client.AuditQuery{
+		Since: flag(cmd, "since"), Until: flag(cmd, "until"),
+		Actor: flag(cmd, "actor"), Action: flag(cmd, "action"), Limit: limit, Cursor: cursor,
+	}))
+}
+
+func mutation(ctx context.Context, c *client.Client, cmd *cobra.Command, args []string) (any, error) {
+	key, reason := flag(cmd, retryFlag), flag(cmd, "reason")
+	switch cmd.Name() {
+	case "request-override":
+		return response(c.BreakerRequestOverride(ctx, args[0], flag(cmd, "candidate-sha256"), reason, key))
+	case "approve-override":
+		return response(c.BreakerApproveOverride(ctx, args[0], reason, key))
+	case "approve-add":
+		return response(c.KeysApproveAdd(ctx, args[0], reason, key))
+	case "revoke":
+		return response(c.KeysRevoke(ctx, args[0], reason, key))
+	case "request-add":
+		req := client.KeyRequest{
+			Subject: flag(cmd, "subject"), Role: flag(cmd, "role"), Reason: reason,
+			AuthScheme: flag(cmd, "auth-scheme"),
+		}
+		if req.AuthScheme == "" || cmd.Flags().Changed("public-key-file") != (req.AuthScheme == "ed25519") {
+			return nil, invalid("public-key-file")
+		}
+		if req.AuthScheme == "ed25519" {
+			line, err := ReadPublicKey(flag(cmd, "public-key-file"))
+			if err != nil {
+				return nil, err
+			}
+			req.PublicKey = line
+		}
+		return response(c.KeysRequestAdd(ctx, req, key))
+	default:
+		return nil, client.ErrInput
+	}
+}
+
+func (cli *commandLine) watch(cmd *cobra.Command, v settings, duration time.Duration) (err error) {
+	if strings.HasPrefix(v[endpoint], "https://") {
+		return client.ErrInput
+	}
+	types, err := cmd.Flags().GetStringArray("type")
+	if err != nil || cmd.Flags().Changed("type") && len(types) == 0 {
+		return invalid("type")
+	}
+	ctx := cmd.Context()
+	c, err := cli.connect(ctx, v)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, c.Close()) }()
+	err = c.Watch(ctx, duration, client.WatchQuery{Country: v[country], Types: types}, func(r client.Result) error {
+		if cli.mode == yamlMode {
+			if e := write(cli.out, []byte("---\n")); e != nil {
+				return e
+			}
+		}
+		return render(cli.out, cli.mode, r)
+	})
+	if err != nil {
+		return fmt.Errorf("watch: %w", err)
+	}
+	return nil
 }

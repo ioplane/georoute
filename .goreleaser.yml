@@ -6,6 +6,7 @@ before:
   # GoReleaser checks that dist is empty after the before hooks.
   hooks:
     - go run ./cmd/cimetadata build-manpage -src docs/man/georoute.1 -out build/man/georoute.1.gz
+    - go run ./cmd/cimetadata build-manpage -src docs/man/grctl.1 -out build/man/grctl.1.gz
 
 builds:
   - id: georoute
@@ -58,7 +59,77 @@ builds:
     ldflags:
       - -s -w -X main.version={{ .Version }}
 
+  - id: grctl
+    main: ./cmd/grctl
+    binary: grctl
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .FullCommit }}
+  - id: grctl-freebsd
+    main: ./cmd/grctl
+    binary: grctl
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - freebsd
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .FullCommit }}
+    hooks:
+      post:
+        - go run ./cmd/cimetadata build-freebsd-pkg -package grctl -version {{ .Version }} -arch {{ .Arch }} -binary {{ .Path }} -man build/man/grctl.1.gz -out dist/grctl_{{ .Version }}_{{ .Os }}_{{ .Arch }}.pkg
+  - id: grctl-portable
+    main: ./cmd/grctl
+    binary: grctl
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    mod_timestamp: "{{ .CommitTimestamp }}"
+    goos:
+      - openbsd
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w -X main.version={{ .Version }} -X main.commit={{ .FullCommit }}
+
 archives:
+  - id: grctl-unix
+    ids:
+      - grctl
+      - grctl-freebsd
+      - grctl-portable
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "grctl_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+      - CHANGELOG.md
+      - src: build/man/grctl.1.gz
+        dst: share/man/man1
+        strip_parent: true
   - id: linux
     ids:
       - georoute
@@ -113,6 +184,7 @@ checksum:
   algorithm: sha256
   extra_files:
     - glob: ./dist/georoute_*_freebsd_*.pkg
+    - glob: ./dist/grctl_*_freebsd_*.pkg
 
 sboms:
   - id: cyclonedx
@@ -135,6 +207,24 @@ sboms:
       - "{{ .ArtifactName }}.spdx.json"
 
 nfpms:
+  - id: grctl-packages
+    ids:
+      - grctl
+    package_name: grctl
+    vendor: ioplane
+    homepage: https://github.com/ioplane/georoute
+    maintainer: Pavel Lavrukhin <46395539+dantte-lp@users.noreply.github.com>
+    description: Operator CLI for the GeoRoute control plane
+    license: MIT
+    formats:
+      - deb
+      - rpm
+      - apk
+      - archlinux
+    bindir: /usr/local/bin
+    contents:
+      - src: build/man/grctl.1.gz
+        dst: /usr/share/man/man1/grctl.1.gz
   - id: packages
     ids:
       - georoute
@@ -234,6 +324,7 @@ changelog:
 release:
   extra_files:
     - glob: ./dist/georoute_*_freebsd_*.pkg
+    - glob: ./dist/grctl_*_freebsd_*.pkg
   github:
     owner: ioplane
     name: georoute

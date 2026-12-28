@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 
 	"github.com/ioplane/georoute/internal/controlplane/client"
@@ -66,14 +67,18 @@ func (cli *commandLine) tree() *cobra.Command {
 		}
 		root.PersistentFlags().StringP(flagName(k), short, "", strings.ReplaceAll(k, "_", " "))
 	}
-	for _, group := range []string{"auth", "breaker", "targets", "manifest", contextName} {
+	for _, group := range []string{"auth", "keys", "breaker", "targets", "manifest", contextName} {
 		parent := &cobra.Command{Use: group, Args: cobra.NoArgs, RunE: root.RunE}
 		root.AddCommand(parent)
 		var names string
 		switch group {
 		case auth:
 			names = "status whoami test"
-		case "breaker", "targets":
+		case "breaker":
+			names = "list show request-override approve-override"
+		case "keys":
+			names = "list request-add approve-add revoke"
+		case "targets":
 			names = "list show"
 		case "manifest":
 			names = "verify"
@@ -84,7 +89,10 @@ func (cli *commandLine) tree() *cobra.Command {
 			cli.add(parent, name)
 		}
 	}
-	for _, name := range []string{"version", "completion", "diff", "health", "status", "run", "prefixes"} {
+	for _, name := range []string{
+		"version", "completion", "diff", "health", "status", "run", "prefixes",
+		"audit", "watch",
+	} {
 		cli.add(root, name)
 	}
 	return root
@@ -116,10 +124,54 @@ func (cli *commandLine) add(parent *cobra.Command, name string) {
 		flags = "country family policy limit page-token"
 	case "grctl breaker list":
 		flags = "country target"
+	default:
+		flags = adminFlags(cmd)
 	}
 	for k := range strings.FieldsSeq(flags) {
 		cmd.Flags().String(k, "", strings.ReplaceAll(k, "-", " "))
 	}
+}
+
+func adminFlags(cmd *cobra.Command) string {
+	var flags string
+	switch cmd.CommandPath() {
+	case "grctl watch":
+		flags = country
+		cmd.Flags().StringArray("type", nil, "event type (repeatable)")
+	case "grctl audit":
+		flags = "since until actor action limit page-token"
+	case "grctl keys list":
+		flags = "limit page-token"
+	case "grctl breaker request-override":
+		cmd.Args = cobra.ExactArgs(1)
+		flags = "candidate-sha256 reason idempotency-key"
+	case "grctl breaker approve-override", "grctl keys approve-add", "grctl keys revoke":
+		cmd.Args = cobra.ExactArgs(1)
+		flags = "reason idempotency-key"
+	case "grctl keys request-add":
+		flags = "subject role public-key-file reason idempotency-key"
+		cmd.Flags().String("auth-scheme", "ed25519", "new key authentication scheme")
+	}
+	return flags
+}
+
+const retryFlag = "idempotency-key"
+
+func retryKey(cmd *cobra.Command) (string, error) {
+	if cmd.Flags().Lookup(retryFlag) == nil {
+		return "", nil
+	}
+	if !cmd.Flags().Changed(retryFlag) {
+		if err := cmd.Flags().Set(retryFlag, uuid.NewString()); err != nil {
+			return "", invalid(retryFlag)
+		}
+	}
+	key := flag(cmd, retryFlag)
+	id, err := uuid.Parse(key)
+	if err != nil || id.String() != key {
+		return "", invalid(retryFlag)
+	}
+	return key, nil
 }
 
 func (cli *commandLine) execute(cmd *cobra.Command, args []string) error {
@@ -145,8 +197,32 @@ func (cli *commandLine) execute(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return invalid(timeout)
 	}
+	if cmd.Name() == "watch" {
+		return cli.watch(cmd, v, duration)
+	}
+	key, err := retryKey(cmd)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(cmd.Context(), duration)
 	defer cancel()
+	err = cli.executeTimed(ctx, cmd, args, cfg, path, v)
+	if key != "" && err != nil {
+		if ctx.Err() != nil {
+			err = fmt.Errorf("command: %w", ctx.Err())
+		}
+		f := client.Classify(err)
+		if f.Code == client.Interrupted || f.Code == client.Runtime {
+			f.Message = fmt.Sprintf("%s (Idempotency-Key: %s)", f.Message, key)
+			return &f
+		}
+	}
+	return err
+}
+
+func (cli *commandLine) executeTimed(ctx context.Context, cmd *cobra.Command, args []string,
+	cfg config, path string, v settings,
+) error {
 	if ctx.Err() != nil {
 		return fmt.Errorf("command: %w", ctx.Err())
 	}

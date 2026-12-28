@@ -150,7 +150,7 @@ func runResult(r Result, err error) (Result, error) {
 
 func validState(state string) bool {
 	switch state {
-	case "accepted", "running", "succeeded", "blocked", "failed":
+	case "accepted", "running", "succeeded", "blocked", failedState:
 		return true
 	default:
 		return false
@@ -187,6 +187,18 @@ func (c *Client) BreakerList(ctx context.Context, country, kind string) (Result,
 
 // BreakerShow calls GetBreakerBaseline on the selected transport.
 func (c *Client) BreakerShow(ctx context.Context, key string) (Result, error) {
+	k, err := parseBreakerKey(key)
+	if err != nil {
+		return nil, err
+	}
+	return c.invoke(ctx, call{
+		method: pb.ControlPlaneService_GetBreakerBaseline_FullMethodName,
+		path:   "/v1/breaker/baselines/" + key,
+		in:     &pb.GetBreakerBaselineRequest{Key: k}, out: &pb.GetBreakerBaselineResponse{},
+	})
+}
+
+func parseBreakerKey(key string) (*pb.BreakerKey, error) {
 	parts := strings.Split(key, "/")
 	if len(parts) != 5 || !ValidCountry(parts[0]) || target(parts[1]) == 0 || !instance.MatchString(parts[2]) ||
 		family(parts[3]) == 0 || policy(parts[4]) == 0 {
@@ -196,12 +208,7 @@ func (c *Client) BreakerShow(ctx context.Context, key string) (Result, error) {
 		Country: parts[0], Target: target(parts[1]), Instance: parts[2],
 		Family: family(parts[3]), Policy: policy(parts[4]),
 	}
-	return c.invoke(ctx, call{
-		method: pb.ControlPlaneService_GetBreakerBaseline_FullMethodName,
-		path:   "/v1/breaker/baselines/" + key,
-		in:     &pb.GetBreakerBaselineRequest{Key: k},
-		out:    &pb.GetBreakerBaselineResponse{},
-	})
+	return k, nil
 }
 
 // TargetsList calls ListTargets on the selected transport.
@@ -227,21 +234,33 @@ func (c *Client) TargetsShow(ctx context.Context, kind string) (Result, error) {
 	})
 }
 
-func rpcResult(msg proto.Message) (Result, error) {
+func unwrap(msg proto.Message) proto.Message {
 	switch v := msg.(type) {
-	case *pb.StartRunResponse:
-		msg = v.GetRun()
-	case *pb.GetRunResponse:
-		msg = v.GetRun()
+	case interface{ GetOverride() *pb.BreakerOverride }:
+		return v.GetOverride()
+	case interface{ GetKey() *pb.Key }:
+		return v.GetKey()
+	case interface{ GetRun() *pb.Run }:
+		return v.GetRun()
+	case *pb.WatchEventsResponse:
+		return v.GetEvent()
 	case *pb.GetTargetResponse:
-		msg = v.GetTarget()
+		return v.GetTarget()
 	case *pb.GetBreakerBaselineResponse:
-		msg = v.GetBaseline()
+		return v.GetBaseline()
+	default:
+		return msg
 	}
+}
+
+func rpcResult(msg proto.Message) (Result, error) {
+	out := msg
+	msg = unwrap(msg)
+	validate := adminSchema(out) != nil
 	if !msg.ProtoReflect().IsValid() {
 		return nil, ErrResponse
 	}
-	b, err := (protojson.MarshalOptions{UseProtoNames: true, EmitDefaultValues: true}).Marshal(msg)
+	b, err := (protojson.MarshalOptions{UseProtoNames: true, EmitDefaultValues: !validate}).Marshal(msg)
 	if err != nil {
 		return nil, fmt.Errorf("decode response: %w", err)
 	}
@@ -250,15 +269,37 @@ func rpcResult(msg proto.Message) (Result, error) {
 		return nil, ErrResponse
 	}
 	normalize(result, "")
+	if validate {
+		switch out.(type) {
+		case *pb.ListKeysResponse, *pb.ListAuditRecordsResponse:
+			if result["next_cursor"] == nil {
+				result["next_cursor"] = ""
+			}
+			if result["items"] == nil {
+				result["items"] = []any{}
+			}
+		}
+		raw, e := json.Marshal(result)
+		if e != nil || !validResponse(out, raw) {
+			return nil, ErrResponse
+		}
+	}
 	return result, nil
 }
 
 func normalize(value any, field string) any {
 	switch v := value.(type) {
 	case map[string]any:
+		if v["wire_protocol"] == "WIRE_PROTOCOL_LOCAL" && v["key_id"] == nil {
+			v["key_id"] = ""
+		}
 		for k, item := range v {
-			if k == "failure_reason" && item == "ERROR_REASON_UNSPECIFIED" {
+			if (k == "failure_reason" || k == "error_reason") && item == "ERROR_REASON_UNSPECIFIED" ||
+				k == "override_state" && item == "OVERRIDE_STATE_UNSPECIFIED" {
 				delete(v, k)
+				continue
+			}
+			if k == reasonField && v["record_id"] != nil {
 				continue
 			}
 			v[k] = normalize(item, k)
@@ -268,21 +309,35 @@ func normalize(value any, field string) any {
 			v[i] = normalize(item, field)
 		}
 	case string:
-		prefix := map[string]string{
-			"state": "RUN_STATE_", "target": "TARGET_KIND_", "family": "ADDRESS_FAMILY_",
-			"policy": "POLICY_GROUP_", "mode": "TARGET_MODE_", "roles": "ROLE_", "auth_scheme": "AUTH_SCHEME_",
-			"reason": "BREAKER_REASON_", "failure_reason": "ERROR_REASON_",
-		}[field]
-		if prefix != "" {
-			s := strings.TrimPrefix(v, prefix)
-			if field == "failure_reason" {
-				return s
-			}
-			if field == "reason" {
-				return strings.ToLower(s)
-			}
-			return strings.ReplaceAll(strings.ToLower(s), "_", "-")
-		}
+		return normalizeEnum(v, field)
 	}
 	return value
+}
+
+func normalizeEnum(v, field string) string {
+	if field == "state" {
+		for _, p := range []string{"OVERRIDE_STATE_", "KEY_STATE_"} {
+			if suffix, ok := strings.CutPrefix(v, p); ok {
+				return strings.ToLower(suffix)
+			}
+		}
+	}
+	prefix := map[string]string{
+		"role": "ROLE_", "outcome": "AUDIT_OUTCOME_", "wire_protocol": "WIRE_PROTOCOL_",
+		"error_reason": "ERROR_REASON_", "type": "EVENT_TYPE_", "override_state": "OVERRIDE_STATE_",
+		"state": "RUN_STATE_", "target": "TARGET_KIND_", "family": "ADDRESS_FAMILY_",
+		"policy": "POLICY_GROUP_", "mode": "TARGET_MODE_", "roles": "ROLE_", "auth_scheme": "AUTH_SCHEME_",
+		reasonField: "BREAKER_REASON_", "failure_reason": "ERROR_REASON_",
+	}[field]
+	if prefix != "" {
+		s := strings.TrimPrefix(v, prefix)
+		if field == "failure_reason" || field == "error_reason" {
+			return s
+		}
+		if field == reasonField {
+			return strings.ToLower(s)
+		}
+		return strings.ReplaceAll(strings.ToLower(s), "_", "-")
+	}
+	return v
 }

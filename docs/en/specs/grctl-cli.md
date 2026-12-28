@@ -10,7 +10,7 @@ template: "../templates/reference.md"
 
 This reference is for developers who implement `grctl` and for operators who will control `georoute` with it. It defines every command, flag, configuration key, exit code and security rule of the command-line interface (CLI). Use it to implement the CLI or to write automation against a stable contract.
 
-> **Availability:** Issue #60 delivers the MVP with local commands, authentication, health, status, runs, prefixes, and read-only breaker and target queries. Issue #61 covers streaming, administrative commands and GoReleaser packaging.
+> **Availability:** Issues #60 and #61 implement the commands below. GoReleaser includes `grctl.1.gz` in the archives and in the Linux and FreeBSD packages. Windows uses ZIP. Linux, FreeBSD, OpenBSD and macOS use tar.gz. Each platform supports amd64 and arm64.
 
 [ADR-0006](../adr/0006-grctl-operator-cli-architecture.md) gives the reasons for this contract. The words `must`, `must not` and `can` are normative.
 
@@ -160,7 +160,7 @@ Each command in this section calls the control plane API. The minimum role is de
 | `--limit` | `100` | From `1` to `1000`. For `keys list`, from `1` to `500` | Limits one page |
 | `--page-token` | None | Value from the previous page | Selects the next page |
 | `--candidate-sha256` | None | Required. 64 lowercase hexadecimal characters | Binds the override to one candidate cover |
-| `--since`, `--until` | None | RFC 3339 time | Limits the audit period |
+| `--since`, `--until` | None | RFC 3339 (whole seconds for HTTPS) time | Limits the audit period |
 | `--actor` | None | Principal name | Filters audit records by the principal that made the request |
 | `--action` | None | Mutation command name, `bootstrap.import_keys` or `bootstrap.recover_keys` | Filters audit records by action |
 | `--subject` | None | Required principal name | Names the owner of the new key |
@@ -233,7 +233,7 @@ Each command in this section calls the control plane API. The minimum role is de
 | `yaml` | One YAML document with the same fields as `json` | Same as `json` |
 
 - Data goes to stdout. Errors and prompts go to stderr.
-- `watch` writes one JSON object on each line in `json` mode. In `yaml` mode, it writes one document for each event.
+- `watch` writes one JSON object on each line in `json` mode. In `yaml` mode, it writes one document for each event. Each document starts with `---`. String values use double quotes, including `"NO"`.
 - Address counts and other 64-bit or larger integers are decimal strings.
 - Times use RFC 3339 in UTC.
 - The YAML encoder must put each string value in double quotes. A country code therefore never becomes a boolean.
@@ -794,7 +794,7 @@ Each acceptance rule applies to each architecture separately:
 
 ## Examples
 
-These commands show the contract. They work after issues #49, #54, #55, #60 and #61 are complete.
+The examples use the commands from issues #60 and #61.
 
 ### Configure and check a context
 

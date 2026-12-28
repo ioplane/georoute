@@ -161,22 +161,28 @@ func readBody(r *http.Request) ([]byte, error) {
 	return b, nil
 }
 
-func acceptedLocation(op auth.Operation, value any) string {
+func httpResponse(op auth.Operation, value any) (any, string) {
 	switch v := value.(type) {
 	case Run:
 		if op == auth.OpStartRun {
-			return "/v1/runs/" + v.RunID
+			return value, "/v1/runs/" + v.RunID
 		}
 	case BreakerOverride:
 		if op == auth.OpRequestBreakerOverride {
-			return "/v1/breaker/overrides/" + v.RequestID
+			return value, "/v1/breaker/overrides/" + v.RequestID
 		}
 	case auth.KeyRecord:
+		filterKeyExpiry(&v)
+		value = v
 		if op == auth.OpRequestKey {
-			return "/v1/key-requests/" + v.RequestID
+			return value, "/v1/key-requests/" + v.RequestID
+		}
+	case page[auth.KeyRecord]:
+		for i := range v.Items {
+			filterKeyExpiry(&v.Items[i])
 		}
 	}
-	return ""
+	return value, ""
 }
 
 func seconds(t time.Time) ([]byte, error) {
@@ -203,7 +209,7 @@ func responseEncoder(op auth.Operation, id string) Encode {
 			}
 			v = e.Problem(id)
 			res.Status, res.ContentType = e.HTTPStatus(), problemType
-		} else if res.Location = acceptedLocation(op, v); res.Location != "" {
+		} else if v, res.Location = httpResponse(op, v); res.Location != "" {
 			res.Status = http.StatusAccepted
 		}
 		res.Body, err = json.Marshal(v, json.WithMarshalers(json.MarshalFunc(seconds)))

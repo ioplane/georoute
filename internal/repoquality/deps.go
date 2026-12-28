@@ -13,16 +13,21 @@ var errDependency = errors.New("invalid binary dependency graph")
 func checkDependencies(ctx context.Context, root string) error {
 	for _, arch := range []string{"amd64", "arm64"} {
 		for _, binary := range []string{pkgCmdGeoroute, pkgCmdGrctl} {
-			//nolint:gosec // G204: binary is one of two constant package paths.
-			cmd := exec.CommandContext(ctx, "go", "list", "-deps", "./"+binary)
-			cmd.Dir = root
-			cmd.Env = append(cmd.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
-			out, err := cmd.Output()
-			if err != nil {
-				return fmt.Errorf("list %s linux/%s dependencies: %w", binary, arch, err)
-			}
-			if err = validateDependencies(binary, strings.Fields(string(out))); err != nil {
-				return fmt.Errorf("linux/%s: %w", arch, err)
+			for _, osName := range []string{"linux", "darwin", "freebsd", "openbsd", "windows"} {
+				if binary == pkgCmdGeoroute && osName == "windows" {
+					continue
+				}
+				//nolint:gosec // G204: binary is one of two constant package paths.
+				cmd := exec.CommandContext(ctx, "go", "list", "-deps", "./"+binary)
+				cmd.Dir = root
+				cmd.Env = append(cmd.Environ(), "CGO_ENABLED=0", "GOOS="+osName, "GOARCH="+arch)
+				out, err := cmd.Output()
+				if err != nil {
+					return fmt.Errorf("list %s %s/%s dependencies: %w", binary, osName, arch, err)
+				}
+				if err = validateDependencies(binary, strings.Fields(string(out))); err != nil {
+					return fmt.Errorf("%s/%s: %w", osName, arch, err)
+				}
 			}
 		}
 	}

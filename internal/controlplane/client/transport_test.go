@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"math/big"
 	"net"
@@ -17,8 +18,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.uber.org/goleak"
@@ -31,6 +34,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	pb "github.com/ioplane/georoute/api/gen/georoute/v1"
 )
@@ -71,7 +75,11 @@ func exercise(t *testing.T, c *Client) {
 func verifyHeaders(t *testing.T, op string, body []byte, get func(string) string) {
 	t.Helper()
 	key := get("idempotency-key")
-	if (strings.HasSuffix(op, "StartRun") || op == "POST /v1/runs") != (key == idemID) || get("traceparent") != trace {
+	mutation := strings.HasPrefix(op, "POST /v1/")
+	for _, name := range []string{"StartRun", "RequestKey", "ApproveKey", "RevokeKey", "RequestBreakerOverride", "ApproveBreakerOverride"} {
+		mutation = mutation || strings.HasSuffix(op, "/"+name)
+	}
+	if mutation != (key == idemID) || !mutation && key != "" || get("traceparent") != trace {
 		t.Error(op)
 	}
 	id := identity()
@@ -200,7 +208,31 @@ func handler(t *testing.T) grpc.StreamHandler {
 		}
 		verifyHeaders(t, "POST "+method, body, func(k string) string { return strings.Join(md.Get(k), ",") })
 		var out proto.Message
+		stamp := timestamppb.New(time.Unix(1700000000, 0))
+		k := &pb.Key{KeyId: "key", Principal: "alice", Role: pb.Role_ROLE_VIEWER, AuthScheme: pb.AuthScheme_AUTH_SCHEME_HKDF_HMAC_SHA256, State: pb.KeyState_KEY_STATE_ACTIVE, CreatedAt: stamp}
+		bk, err := parseBreakerKey("NO/file/default/ipv4/aggregate")
+		if err != nil {
+			return err
+		}
+		override := &pb.BreakerOverride{Key: bk, RequestId: idemID, State: pb.OverrideState_OVERRIDE_STATE_PENDING, CandidateSha256: strings.Repeat("a", 64), RequestedBy: "alice", RequestReason: "Review", RequestedAt: stamp, ExpiresAt: stamp}
 		switch method {
+		case pb.ControlPlaneService_WatchEvents_FullMethodName:
+			return serveWatch(stream, body)
+		case pb.ControlPlaneService_RequestKey_FullMethodName:
+			out = &pb.RequestKeyResponse{Key: k}
+		case pb.ControlPlaneService_ApproveKey_FullMethodName:
+			out = &pb.ApproveKeyResponse{Key: k}
+		case pb.ControlPlaneService_RevokeKey_FullMethodName:
+			out = &pb.RevokeKeyResponse{Key: k}
+		case pb.ControlPlaneService_ListKeys_FullMethodName:
+			out = &pb.ListKeysResponse{Items: []*pb.Key{k}}
+		case pb.ControlPlaneService_RequestBreakerOverride_FullMethodName:
+			out = &pb.RequestBreakerOverrideResponse{Override: override}
+		case pb.ControlPlaneService_ApproveBreakerOverride_FullMethodName:
+			out = &pb.ApproveBreakerOverrideResponse{Override: override}
+		case pb.ControlPlaneService_ListAuditRecords_FullMethodName:
+			out = &pb.ListAuditRecordsResponse{NextCursor: "next", Items: []*pb.AuditRecord{{RecordId: idemID, RequestId: idemID, RecordedAt: stamp, Actor: "alice", KeyId: "key", Action: "run", Operation: "georoute.v1.ControlPlaneService.StartRun", Outcome: pb.AuditOutcome_AUDIT_OUTCOME_SUCCEEDED, WireProtocol: pb.WireProtocol_WIRE_PROTOCOL_GRPC_PROTOBUF, Reason: "Keep CASE"}}}
+
 		case pb.ControlPlaneService_StartRun_FullMethodName, pb.ControlPlaneService_GetRun_FullMethodName:
 			out = &pb.StartRunResponse{Run: &pb.Run{RunId: idemID, State: pb.RunState_RUN_STATE_SUCCEEDED}}
 		case pb.ControlPlaneService_GetTarget_FullMethodName:
@@ -258,6 +290,8 @@ func TestRPC(t *testing.T) {
 			check(t, err)
 			defer func() { check(t, c.Close()) }()
 			exercise(t, c)
+			exerciseAdmin(t, c)
+			exerciseWatch(t, c)
 		})
 	}
 }
@@ -293,6 +327,108 @@ func TestErrors(t *testing.T) {
 type refusingAgent struct{ agent.Agent }
 
 func (refusingAgent) Sign(ssh.PublicKey, []byte) (*ssh.Signature, error) { return nil, ErrAuth }
+
+type watchStream struct {
+	grpc.ClientStream
+
+	ctx    context.Context
+	header func(context.Context) error
+}
+
+func (*watchStream) SendMsg(any) error              { return nil }
+func (*watchStream) CloseSend() error               { return nil }
+func (s *watchStream) Header() (metadata.MD, error) { return nil, s.header(s.ctx) }
+
+func (s *watchStream) RecvMsg(any) error {
+	select {
+	case <-s.ctx.Done():
+		return s.ctx.Err()
+	case <-time.After(2 * time.Second):
+		return io.EOF
+	}
+}
+
+func watchClient(t *testing.T, header func(context.Context) error) *Client {
+	t.Helper()
+	conn, err := grpc.NewClient("passthrough:///watch", grpc.WithTransportCredentials(credentials.NewTLS(nil)),
+		grpc.WithStreamInterceptor(func(ctx context.Context, _ *grpc.StreamDesc, _ *grpc.ClientConn,
+			_ string, _ grpc.Streamer, _ ...grpc.CallOption,
+		) (grpc.ClientStream, error) {
+			return &watchStream{ctx: ctx, header: header}, nil
+		}))
+	check(t, err)
+	c := &Client{conn: conn, id: signer{Identity: identity()}}
+	t.Cleanup(func() { check(t, c.Close()) })
+	return c
+}
+
+func TestWatchFirstCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c := watchClient(t, func(stream context.Context) error {
+			<-stream.Done()
+			cancel()
+			return stream.Err()
+		})
+		err := c.Watch(ctx, time.Second, WatchQuery{}, func(Result) error { return nil })
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestWatchSharedBudget(t *testing.T) {
+	t.Setenv("SSH_AUTH_SOCK", "")
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	check(t, err)
+	public, err := ssh.NewPublicKey(pub)
+	check(t, err)
+	block, err := ssh.MarshalPrivateKeyWithPassphrase(key, "", []byte("test"))
+	check(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		c := watchClient(t, func(context.Context) error {
+			time.Sleep(600 * time.Millisecond)
+			return nil
+		})
+		c.id.Identity = Identity{
+			Fingerprint:  ssh.FingerprintSHA256(public),
+			ReadIdentity: func() ([]byte, error) { return pem.EncodeToMemory(block), nil },
+			Prompt: func(context.Context) ([]byte, error) {
+				time.Sleep(600 * time.Millisecond)
+				return []byte("test"), nil
+			},
+		}
+		err := c.Watch(t.Context(), time.Second, WatchQuery{}, func(Result) error { return nil })
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestWatchAfterHeader(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := watchClient(t, func(context.Context) error { return nil })
+		check(t, c.Watch(t.Context(), time.Second, WatchQuery{}, func(Result) error { return nil }))
+	})
+}
+
+func TestWatchSignerDeadline(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	path := filepath.Join(t.TempDir(), "agent")
+	t.Setenv("SSH_AUTH_SOCK", path)
+	l, err := new(net.ListenConfig).Listen(t.Context(), "unix", path)
+	check(t, err)
+	defer l.Close()
+	// Leave the agent connection queued so the signer waits for a reply.
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err = new(Client).Watch(ctx, 50*time.Millisecond, WatchQuery{}, func(Result) error { return nil })
+	if !errors.Is(err, context.DeadlineExceeded) || Classify(err).Code != Interrupted || ctx.Err() != nil {
+		t.Fatal(err, ctx.Err())
+	}
+}
+
 func TestAgentRefusal(t *testing.T) {
 	defer goleak.VerifyNone(t)
 	a := refusingAgent{agent.NewKeyring()}
@@ -391,9 +527,247 @@ func TestHTTPResponseValidation(t *testing.T) {
 	if _, err := decodeHTTP(200, []byte(page), out); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range []string{strings.Replace(page, "cold_start", "unknown", 1), strings.Replace(page, "1/2", "1/0", 1), strings.Replace(page, "false", "null", 1)} {
+	for _, bad := range []string{
+		strings.Replace(page, "cold_start", "unknown", 1),
+		strings.Replace(page, "1/2", "1/0", 1),
+		strings.Replace(page, "false", "null", 1),
+		strings.Replace(page, `"allowed":`, `"drop_ratio":null,"allowed":`, 1),
+		strings.Replace(page, `"allowed":`, `"churn_ratio":null,"allowed":`, 1),
+		strings.Replace(page, `"key":`, `"addr_count":null,"key":`, 1),
+		strings.Replace(page, `"key":`, `"cover_sha256":null,"key":`, 1),
+		strings.Replace(page, `"max_drop_ratio":`, `"max_churn_ratio":null,"max_drop_ratio":`, 1),
+	} {
 		if _, err := decodeHTTP(200, []byte(bad), out); !errors.Is(err, ErrResponse) {
+			t.Fatal(bad, err)
+		}
+	}
+}
+
+func exerciseAdmin(t *testing.T, c *Client) {
+	t.Helper()
+	ctx := t.Context()
+	r, err := c.Audit(ctx, AuditQuery{Since: "2026-01-01T00:00:00Z", Until: "2026-12-28T00:00:00Z", Actor: "alice", Action: "run", Cursor: "page"})
+	check(t, err)
+	if r["next_cursor"] != "next" || !strings.Contains(fmt.Sprint(r), "Keep CASE") {
+		t.Fatal(r)
+	}
+	_, err = c.KeysList(ctx, KeysQuery{})
+	check(t, err)
+	exerciseMutations(t, c)
+}
+
+func exerciseMutations(t *testing.T, c *Client) {
+	t.Helper()
+	ctx := t.Context()
+	_, err := c.KeysRequestAdd(ctx, KeyRequest{Subject: "alice", Role: "viewer", AuthScheme: macScheme, Reason: "test"}, idemID)
+	check(t, err)
+	_, err = c.KeysApproveAdd(ctx, idemID, "test", idemID)
+	check(t, err)
+	_, err = c.KeysRevoke(ctx, "key", "test", idemID)
+	check(t, err)
+	_, err = c.BreakerRequestOverride(ctx, "NO/file/default/ipv4/aggregate", strings.Repeat("a", 64), "test", idemID)
+	check(t, err)
+	_, err = c.BreakerApproveOverride(ctx, idemID, "test", idemID)
+	check(t, err)
+}
+
+func serveWatch(stream grpc.ServerStream, body []byte) error {
+	q := &pb.WatchEventsRequest{}
+	if err := proto.Unmarshal(body, q); err != nil {
+		return err
+	}
+	if q.GetCountry() == "DE" {
+		<-stream.Context().Done()
+		return status.Error(codes.Canceled, "closed")
+	}
+	if err := stream.SendHeader(metadata.Pairs("ready", "true")); err != nil {
+		return err
+	}
+	event := &pb.Event{EventId: idemID, Country: q.GetCountry(), Type: pb.EventType_EVENT_TYPE_CYCLE, OccurredAt: timestamppb.Now()}
+	event.Payload = &pb.Event_Run{Run: &pb.Run{RunId: idemID, Country: "NO", Target: pb.TargetKind_TARGET_KIND_FILE, State: pb.RunState_RUN_STATE_SUCCEEDED, AcceptedAt: timestamppb.Now()}}
+	switch q.GetCountry() {
+	case "FR":
+		event.EventId = "bad"
+	case "IT":
+		event.Payload = nil
+	case "ES":
+		event.Type = pb.EventType_EVENT_TYPE_KEY
+	case "PL":
+		event.GetRun().RunId = "bad"
+	}
+	b, err := proto.Marshal(&pb.WatchEventsResponse{Event: event})
+	if err != nil {
+		return err
+	}
+	return stream.SendMsg(b)
+}
+
+func exerciseWatch(t *testing.T, c *Client) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	calls := 0
+	emit := func(r Result) error {
+		calls++
+		if r["type"] != "cycle" || r["country"] != "NO" {
+			t.Error(r)
+		}
+		return nil
+	}
+	check(t, c.Watch(ctx, time.Second, WatchQuery{Country: "NO", Types: []string{"cycle", "key"}}, emit))
+	if calls != 1 {
+		t.Fatal(calls)
+	}
+	if err := c.Watch(ctx, 50*time.Millisecond, WatchQuery{Country: "DE"}, emit); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	for _, cc := range []string{"FR", "IT", "ES", "PL"} {
+		if err := c.Watch(ctx, 0, WatchQuery{Country: cc}, emit); !errors.Is(err, ErrResponse) {
+			t.Fatal(cc, err)
+		}
+	}
+	if err := c.Watch(ctx, 0, WatchQuery{}, func(Result) error { return io.ErrClosedPipe }); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatal(err)
+	}
+	child, stop := context.WithCancel(ctx)
+	defer stop()
+	timer := time.AfterFunc(50*time.Millisecond, stop)
+	defer timer.Stop()
+	if err := c.Watch(child, time.Second, WatchQuery{Country: "DE"}, emit); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	for _, types := range [][]string{{""}, {"bad"}, {"cycle,breaker"}, {"key", "key"}} {
+		if err := c.Watch(ctx, 0, WatchQuery{Types: types}, emit); !errors.Is(err, ErrInput) {
+			t.Fatal(types, err)
+		}
+	}
+}
+
+func TestAdministrativeValidation(t *testing.T) {
+	ctx := t.Context()
+	c := &Client{}
+	for _, q := range []AuditQuery{{Since: "bad"}, {Until: "2026-12-01T00:00:00+24:00"}, {Since: "2026-12-01T00:00:00Z", Until: "2026-11-01T00:00:00Z"}, {Actor: "BAD"}, {Action: "invalid"}, {Limit: 1001}, {Cursor: "!"}} {
+		if _, err := c.Audit(ctx, q); !errors.Is(err, ErrInput) {
+			t.Fatal(q, err)
+		}
+	}
+	if _, err := c.KeysList(ctx, KeysQuery{Limit: 501}); !errors.Is(err, ErrInput) {
+		t.Fatal(err)
+	}
+	for _, req := range []KeyRequest{
+		{Subject: localAdmin, Role: "viewer"},
+		{Subject: "alice", Role: "viewer", PublicKey: "ssh-ed25519 invalid"},
+		{Subject: "alice", Role: "viewer", AuthScheme: "other"},
+		{Subject: "alice", Role: "approver", AuthScheme: macScheme},
+		{Subject: "alice", Role: "viewer", AuthScheme: macScheme, PublicKey: "bad"},
+	} {
+		if _, err := c.KeysRequestAdd(ctx, req, idemID); !errors.Is(err, ErrInput) {
+			t.Fatal(req, err)
+		}
+	}
+	for _, reason := range []string{"", "bad\n", strings.Repeat("x", 257)} {
+		if _, err := c.KeysRevoke(ctx, "key", reason, idemID); !errors.Is(err, ErrInput) {
 			t.Fatal(err)
+		}
+	}
+	if _, err := c.BreakerRequestOverride(ctx, "bad", "bad", "test", idemID); !errors.Is(err, ErrInput) {
+		t.Fatal(err)
+	}
+	if _, err := c.BreakerApproveOverride(ctx, "bad", "test", idemID); !errors.Is(err, ErrInput) {
+		t.Fatal(err)
+	}
+	if _, err := c.KeysApproveAdd(ctx, "bad", "test", idemID); !errors.Is(err, ErrInput) {
+		t.Fatal(err)
+	}
+	if _, err := c.KeysRevoke(ctx, "bad/id", "test", idemID); !errors.Is(err, ErrInput) {
+		t.Fatal(err)
+	}
+	for _, msg := range []proto.Message{&pb.ListAuditRecordsResponse{Items: []*pb.AuditRecord{{}}}, &pb.RequestKeyResponse{}, &pb.ApproveBreakerOverrideResponse{}, &pb.ListKeysResponse{Items: []*pb.Key{{}}}} {
+		if _, err := rpcResult(msg); !errors.Is(err, ErrResponse) {
+			t.Fatal(msg, err)
+		}
+	}
+	audit := `{"items":[{"record_id":"` + idemID + `","recorded_at":"2026-12-28T00:00:00Z","actor":"local-host-admin","key_id":"","action":"bootstrap.import_keys","operation":"bootstrap.import_keys","outcome":"denied","request_id":"` + idemID + `","wire_protocol":"local","error_reason":"SOD_SAME_PRINCIPAL"}],"next_cursor":""}`
+	if !validResponse(&pb.ListAuditRecordsResponse{}, []byte(audit)) {
+		t.Fatal(audit)
+	}
+	for _, field := range []string{idemID, "2026-12-28T00:00:00Z", "local-host-admin", "denied", "SOD_SAME_PRINCIPAL", "bootstrap.import_keys", `"local"`} {
+		if validResponse(&pb.ListAuditRecordsResponse{}, []byte(strings.Replace(audit, field, "bad", 1))) {
+			t.Fatal(field)
+		}
+	}
+}
+
+const (
+	keyJSON      = `{"key_id":"key","principal":"alice","role":"viewer","auth_scheme":"ed25519","state":"active","created_at":"2026-12-28T00:00:00Z"}`
+	overrideJSON = `{"request_id":"` + idemID + `","key":{"country":"NO","target":"file","instance":"default","family":"ipv4","policy":"aggregate"},"state":"pending","candidate_sha256":"` + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + `","requested_by":"alice","request_reason":"test","requested_at":"2026-12-28T00:00:00Z","expires_at":"2026-12-28T00:15:00Z"}`
+)
+
+func TestMutationBodies(t *testing.T) {
+	cfg, cert, key := certificates(t)
+	bodies := map[string]string{}
+	var mu sync.Mutex
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		verifyHeaders(t, r.Method+" "+r.RequestURI, body, r.Header.Get)
+		mu.Lock()
+		defer mu.Unlock()
+		if first, ok := bodies[r.URL.Path]; ok && first != string(body) {
+			t.Error("body changed", r.URL.Path)
+		}
+		bodies[r.URL.Path] = string(body)
+		reply := keyJSON
+		if strings.HasPrefix(r.URL.Path, "/v1/breaker/") {
+			reply = overrideJSON
+		}
+		if _, err = io.WriteString(w, reply); err != nil {
+			t.Error(err)
+		}
+	}))
+	srv.TLS = cfg
+	srv.StartTLS()
+	defer srv.Close()
+	c, err := New(t.Context(), srv.URL, trace, identity(), cert, cert, key)
+	check(t, err)
+	defer func() { check(t, c.Close()) }()
+	for range 20 {
+		exerciseMutations(t, c)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) != 5 {
+		t.Fatal(len(bodies))
+	}
+}
+
+func TestAdminNullFields(t *testing.T) {
+	audit := `{"record_id":"` + idemID + `","recorded_at":"2026-12-28T00:00:00Z","actor":"alice","key_id":"key","operation":"georoute.v1.ControlPlaneService.GetStatus","outcome":"failed","request_id":"` + idemID + `","wire_protocol":"http-json"}`
+	for _, tc := range []struct {
+		out          proto.Message
+		item, fields string
+		page         bool
+	}{
+		{&pb.ListAuditRecordsResponse{}, audit, "action reason resource error_reason", true},
+		{&pb.RequestBreakerOverrideResponse{}, overrideJSON, "decided_by decision_reason", false},
+		{&pb.ListKeysResponse{}, keyJSON, "public_key requested_by approved_by request_id", true},
+		{&pb.ApproveKeyResponse{}, keyJSON, "public_key requested_by approved_by request_id", false},
+	} {
+		decode := func(item string) error {
+			if tc.page {
+				item = `{"items":[` + item + `],"next_cursor":""}`
+			}
+			_, err := decodeHTTP(http.StatusOK, []byte(item), tc.out)
+			return err
+		}
+		check(t, decode(tc.item))
+		for field := range strings.FieldsSeq(tc.fields) {
+			if err := decode(`{"` + field + `":null,` + tc.item[1:]); !errors.Is(err, ErrResponse) {
+				t.Fatal(field, err)
+			}
 		}
 	}
 }

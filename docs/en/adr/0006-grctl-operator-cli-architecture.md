@@ -1,7 +1,7 @@
 ---
 owner: "@dantte-lp"
 last_reviewed: "2026-12-28"
-status: "proposed"
+status: "accepted"
 date: "2026-12-28"
 doc_type: "adr"
 template: "../templates/adr.md"
@@ -11,8 +11,9 @@ template: "../templates/adr.md"
 
 This record is for maintainers and contributors who build the operator command-line interface (CLI) `grctl`. It fixes the package boundaries, the transport and the dependencies of the CLI. After reading it, you can implement `grctl` without a change to the `georoute` daemon binary.
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-28
+- The CLI implementation in `main` is complete upon merge of #61.
 
 The [grctl CLI reference](../specs/grctl-cli.md) defines every command, flag, exit code and security rule. This record gives the reasons.
 
@@ -31,6 +32,8 @@ stateDiagram-v2
 ```
 
 ## Context
+
+The following points describe the system at the time of the decision, before implementation. The implementation is now in `main`.
 
 - Operators control `georoute` with process flags and read its state from logs, probes and metrics. The repository has no remote control interface.
 - Issue #48 defines the control plane API contract. Issues #54, #49 and #55 implement the server. Issue #59 defines this contract. Issues #60 and #61 implement the CLI.
@@ -211,7 +214,7 @@ The first diagram shows the current trust zones of `georoute`, Zone 0 to Zone 3.
 
 ![Trust boundaries of georoute](../../assets/threat-model-boundaries.svg)
 
-The second diagram, from issue #48, shows the control plane zones, Zone C0 to Zone C4. `grctl` is in Zone C0. This record must not move from `proposed` to `accepted` before this diagram is in the branch `main`.
+The second diagram, from issue #48, shows the control plane zones, Zone C0 to Zone C4. `grctl` is in Zone C0. The diagram is in `main`.
 
 ![Trust boundaries of the georoute control plane API](../../assets/control-plane-trust-boundaries.svg)
 

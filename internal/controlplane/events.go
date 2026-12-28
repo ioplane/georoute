@@ -193,7 +193,7 @@ func wireEvent(v Event) (*pb.WatchEventsResponse, error) {
 	var w wireNumbers
 	e := &pb.Event{
 		EventId: v.EventID, Country: v.Country, OccurredAt: wireTime(v.OccurredAt),
-		Type: pb.EventType(pb.EventType_value["EVENT_TYPE_"+wireEnum(v.Type)]),
+		Type: pb.EventType(enumValue(pb.EventType_value, "EVENT_TYPE_", v.Type)),
 	}
 	switch {
 	case v.Run != nil:

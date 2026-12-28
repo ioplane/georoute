@@ -8,10 +8,6 @@ import (
 	"io"
 	"math/big"
 	"regexp"
-	"unicode"
-	"unicode/utf8"
-
-	"golang.org/x/crypto/ssh"
 
 	"github.com/spf13/cobra"
 
@@ -121,12 +117,9 @@ func ReadPublicKey(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	line := bytes.TrimSuffix(raw, []byte{'\n'})
-	key, _, options, rest, err := ssh.ParseAuthorizedKey(line)
-	if err != nil || !utf8.Valid(line) || bytes.IndexFunc(line, unicode.IsControl) >= 0 ||
-		!bytes.HasPrefix(line, []byte(ssh.KeyAlgoED25519+" ")) || key.Type() != ssh.KeyAlgoED25519 ||
-		len(options) != 0 || len(rest) != 0 {
+	line := string(raw)
+	if !client.ValidPublicKey(line) {
 		return "", invalid("public-key-file")
 	}
-	return string(line), nil
+	return line, nil
 }

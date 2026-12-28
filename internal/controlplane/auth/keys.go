@@ -211,6 +211,7 @@ func (s *Store) ApproveKey(id, approver string) (KeyRecord, error) {
 	case key.State != KeyStatePending:
 		return KeyRecord{}, failure(ReasonRequestNotPending)
 	}
+	key.ExpiresAt = time.Time{}
 	key.State, key.ApprovedBy, key.KeyID = KeyStateActive, approver, uuid.NewString()
 	if key.AuthScheme == AuthSchemeHKDFHMACSHA256 {
 		if err := s.installSecret(key); err != nil {
@@ -279,6 +280,7 @@ func (s *Store) revoke(id string) error {
 	if !ok {
 		return failure(ReasonNotFound)
 	}
+	key.ExpiresAt = time.Time{}
 	key.State, key.RevokedAt = KeyStateRevoked, s.options.Clock().UTC()
 	if _, err := s.commitKey(key); err != nil {
 		return err

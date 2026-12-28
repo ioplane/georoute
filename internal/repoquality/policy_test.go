@@ -812,7 +812,9 @@ func TestCheckGoArchitectureBoundariesAndDomainPurity(t *testing.T) {
 	writeGo("internal/cover/cover.go", "package cover\nfunc X() {}\n")
 	writeGo("internal/app/app.go", "package app\nimport _ \"github.com/ioplane/georoute/internal/cover\"\nfunc Run() {}\n")
 
-	cleanFiles := []string{"cmd/georoute/main.go", "internal/cover/cover.go", "internal/app/app.go"}
+	const importClient = "package controlplane\nimport _ \"github.com/ioplane/georoute/internal/controlplane/client\"\n"
+	writeGo("internal/controlplane/api_test.go", importClient)
+	cleanFiles := []string{"cmd/georoute/main.go", "internal/cover/cover.go", "internal/app/app.go", "internal/controlplane/api_test.go"}
 	diags, err := CheckGoArchitecture(dir, cleanFiles)
 	if err != nil || len(diags) != 0 {
 		t.Fatalf("valid architecture rejected: diags=%v err=%v", diags, err)
@@ -825,7 +827,9 @@ func TestCheckGoArchitectureBoundariesAndDomainPurity(t *testing.T) {
 	// 3. Generic package name declaration must fail no-generic-package-name.
 	writeGo("internal/extras/bad_pkg.go", "package utils\n")
 
+	writeGo("internal/controlplane/api.go", importClient)
 	badFiles := slices.Concat(cleanFiles, []string{
+		"internal/controlplane/api.go",
 		"internal/cover/bad_io.go",
 		"internal/ripe/bad_edge.go",
 		"internal/extras/bad_pkg.go",
@@ -834,7 +838,7 @@ func TestCheckGoArchitectureBoundariesAndDomainPurity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CheckGoArchitecture error: %v", err)
 	}
-	if len(diags) != 3 {
-		t.Fatalf("expected 3 architecture diagnostics, got %d: %v", len(diags), diags)
+	if len(diags) != 4 {
+		t.Fatalf("expected 4 architecture diagnostics, got %d: %v", len(diags), diags)
 	}
 }

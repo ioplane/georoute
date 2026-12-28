@@ -23,30 +23,32 @@ func wireReason(r auth.ErrorReason) pb.ErrorReason {
 	return pb.ErrorReason(pb.ErrorReason_value["ERROR_REASON_"+string(r)])
 }
 
-func wireEnum[T ~string](v T) string { return strings.ToUpper(strings.ReplaceAll(string(v), "-", "_")) }
+func enumValue(values map[string]int32, prefix, value string) int32 {
+	return values[prefix+strings.ToUpper(strings.ReplaceAll(value, "-", "_"))]
+}
 
 func wireTarget(v TargetKind) pb.TargetKind {
-	return pb.TargetKind(pb.TargetKind_value["TARGET_KIND_"+wireEnum(v)])
+	return pb.TargetKind(enumValue(pb.TargetKind_value, "TARGET_KIND_", string(v)))
 }
 
 func wireFamily(v string) pb.AddressFamily {
-	return pb.AddressFamily(pb.AddressFamily_value["ADDRESS_FAMILY_"+wireEnum(v)])
+	return pb.AddressFamily(enumValue(pb.AddressFamily_value, "ADDRESS_FAMILY_", v))
 }
 
 func wirePolicy(v string) pb.PolicyGroup {
-	return pb.PolicyGroup(pb.PolicyGroup_value["POLICY_GROUP_"+wireEnum(v)])
+	return pb.PolicyGroup(enumValue(pb.PolicyGroup_value, "POLICY_GROUP_", v))
 }
 
 func wireScheme(v auth.AuthScheme) pb.AuthScheme {
-	return pb.AuthScheme(pb.AuthScheme_value["AUTH_SCHEME_"+wireEnum(v)])
+	return pb.AuthScheme(enumValue(pb.AuthScheme_value, "AUTH_SCHEME_", string(v)))
 }
-func wireRole(v auth.Role) pb.Role { return pb.Role(pb.Role_value["ROLE_"+wireEnum(v)]) }
+func wireRole(v auth.Role) pb.Role { return pb.Role(enumValue(pb.Role_value, "ROLE_", string(v))) }
 func wireState(v auth.KeyState) pb.KeyState {
-	return pb.KeyState(pb.KeyState_value["KEY_STATE_"+wireEnum(v)])
+	return pb.KeyState(enumValue(pb.KeyState_value, "KEY_STATE_", string(v)))
 }
 
 func wireOverrideState(v string) pb.OverrideState {
-	return pb.OverrideState(pb.OverrideState_value["OVERRIDE_STATE_"+wireEnum(v)])
+	return pb.OverrideState(enumValue(pb.OverrideState_value, "OVERRIDE_STATE_", v))
 }
 
 func optional(v string) *string {
@@ -88,8 +90,9 @@ func (w *wireNumbers) wireRun(r *Run) *pb.Run {
 	}
 	return &pb.Run{
 		RunId: r.RunID, Country: r.Country, Target: wireTarget(r.Target), DryRun: r.DryRun,
-		State: pb.RunState(pb.RunState_value["RUN_STATE_"+wireEnum(r.State)]), FailureReason: wireReason(r.FailureReason),
-		AcceptedAt: wireTime(r.AcceptedAt), StartedAt: wireTime(r.StartedAt), FinishedAt: wireTime(r.FinishedAt),
+		State:         pb.RunState(enumValue(pb.RunState_value, "RUN_STATE_", r.State)),
+		FailureReason: wireReason(r.FailureReason),
+		AcceptedAt:    wireTime(r.AcceptedAt), StartedAt: wireTime(r.StartedAt), FinishedAt: wireTime(r.FinishedAt),
 		Ipv4Prefixes: w.count(r.IPv4Prefixes), Ipv6Prefixes: w.count(r.IPv6Prefixes),
 	}
 }
@@ -97,7 +100,7 @@ func (w *wireNumbers) wireRun(r *Run) *pb.Run {
 func (w *wireNumbers) wireDestination(t Target) *pb.Target {
 	return &pb.Target{
 		Target: wireTarget(t.Target), Country: t.Country, Instance: t.Instance,
-		Mode:    pb.TargetMode(pb.TargetMode_value["TARGET_MODE_"+wireEnum(t.Mode)]),
+		Mode:    pb.TargetMode(enumValue(pb.TargetMode_value, "TARGET_MODE_", string(t.Mode))),
 		LastRun: w.wireRun(t.LastRun), LastCommitAt: wireTime(t.LastCommitAt),
 	}
 }
@@ -127,7 +130,7 @@ func wireDecision(d *BreakerDecision) *pb.BreakerDecision {
 	}
 	return &pb.BreakerDecision{
 		Allowed: d.Allowed, Overridden: d.Overridden,
-		Reason:    pb.BreakerReason(pb.BreakerReason_value["BREAKER_REASON_"+wireEnum(d.Reason)]),
+		Reason:    pb.BreakerReason(enumValue(pb.BreakerReason_value, "BREAKER_REASON_", d.Reason)),
 		DropRatio: optional(d.DropRatio), ChurnRatio: optional(d.ChurnRatio), CandidateSha256: d.CandidateSHA256,
 		DecidedAt: wireTime(d.DecidedAt),
 	}
@@ -154,7 +157,14 @@ func wireOverride(v BreakerOverride) *pb.BreakerOverride {
 	}
 }
 
+func filterKeyExpiry(v *auth.KeyRecord) {
+	if v.State != auth.KeyStatePending && v.State != auth.KeyStateExpired {
+		v.ExpiresAt = time.Time{}
+	}
+}
+
 func wireKey(v auth.KeyRecord) *pb.Key {
+	filterKeyExpiry(&v)
 	return &pb.Key{
 		KeyId: v.KeyID, RequestId: v.RequestID, Principal: v.Principal, Role: wireRole(v.Role),
 		AuthScheme: wireScheme(v.AuthScheme), PublicKey: v.PublicKey, State: wireState(v.State), RequestedBy: v.RequestedBy,
@@ -167,9 +177,9 @@ func wireAudit(v auth.AuditRecord) *pb.AuditRecord {
 	return &pb.AuditRecord{
 		RecordId: v.RecordID, RecordedAt: wireTime(v.RecordedAt), Actor: v.Actor, KeyId: v.KeyID,
 		Action: v.Action, Operation: string(v.Operation),
-		Outcome:     pb.AuditOutcome(pb.AuditOutcome_value["AUDIT_OUTCOME_"+wireEnum(v.Outcome)]),
+		Outcome:     pb.AuditOutcome(enumValue(pb.AuditOutcome_value, "AUDIT_OUTCOME_", string(v.Outcome))),
 		ErrorReason: wireReason(v.ErrorReason), Reason: v.Reason, RequestId: v.RequestID, Resource: v.Resource,
-		WireProtocol: pb.WireProtocol(pb.WireProtocol_value["WIRE_PROTOCOL_"+wireEnum(v.WireProtocol)]),
+		WireProtocol: pb.WireProtocol(enumValue(pb.WireProtocol_value, "WIRE_PROTOCOL_", string(v.WireProtocol))),
 	}
 }
 

@@ -7,12 +7,10 @@ import (
 	"crypto/x509"
 	"encoding/json/v2"
 	"encoding/pem"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -79,16 +77,14 @@ var tracePattern = regexp.MustCompile(`^00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f
 
 // New opens a pinned TLS transport or a restricted local socket.
 func New(ctx context.Context, endpoint, trace string, id Identity, ca, cert, key []byte) (*Client, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("connect: %w", err)
+	}
 	c, err := openTransport(endpoint, trace, ca, cert, key)
 	if err != nil {
 		return nil, err
 	}
 	c.id.Identity = id
-	if id.Master == nil && os.Getenv("SSH_AUTH_SOCK") == "" && id.ReadIdentity != nil {
-		if err = c.id.unlock(ctx); err != nil {
-			return nil, errors.Join(err, c.Close())
-		}
-	}
 	return c, nil
 }
 

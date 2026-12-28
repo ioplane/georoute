@@ -1,7 +1,7 @@
 ---
 owner: "@dantte-lp"
 last_reviewed: "2026-12-28"
-status: "proposed"
+status: "accepted"
 date: "2026-12-28"
 doc_type: "adr"
 template: "../templates/adr.md"
@@ -11,8 +11,9 @@ template: "../templates/adr.md"
 
 This record is for maintainers and contributors who build the `georoute` control plane server. It fixes the package boundaries, the wire contracts and the security decisions of the control plane API. After reading it, you can implement the server without a change to the routing slices.
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-28
+- The control plane server is implemented in `main`.
 
 The [control plane API reference](../specs/control-plane-api.md) defines each operation, status and limit. This record gives the decisions and their reasons.
 
@@ -31,6 +32,8 @@ stateDiagram-v2
 ```
 
 ## Context
+
+The following points describe the system at the time of the decision, before implementation. The implementation is now in `main`.
 
 - `georoute` has no remote control interface. Operators use process flags, logs, probes and metrics.
 - [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) defines four package tiers. Tier 1 slices do not import each other's targets or sources. `internal/app` composes them in Tier 2.

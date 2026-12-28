@@ -236,7 +236,7 @@ func matchesHTTP(t *testing.T, data []byte, httpReq, rpcReq, out proto.Message) 
 		items := roleJSON[page[auth.AuditRecord]](t, data).Items
 		return len(items) > 0 && slices.EqualFunc(items, v.GetItems(), func(a auth.AuditRecord, r *pb.AuditRecord) bool {
 			return a.RecordID == r.GetRecordId() && a.Actor == r.GetActor() && string(a.Operation) == r.GetOperation() &&
-				"AUDIT_OUTCOME_"+wireEnum(a.Outcome) == r.GetOutcome().String()
+				"AUDIT_OUTCOME_"+strings.ToUpper(string(a.Outcome)) == r.GetOutcome().String()
 		})
 	case *pb.ListKeysResponse:
 		items := roleJSON[page[auth.KeyRecord]](t, data).Items
