@@ -48,8 +48,8 @@ stateDiagram-v2
 | [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) | Декомпозиция монолитного пакета на четырёхуровневые вертикальные срезы | Принято | 2026-12-26 |
 | [ADR-0004](0004-gobgp-feed-schema-v2-multi-policy.md) | Публикуйте группы политик в фиде GoBGP Schema v2 | Принято | 2026-12-28 |
 | [ADR-0005](0005-ocserv-split-tunnel-export-contract.md) | Экспортируйте маршруты split-tunnel для ocserv подписанным профилем в режиме render | Принято | 2026-12-28 |
-| [ADR-0006](0006-grctl-operator-cli-architecture.md) | Собирайте операторский CLI grctl отдельным бинарным файлом поверх единого контракта Protobuf | Предложено | 2026-12-28 |
-| [ADR-0007](0007-control-plane-api-contract.md) | Предоставляйте control plane через один контракт Protobuf, два транспорта и один путь политики | Предложено | 2026-12-28 |
+| [ADR-0006](0006-grctl-operator-cli-architecture.md) | Собирайте операторский CLI grctl отдельным бинарным файлом поверх единого контракта Protobuf | Принято | 2026-12-28 |
+| [ADR-0007](0007-control-plane-api-contract.md) | Предоставляйте control plane через один контракт Protobuf, два транспорта и один путь политики | Принято | 2026-12-28 |
 
 Следующий свободный номер — `0008`.
 

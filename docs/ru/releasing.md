@@ -131,16 +131,29 @@ podman run --rm --memory=2g --cpus=2 --pids-limit=256 \
 
 ### Файлы выпуска
 
-| ОС | Архитектуры | Файлы |
-|---|---|---|
-| Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
-| FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` для `pkg(8)` |
-| OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| Программа | ОС | Архитектуры | Файлы |
+|---|---|---|---|
+| `georoute` | Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| `georoute` | FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` для `pkg(8)` |
+| `georoute` | OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| `grctl` | Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| `grctl` | FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` для `pkg(8)` |
+| `grctl` | OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| `grctl` | Windows (`windows`) | `amd64`, `arm64` | `.zip` |
 
-Каждый архив и пакет содержит `georoute.1.gz`. В GitHub Releases также доступны
-`SHA256SUMS` и две спецификации состава ПО (SBOM) для каждого архива в форматах CycloneDX и SPDX.
+Выпуски после `v2.3.0` содержат `grctl`. Каждый архив и пакет содержит страницу руководства своей программы, `georoute.1.gz` или `grctl.1.gz`.
+В GitHub Releases также доступны `SHA256SUMS` и две спецификации состава ПО (SBOM) для каждого архива в форматах CycloneDX и SPDX.
 
-В [конфигурации GoReleaser](../../.goreleaser.yml) только пакеты `.deb` и `.rpm` зависят от systemd. В архивах Linux руководство находится в `usr/share/man/man1/`, в остальных архивах — в `share/man/man1/`. Пакеты FreeBSD устанавливают файлы в `/usr/local`. Проверьте наличие обоих файлов `georoute_<ver>_freebsd_amd64.pkg` и `georoute_<ver>_freebsd_arm64.pkg` в GitHub Release и `SHA256SUMS`.
+В [конфигурации GoReleaser](../../.goreleaser.yml) только пакеты `.deb` и `.rpm` программы `georoute` зависят от systemd. В архивах `georoute` для Linux руководство находится в `usr/share/man/man1/`. Во всех остальных архивах, включая каждый архив `grctl`, оно находится в `share/man/man1/`. Пакеты FreeBSD устанавливают файлы в `/usr/local`.
+
+Проверьте наличие этих пакетов FreeBSD в GitHub Release и `SHA256SUMS`. Файлы `grctl` относятся только к выпускам после `v2.3.0`.
+
+```text
+georoute_<ver>_freebsd_amd64.pkg
+georoute_<ver>_freebsd_arm64.pkg
+grctl_<ver>_freebsd_amd64.pkg
+grctl_<ver>_freebsd_arm64.pkg
+```
 
 ### Проверка SLSA Build Provenance и подписей Cosign
 
@@ -213,7 +226,7 @@ pkg add georoute_<ver>_freebsd_amd64.pkg
 man georoute
 ```
 
-Пакет FreeBSD содержит пример `/usr/local/etc/georoute/georoute.env.example`. Передайте переменные окружения процессу явно. Создайте `/var/db/georoute` с правами `0700` для учётной записи службы. Выберите один способ запуска. Для периодического обновления через [daemon(8)](https://man.freebsd.org/cgi/man.cgi?query=daemon&sektion=8) выполните команду от имени этой учётной записи.
+Пакет `georoute` для FreeBSD содержит пример `/usr/local/etc/georoute/georoute.env.example`. Передайте переменные окружения процессу явно. Создайте `/var/db/georoute` с правами `0700` для учётной записи службы. Выберите один способ запуска. Для периодического обновления через [daemon(8)](https://man.freebsd.org/cgi/man.cgi?query=daemon&sektion=8) выполните команду от имени этой учётной записи.
 
 ```bash
 daemon -o /var/db/georoute/log /usr/local/bin/georoute --country=UZ --target=file --mode=render --refresh-interval=12h --lock-file=/var/db/georoute/uz.lock --cache-file=/var/db/georoute/uz.json.gz --last-success-file=/var/db/georoute/uz.ok --target-output=/var/db/georoute/uz.txt
@@ -253,7 +266,9 @@ daemon -o /var/db/georoute/log /usr/local/bin/georoute --country=UZ --target=fil
    Перед `goreleaser release --clean` задание `publish` проверяет, что тег по-прежнему указывает на тот же 40-символьный SHA (`REQUIRE_EXPECTED_SHA=true`).
 2. Проверьте полноту опубликованного комплекта артефактов перед закрытием релизного гейта:
    - Проверьте подписи Cosign и аттестации SLSA Build Provenance по инструкции выше. Пропускайте Helm только для тегов без чарта.
-   - Скачайте `SHA256SUMS`, восемь архивов `.tar.gz`, восемь пакетов Linux, оба пакета FreeBSD и остальные файлы из `SHA256SUMS` из GitHub Release и выполните `sha256sum -c SHA256SUMS`.
+   - Скачайте из GitHub Release файл `SHA256SUMS` и все перечисленные в нём файлы. Выполните `sha256sum -c SHA256SUMS`.
+   - Проверьте наличие файлов `georoute`: восемь архивов `.tar.gz`, восемь пакетов Linux и два пакета FreeBSD.
+   - Для выпусков после `v2.3.0` проверьте наличие файлов `grctl`: восемь архивов `.tar.gz`, два архива `.zip`, восемь пакетов Linux и два пакета FreeBSD.
    - Убедитесь, что для каждого архива приложены непустые CycloneDX (`.cdx.json`) и SPDX (`.spdx.json`) SBOM.
    - Откройте проверенный индекс OCI командой `docker buildx imagetools inspect 'ghcr.io/ioplane/georoute@sha256:<digest>'`. Подтвердите дайджесты для `linux/amd64` и `linux/arm64`.
 3. Синхронизируйте ветку `main` и тег `vX.Y.Z` обратно в `origin` и проверьте совпадение SHA ветки и тега в закреплённом контейнере:

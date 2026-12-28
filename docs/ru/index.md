@@ -60,14 +60,14 @@ flowchart LR
 | Задача | Документ |
 |---|---|
 | Найти флаги CLI, переменные `GEOROUTE_*` и коды выхода | [configuration.md](configuration.md) |
-| Найти пробы HTTP, метрики Prometheus и поля журнала | [observability.md](observability.md) |
+| Найти пробы HTTP, метрики Prometheus и OpenMetrics 1.0, поля журнала и экспортёры OTLP/gRPC и OTLP/HTTP | [observability.md](observability.md) |
 | Объединить источники RIR, IPinfo, IPLocate, DB-IP, MRT, Geofeed и RPKI | [data-sources.md](data-sources.md) |
 | Подключить источник префиксов IP intelligence (TLS 1.3) | [ipintel-client.md](ipintel-client.md) |
 | Изучить контракт circuit breaker для деградации покрытия префиксов | [circuit-breaker.md](circuit-breaker.md) |
 | Найти поля, флаги и правила проверки фида GoBGP Schema v2 | [specs/gobgp-feed-schema-v2.md](specs/gobgp-feed-schema-v2.md) |
 | Найти директивы, флаги и бюджеты маршрутов split-tunnel для ocserv | [specs/ocserv-split-tunnel.md](specs/ocserv-split-tunnel.md) |
-| Найти запланированные команды, конфигурацию и коды выхода `grctl` | [specs/grctl-cli.md](specs/grctl-cli.md) |
-| Найти запланированные операции, роли и ошибки control plane API | [specs/control-plane-api.md](specs/control-plane-api.md) |
+| Найти команды, конфигурацию и коды выхода `grctl` | [specs/grctl-cli.md](specs/grctl-cli.md) |
+| Найти операции, роли и ошибки control plane API | [specs/control-plane-api.md](specs/control-plane-api.md) |
 | Уточнить термины и сокращения проекта | [glossary.md](glossary.md) |
 
 ## Стандарты и шаблоны
@@ -91,8 +91,8 @@ flowchart LR
 | Узнать, почему пакеты образуют четыре уровня | [ADR-0003](adr/0003-adopt-vertical-slice-package-architecture.md) |
 | Узнать, почему Schema v2 публикует группы политик (принято) | [ADR-0004](adr/0004-gobgp-feed-schema-v2-multi-policy.md) |
 | Узнать, почему GeoRoute создаёт только маршрутные профили ocserv с опциональной подписью (принято) | [ADR-0005](adr/0005-ocserv-split-tunnel-export-contract.md) |
-| Узнать, почему операторский CLI `grctl` — отдельный бинарный файл (предложено) | [ADR-0006](adr/0006-grctl-operator-cli-architecture.md) |
-| Узнать, почему у control plane API два транспорта и один путь политики (предложено) | [ADR-0007](adr/0007-control-plane-api-contract.md) |
+| Узнать, почему операторский CLI `grctl` — отдельный бинарный файл (принято) | [ADR-0006](adr/0006-grctl-operator-cli-architecture.md) |
+| Узнать, почему у control plane API два транспорта и один путь политики (принято) | [ADR-0007](adr/0007-control-plane-api-contract.md) |
 | Предложить сквозное изменение архитектуры (RFC) | [rfc/README.md](rfc/README.md) |
 
 Английская версия документации расположена зеркально в [../en/index.md](../en/index.md).

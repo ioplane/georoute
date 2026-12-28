@@ -19,7 +19,9 @@
 
 `georoute` is for operators of country-split exit nodes. It synchronizes the BGP control plane and the Linux `nftables` data plane without polluting the kernel's main FIB.
 
-GeoRoute reads one RIPE Stat or TLS 1.3 IP intelligence feed, or merges several sources. It computes the minimal CIDR cover and applies updates fail-closed to one target: local FRR + `nftables`, a GoBGP JSON feed, a plain CIDR file or a Cisco IOS XE router.
+GeoRoute reads one RIPE Stat or TLS 1.3 IP intelligence feed, or merges several sources. It computes the minimal CIDR cover and applies updates fail-closed to one target. The targets are local FRR + `nftables`, a GoBGP feed, an `ocserv` split-tunnel profile, a Cisco IOS XE router and a plain CIDR file.
+
+An optional control plane API and the separate command-line interface (CLI) `grctl` give operators authenticated access to the daemon.
 
 ## Key capabilities
 
@@ -29,29 +31,51 @@ GeoRoute reads one RIPE Stat or TLS 1.3 IP intelligence feed, or merges several 
 - **Separate control and data planes:** advertises country CIDRs in FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`). It steers packets in O(log n) through `nftables` interval sets (`inet pbr <cc>_v4`, `<cc>_v6`) and `fwmark` policy routing.
 - **Make-before-break safety:** checks the FRR candidate (`vtysh -C`) before it touches `nftables`, and updates `nft -f -` atomically before BGP origination. The `.georoute-frr.lock` file serializes country instances (`georoute@ru`, `georoute@uz`). GeoRoute also supports incremental `vtysh -f` delta batches.
 - **Fail-closed feed pipeline:** rejects empty feeds, `/0` default routes, unmasked CIDRs, symlinks (`O_NOFOLLOW`) and oversized streams. On transient upstream failures (`5xx`, `408`, `429`), it uses a CRC-verified gzipped cache.
-- **Authenticated rendering:** emits deterministic GoBGP JSON feeds with RFC 8785 JCS + HKDF-SHA-256 manifests and arbitrary-precision CIDR set diffs (`--max-drop-ratio`). For Cisco IOS XE, it renders prefix-list and route-map candidates and applies them over SSH with `known_hosts` verification.
-- **Observability:** HTTP is off by default. Use `--refresh-interval=12h --http-addr=127.0.0.1:9090` for
-  `/live`, `/ready`, and Prometheus `/metrics`. Each cycle has a `run_id` in JSON logs.
-  Only daemon mode supports HTTP. The optional `--enable-pprof` flag requires a loopback address.
+- **Five targets:** `--target` selects one output for each run.
+  - `frr` updates local FRR BGP and `nftables`.
+  - `gobgp-feed` renders a Schema v1 JSON feed, or a Schema v2 feed with policy groups in JSON or NDJSON.
+  - `ocserv` renders a split-tunnel route profile for one access group.
+  - `iosxe` renders Cisco IOS XE prefix-list and route-map candidates and applies them over SSH with `known_hosts` verification.
+  - `file` renders a plain CIDR list.
+- **Circuit breaker:** the optional `--circuit-breaker` flag protects all five targets. It blocks an update if the new cover differs too much from the last committed cover.
+- **Signed artifacts:** GeoRoute can sign GoBGP feeds and `ocserv` profiles with RFC 8785 JCS + HKDF-SHA-256 manifests. It also calculates arbitrary-precision CIDR set diffs (`--max-drop-ratio`).
+- **Control plane API:** gives remote access to the daemon through one Protobuf contract and its OpenAPI 3.2.1 document. All listeners are off by default.
+  - Transports: gRPC over TLS 1.3, HTTPS REST over TLS 1.3 and gRPC over a local Unix domain socket (UDS). The UDS listener checks peer credentials and requires Linux or macOS. Only gRPC streams events.
+  - Authentication: operators sign each request with an OpenSSH Ed25519 key. Automation uses HKDF-HMAC-SHA-256.
+  - Authorization: role-based access control (RBAC) defines five roles. Separation of duties (SoD) requires a second principal to approve a circuit breaker override or a new key.
+  - Request safety: the server rejects a reused nonce. The scope of mutation idempotency is `(principal, audience, operation, idempotency_key)`. The server keeps a completed record for at least 24 hours and returns the stored response to an identical retry. An append-only audit log records mutations and denials.
+- **Operator CLI `grctl`:** a separate binary that calls the control plane API over gRPC, HTTPS or UDS. It also verifies manifests and compares CIDR lists offline.
+- **Observability:** the HTTP server is off by default and requires daemon mode. Use `--refresh-interval=12h --http-addr=127.0.0.1:9090` to enable it. The optional `--enable-pprof` flag requires a loopback address.
+  - Probes: `/live` and `/ready`.
+  - Metrics: `/metrics` serves Prometheus text or OpenMetrics 1.0. OpenMetrics exemplars contain `trace_id` and `span_id`.
+  - Logs: JSON and text records contain a `run_id` for each cycle. GeoRoute redacts secrets.
+  - OpenTelemetry Protocol (OTLP): the optional `--otlp-endpoint` flag enables export of traces, metrics and logs over OTLP/gRPC or OTLP/HTTP. Export covers one-shot and periodic routing cycles. Offline manifest verification, CIDR diff and administrator key recovery exit before OTLP starts. The queues are bounded. Export is fail-open: a collector failure does not change the routing result.
 
 ## Architecture overview
 
-One verified prefix cover feeds one target per run: `frr` (default), `gobgp-feed`, `iosxe` or `file`. For the `frr` target, GeoRoute updates `nftables` before BGP.
+One verified prefix cover feeds one target per run: `frr` (default), `gobgp-feed`, `ocserv`, `iosxe` or `file`. For the `frr` target, GeoRoute updates `nftables` before BGP. In daemon mode, `grctl` can start a run through the control plane API.
 
 ![Control-plane and data-plane architecture of georoute](docs/assets/architecture-control-data-plane.svg)
 
 ```mermaid
 flowchart LR
-    Sources["Prefix sources"] --> Cover["Verified minimal cover"]
-    Cover --> Target{"Which target?"}
+    Grctl["grctl or automation"] -->|"gRPC, HTTPS or UDS"| Api["Control plane API"]
+    Api -->|"Starts a run"| Cycle
+    subgraph Cycle["GeoRoute cycle"]
+        Sources["Prefix sources"] --> Cover["Verified minimal cover"]
+        Cover --> Breaker["Optional circuit breaker"]
+        Breaker --> Target{"Which target?"}
+    end
     Target -->|"frr"| Nft["nftables sets"]
     Nft --> Bgp["FRR BGP"]
-    Target -->|"gobgp-feed"| Feed["GoBGP JSON feed"]
+    Target -->|"gobgp-feed"| Feed["GoBGP feed, Schema v1 or v2"]
+    Target -->|"ocserv"| Profile["ocserv split-tunnel profile"]
     Target -->|"iosxe"| Router["Cisco IOS XE"]
     Target -->|"file"| File["CIDR file"]
+    Cycle -.-> Signals["Probes, metrics, logs and optional OTLP"]
 ```
 
-The [architecture overview](docs/en/architecture/overview.md) describes the update order.
+The [architecture overview](docs/en/architecture/overview.md) describes the update order. The [control plane API reference](docs/en/specs/control-plane-api.md) describes the trust boundaries.
 
 ## Installation
 
@@ -59,16 +83,22 @@ The [architecture overview](docs/en/architecture/overview.md) describes the upda
 
 [Download release assets](https://github.com/ioplane/georoute/releases/latest)
 
-| OS | Architectures | Downloads |
-|---|---|---|
-| Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
-| FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` for `pkg(8)` |
-| OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| Program | OS | Architectures | Downloads |
+|---|---|---|---|
+| `georoute` | Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| `georoute` | FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` for `pkg(8)` |
+| `georoute` | OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| `georoute` | Linux containers and Kubernetes | `amd64`, `arm64` | OCI image, [Helm chart](docs/en/helm.md) |
+| `grctl` | Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| `grctl` | FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` for `pkg(8)` |
+| `grctl` | OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| `grctl` | Windows (`windows`) | `amd64`, `arm64` | `.zip` |
 
-Every archive and package includes `georoute.1.gz`. GitHub Releases also provides
-`SHA256SUMS` and two SBOMs per archive, one in CycloneDX format and one in SPDX format.
+Releases after `v2.3.0` include `grctl`. Each archive and package includes the manual page of its program, `georoute.1.gz` or `grctl.1.gz`.
+GitHub Releases also provides `SHA256SUMS` and two software bills of materials (SBOMs) per archive, one in CycloneDX format and one in SPDX format.
+The Cosign signature of `SHA256SUMS` and the SLSA Build Provenance attestations cover the files of both programs.
 
-Pull the multi-arch OCI image for `linux/amd64` and `linux/arm64`.
+Pull the multi-arch `georoute` OCI image for `linux/amd64` and `linux/arm64`.
 
 ```bash
 docker pull ghcr.io/ioplane/georoute:latest
@@ -207,6 +237,10 @@ make podman-ci
 | Data sources and API providers | [docs/en/data-sources.md](docs/en/data-sources.md) | [docs/ru/data-sources.md](docs/ru/data-sources.md) |
 | IP intelligence TLS 1.3 client | [docs/en/ipintel-client.md](docs/en/ipintel-client.md) | [docs/ru/ipintel-client.md](docs/ru/ipintel-client.md) |
 | Circuit breaker contract | [docs/en/circuit-breaker.md](docs/en/circuit-breaker.md) | [docs/ru/circuit-breaker.md](docs/ru/circuit-breaker.md) |
+| GoBGP feed Schema v2 reference | [docs/en/specs/gobgp-feed-schema-v2.md](docs/en/specs/gobgp-feed-schema-v2.md) | [docs/ru/specs/gobgp-feed-schema-v2.md](docs/ru/specs/gobgp-feed-schema-v2.md) |
+| ocserv split-tunnel profile reference | [docs/en/specs/ocserv-split-tunnel.md](docs/en/specs/ocserv-split-tunnel.md) | [docs/ru/specs/ocserv-split-tunnel.md](docs/ru/specs/ocserv-split-tunnel.md) |
+| grctl CLI reference | [docs/en/specs/grctl-cli.md](docs/en/specs/grctl-cli.md) | [docs/ru/specs/grctl-cli.md](docs/ru/specs/grctl-cli.md) |
+| Control plane API reference | [docs/en/specs/control-plane-api.md](docs/en/specs/control-plane-api.md) | [docs/ru/specs/control-plane-api.md](docs/ru/specs/control-plane-api.md) |
 | Glossary | [docs/en/glossary.md](docs/en/glossary.md) | [docs/ru/glossary.md](docs/ru/glossary.md) |
 | Documentation standard | [docs/en/standards/documentation.md](docs/en/standards/documentation.md) | [docs/ru/standards/documentation.md](docs/ru/standards/documentation.md) |
 | Document templates | [docs/en/templates/README.md](docs/en/templates/README.md) | [docs/ru/templates/README.md](docs/ru/templates/README.md) |

@@ -10,7 +10,7 @@ template: "../templates/reference.md"
 
 Справочник предназначен для разработчиков, которые реализуют control plane API `georoute`, и для авторов его клиентов. Он определяет каждую операцию, заголовок, предел, статус и роль API. Используйте его, чтобы реализовать сервер или клиент по контракту.
 
-> **Доступность:** Доступны HTTP/REST и gRPC поверх TLS 1.3, а также gRPC через UDS. По умолчанию все три сервера отключены. Клиент `grctl` запланирован в #60.
+> **Доступность:** Ветка `main` содержит сервер control plane (#54, #49, #55) и операторский CLI `grctl` (#60, #61). Сервер поддерживает HTTP/REST и gRPC поверх TLS 1.3, а также gRPC через UDS. По умолчанию все три точки приёма запросов отключены.
 
 Задайте положительный `--refresh-interval`, каталог `--control-plane-state-dir` и значение `--control-plane-audience`. Для `--control-plane-http-addr` и `--control-plane-grpc-addr` укажите адреса loopback. Для каждого TCP-сервера нужны `--control-plane-tls-cert` и `--control-plane-tls-key`. При первом запуске укажите `--control-plane-bootstrap-keys`. Для обязательной проверки сертификатов клиентов укажите `--control-plane-client-ca`. Размещайте ключи автоматизации в `--control-plane-secrets-dir`.
 

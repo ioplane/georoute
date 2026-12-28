@@ -232,7 +232,7 @@ Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk 
 | `--otlp-service-name` | `GEOROUTE_OTLP_SERVICE_NAME` | `georoute` | Resource service name, 1 to 128 printable ASCII characters. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Minimum level: `debug`, `info`, `warn`, or `error`. |
 
-HTTP/REST and gRPC over TLS 1.3 and gRPC over UDS are available. All three listeners are off by default. The `grctl` client is pending (#60).
+HTTP/REST and gRPC over TLS 1.3 and gRPC over UDS are available. All three listeners are off by default. The operator CLI [`grctl`](specs/grctl-cli.md) (#60, #61) is available on `main`.
 
 Set a positive `--refresh-interval`, `--control-plane-state-dir` and `--control-plane-audience`. Use loopback addresses for `--control-plane-http-addr` and `--control-plane-grpc-addr`. Either TCP listener requires `--control-plane-tls-cert` and `--control-plane-tls-key`. Use `--control-plane-bootstrap-keys` on first start. Set `--control-plane-client-ca` to require client certificates. Stage automation keys in `--control-plane-secrets-dir`.
 

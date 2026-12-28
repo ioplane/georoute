@@ -233,7 +233,7 @@ GeoRoute передаёт сохранённый `ETag` в `If-None-Match`, а `
 | `--otlp-service-name` | `GEOROUTE_OTLP_SERVICE_NAME` | `georoute` | Имя сервиса в ресурсе, от 1 до 128 печатных символов ASCII. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Уровень логирования: `debug`, `info`, `warn` или `error`. |
 
-Доступны HTTP/REST и gRPC поверх TLS 1.3, а также gRPC через UDS. По умолчанию все три сервера отключены. Клиент `grctl` запланирован в #60.
+Доступны HTTP/REST и gRPC поверх TLS 1.3, а также gRPC через UDS. По умолчанию все три сервера отключены. Операторский CLI [`grctl`](specs/grctl-cli.md) (#60, #61) доступен в ветке `main`.
 
 Задайте положительный `--refresh-interval`, каталог `--control-plane-state-dir` и значение `--control-plane-audience`. Для `--control-plane-http-addr` и `--control-plane-grpc-addr` укажите адреса loopback. Для каждого TCP-сервера нужны `--control-plane-tls-cert` и `--control-plane-tls-key`. При первом запуске укажите `--control-plane-bootstrap-keys`. Для обязательной проверки сертификатов клиентов укажите `--control-plane-client-ca`. Размещайте ключи автоматизации в `--control-plane-secrets-dir`.
 
@@ -281,7 +281,7 @@ GeoRoute заменяет `localhost` на `127.0.0.1` без DNS.
 | `--manifest-key-file` | `""` | подпись / проверка | Файл `0600` с 64 hex-символами ключа (приоритетнее `GEOROUTE_MANIFEST_KEY_HEX`). |
 | `--verify-manifest` / `--verify-feed` | `""` | офлайн-проверка | Проверить подлинность фида по манифесту и завершиться. |
 | `--diff-prev` / `--diff-next` / `--max-drop-ratio` | `""` | офлайн-сравнение | Вывести канонический JSON разности CIDR и проверить порог потерь `num/den`. |
-| `--iosxe-prefix-list` / `--iosxe-route-map` | производные | `iosxe` | Имена объектов `ip prefix-list` и `route-map` IOS XE. |
+| `--iosxe-prefix-list` / `--iosxe-route-map` | производные | `iosxe` | Имена объектов `ip prefix-list` (`PL-GEOROUTE-<CC>-V4`) и `route-map` IOS XE. |
 | `--iosxe-replace-prefix-list` | `false` | `iosxe` | Удалять каждый выбранный список перед его созданием. |
 | `--iosxe-route-map-seq` / `--iosxe-route-map-deny-seq` | `10` / `9999` | `iosxe` | Номера `permit` и `deny` правил в `route-map` (`permit < deny`). |
 | `--iosxe-static-next-hop` / `--iosxe-bgp-as` | `""` | `iosxe` | Генерация `ip route` и блока `redistribute static` в BGP. |

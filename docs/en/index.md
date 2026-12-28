@@ -60,14 +60,14 @@ flowchart LR
 | Task | Document |
 |---|---|
 | Look up CLI flags, `GEOROUTE_*` variables, and exit codes | [configuration.md](configuration.md) |
-| Look up HTTP probes, Prometheus metrics, and log fields | [observability.md](observability.md) |
+| Look up HTTP probes, Prometheus and OpenMetrics 1.0 metrics, log fields, and OTLP/gRPC and OTLP/HTTP exporters | [observability.md](observability.md) |
 | Combine RIR, IPinfo, IPLocate, DB-IP, MRT, Geofeed, and RPKI sources | [data-sources.md](data-sources.md) |
 | Integrate the TLS 1.3 IP intelligence feed source | [ipintel-client.md](ipintel-client.md) |
 | Read the circuit breaker contract for degraded prefix covers | [circuit-breaker.md](circuit-breaker.md) |
 | Look up GoBGP feed Schema v2 fields, flags, and validation rules | [specs/gobgp-feed-schema-v2.md](specs/gobgp-feed-schema-v2.md) |
 | Look up ocserv split-tunnel directives, flags, and route budgets | [specs/ocserv-split-tunnel.md](specs/ocserv-split-tunnel.md) |
-| Look up the planned `grctl` commands, configuration, and exit codes | [specs/grctl-cli.md](specs/grctl-cli.md) |
-| Look up the planned control plane API operations, roles, and errors | [specs/control-plane-api.md](specs/control-plane-api.md) |
+| Look up `grctl` commands, configuration, and exit codes | [specs/grctl-cli.md](specs/grctl-cli.md) |
+| Look up control plane API operations, roles, and errors | [specs/control-plane-api.md](specs/control-plane-api.md) |
 | Look up project terms and abbreviations | [glossary.md](glossary.md) |
 
 ## Standards and templates
@@ -91,8 +91,8 @@ The catalog contains the templates for [architecture](templates/architecture.md)
 | Read why packages form four tiers | [ADR-0003](adr/0003-adopt-vertical-slice-package-architecture.md) |
 | Read why Schema v2 publishes policy groups (accepted) | [ADR-0004](adr/0004-gobgp-feed-schema-v2-multi-policy.md) |
 | Read why GeoRoute renders route-only ocserv profiles with optional signed manifests (accepted) | [ADR-0005](adr/0005-ocserv-split-tunnel-export-contract.md) |
-| Read why the operator CLI `grctl` is a separate binary (proposed) | [ADR-0006](adr/0006-grctl-operator-cli-architecture.md) |
-| Read why the control plane API has two transports and one policy path (proposed) | [ADR-0007](adr/0007-control-plane-api-contract.md) |
+| Read why the operator CLI `grctl` is a separate binary (accepted) | [ADR-0006](adr/0006-grctl-operator-cli-architecture.md) |
+| Read why the control plane API has two transports and one policy path (accepted) | [ADR-0007](adr/0007-control-plane-api-contract.md) |
 | Propose a cross-cutting design change (RFC) | [rfc/README.md](rfc/README.md) |
 
 Russian translations mirror this tree 1:1 under [../ru/index.md](../ru/index.md).

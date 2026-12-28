@@ -227,6 +227,28 @@ and a protected CIDR list with
 .B \-\-gobgp\-family
 selects all (default), ipv4 or ipv6.
 .TP
+.B ocserv
+Render only.
+Write a split-tunnel route profile for one access group.
+Set
+.B \-\-mode=render
+and supply
+.BR \-\-ocserv\-group ,
+.B \-\-ocserv\-max\-routes
+and a protected CIDR list with
+.BR \-\-ocserv\-exclude\-file .
+.B \-\-ocserv\-family
+selects all (default), ipv4 or ipv6.
+.B \-\-ocserv\-mgmt\-cidrs
+accepts management CIDRs separated by commas or an absolute file path.
+.B \-\-ocserv\-max\-routes
+and
+.B \-\-ocserv\-max\-no\-routes
+(default 64) limit the total number of route and no\-route lines.
+Use
+.B \-\-manifest\-out
+to sign the profile.
+.TP
 .B iosxe
 Render a Cisco IOS XE candidate or apply it over SSH.
 For apply, configure

@@ -130,16 +130,29 @@ Hold the release pull request during development and run both required status ch
 
 ### Release assets
 
-| OS | Architectures | Downloads |
-|---|---|---|
-| Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
-| FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` for `pkg(8)` |
-| OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| Program | OS | Architectures | Downloads |
+|---|---|---|---|
+| `georoute` | Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| `georoute` | FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` for `pkg(8)` |
+| `georoute` | OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| `grctl` | Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| `grctl` | FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` for `pkg(8)` |
+| `grctl` | OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| `grctl` | Windows (`windows`) | `amd64`, `arm64` | `.zip` |
 
-Every archive and package includes `georoute.1.gz`. GitHub Releases also provides
-`SHA256SUMS` and two SBOMs per archive, one in CycloneDX format and one in SPDX format.
+Releases after `v2.3.0` include `grctl`. Each archive and package includes the manual page of its program, `georoute.1.gz` or `grctl.1.gz`.
+GitHub Releases also provides `SHA256SUMS` and two SBOMs per archive, one in CycloneDX format and one in SPDX format.
 
-In the [GoReleaser configuration](../../.goreleaser.yml), only `.deb` and `.rpm` depend on systemd. Linux archives place the manual under `usr/share/man/man1/`. Other archives use `share/man/man1/`. FreeBSD packages install under `/usr/local`. Check that both `georoute_<ver>_freebsd_amd64.pkg` and `georoute_<ver>_freebsd_arm64.pkg` appear in the GitHub Release and `SHA256SUMS`.
+In the [GoReleaser configuration](../../.goreleaser.yml), only the `georoute` `.deb` and `.rpm` packages depend on systemd. The Linux archives of `georoute` place the manual under `usr/share/man/man1/`. All other archives, including every `grctl` archive, use `share/man/man1/`. FreeBSD packages install under `/usr/local`.
+
+Check that these FreeBSD packages appear in the GitHub Release and `SHA256SUMS`. The `grctl` files apply only to releases after `v2.3.0`.
+
+```text
+georoute_<ver>_freebsd_amd64.pkg
+georoute_<ver>_freebsd_arm64.pkg
+grctl_<ver>_freebsd_amd64.pkg
+grctl_<ver>_freebsd_arm64.pkg
+```
 
 ### Verify SLSA Build Provenance and Cosign signatures
 
@@ -212,7 +225,7 @@ pkg add georoute_<ver>_freebsd_amd64.pkg
 man georoute
 ```
 
-The FreeBSD package includes `/usr/local/etc/georoute/georoute.env.example`. Pass environment variables to the process explicitly. Create `/var/db/georoute` with mode `0700` and the service account as owner. Choose one scheduler. For periodic updates with [daemon(8)](https://man.freebsd.org/cgi/man.cgi?query=daemon&sektion=8), run this command as the service account.
+The FreeBSD package of `georoute` includes `/usr/local/etc/georoute/georoute.env.example`. Pass environment variables to the process explicitly. Create `/var/db/georoute` with mode `0700` and the service account as owner. Choose one scheduler. For periodic updates with [daemon(8)](https://man.freebsd.org/cgi/man.cgi?query=daemon&sektion=8), run this command as the service account.
 
 ```bash
 daemon -o /var/db/georoute/log /usr/local/bin/georoute --country=UZ --target=file --mode=render --refresh-interval=12h --lock-file=/var/db/georoute/uz.lock --cache-file=/var/db/georoute/uz.json.gz --last-success-file=/var/db/georoute/uz.ok --target-output=/var/db/georoute/uz.txt
@@ -252,7 +265,9 @@ If `release-please` created tag `vX.Y.Z` and `goreleaser` failed partway through
    Before `goreleaser release --clean`, `publish` checks that the tag still resolves to the same 40-character SHA (`REQUIRE_EXPECTED_SHA=true`).
 2. Verify the complete published artifact bundle before closing the release gate:
    - Verify the Cosign bundles and SLSA Build Provenance as described above. Skip Helm only for tags without a chart.
-   - Download `SHA256SUMS`, all eight `.tar.gz` archives, eight Linux packages, both FreeBSD packages and all other files listed in `SHA256SUMS` from the GitHub Release and verify `sha256sum -c SHA256SUMS`.
+   - Download `SHA256SUMS` and all files that it lists from the GitHub Release. Run `sha256sum -c SHA256SUMS`.
+   - Confirm the `georoute` files: eight `.tar.gz` archives, eight Linux packages and two FreeBSD packages.
+   - For releases after `v2.3.0`, confirm the `grctl` files: eight `.tar.gz` archives, two `.zip` archives, eight Linux packages and two FreeBSD packages.
    - Confirm that CycloneDX (`.cdx.json`) and SPDX (`.spdx.json`) SBOMs are attached and non-empty for every archive.
    - Inspect the verified OCI index with `docker buildx imagetools inspect 'ghcr.io/ioplane/georoute@sha256:<digest>'`. Confirm the digests for `linux/amd64` and `linux/arm64`.
 3. Mirror `main` and tag `vX.Y.Z` back to `origin` and verify branch and tag SHA parity inside the pinned container:

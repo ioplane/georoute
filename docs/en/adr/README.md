@@ -43,8 +43,8 @@ Accepted records are immutable. A later change allocates a new number and marks 
 | [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) | Adopt four-tier vertical-slice package architecture | Accepted | 2026-12-26 |
 | [ADR-0004](0004-gobgp-feed-schema-v2-multi-policy.md) | Publish policy groups in GoBGP feed Schema v2 | Accepted | 2026-12-28 |
 | [ADR-0005](0005-ocserv-split-tunnel-export-contract.md) | Export ocserv split-tunnel routes as a signed render-only profile | Accepted | 2026-12-28 |
-| [ADR-0006](0006-grctl-operator-cli-architecture.md) | Build the operator CLI grctl as a separate binary over one Protobuf contract | Proposed | 2026-12-28 |
-| [ADR-0007](0007-control-plane-api-contract.md) | Expose the control plane through one Protobuf contract, two transports and one policy path | Proposed | 2026-12-28 |
+| [ADR-0006](0006-grctl-operator-cli-architecture.md) | Build the operator CLI grctl as a separate binary over one Protobuf contract | Accepted | 2026-12-28 |
+| [ADR-0007](0007-control-plane-api-contract.md) | Expose the control plane through one Protobuf contract, two transports and one policy path | Accepted | 2026-12-28 |
 
 The next free number is `0008`.
 

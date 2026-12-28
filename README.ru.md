@@ -19,7 +19,9 @@
 
 `georoute` предназначен для операторов выходных узлов с разделением трафика по странам. Он синхронизирует плоскость управления BGP и плоскость данных Linux `nftables` без засорения основной таблицы маршрутизации ядра (FIB).
 
-GeoRoute читает один фид RIPE Stat или IP intelligence (TLS 1.3) либо объединяет несколько источников. Он строит минимальное покрытие CIDR и применяет изменения fail-closed к одной цели: локальные FRR + `nftables`, JSON-фид GoBGP, текстовый список CIDR или маршрутизатор Cisco IOS XE.
+GeoRoute читает один фид RIPE Stat или IP intelligence (TLS 1.3) либо объединяет несколько источников. Он строит минимальное покрытие CIDR и применяет изменения fail-closed к одной цели. Доступные цели: локальные FRR + `nftables`, фид GoBGP, профиль split-tunnel для `ocserv`, маршрутизатор Cisco IOS XE и текстовый список CIDR.
+
+Необязательный control plane API и отдельный интерфейс командной строки (CLI) `grctl` дают операторам аутентифицированный доступ к демону.
 
 ## Ключевые возможности
 
@@ -29,29 +31,51 @@ GeoRoute читает один фид RIPE Stat или IP intelligence (TLS 1.3)
 - **Разделение control plane и data plane:** анонсирует префиксы страны через FRR BGP (`network <cidr> route-map MARK-<CC>-EXIT`). GeoRoute направляет трафик за O(log n) через interval-сеты `nftables` (`inet pbr <cc>_v4`, `<cc>_v6`) и `fwmark` policy routing.
 - **Безопасный порядок транзакций:** проверяет кандидата FRR (`vtysh -C`) до изменения `nftables` и атомарно обновляет `nft -f -` до анонса BGP. Файл `.georoute-frr.lock` упорядочивает экземпляры стран (`georoute@ru`, `georoute@uz`). GeoRoute также поддерживает инкрементальные дельты `vtysh -f`.
 - **Fail-closed защита входных данных:** отклоняет пустые фиды, маршруты по умолчанию `/0`, неканонические маски, символические ссылки (`O_NOFOLLOW`) и слишком большие потоки. При временных сбоях (`5xx`, `408`, `429`) использует gzip-кэш с проверкой CRC32.
-- **Аутентифицированные артефакты:** формирует детерминированные JSON-фиды GoBGP с манифестом RFC 8785 JCS + HKDF-SHA-256 и точную разность наборов CIDR (`--max-drop-ratio`). Для Cisco IOS XE создаёт кандидатов prefix-list и route-map и применяет их по SSH с проверкой `known_hosts`.
-- **Наблюдаемость:** по умолчанию HTTP выключен. Укажите `--refresh-interval=12h --http-addr=127.0.0.1:9090`
-  для доступа к `/live`, `/ready` и метрикам Prometheus на `/metrics`. В журналах JSON каждый цикл имеет свой `run_id`.
-  HTTP доступен только в режиме демона. Флаг `--enable-pprof` требует адреса loopback.
+- **Пять целей:** `--target` выбирает один результат для каждого запуска.
+  - `frr` обновляет локальные FRR BGP и `nftables`.
+  - `gobgp-feed` создаёт JSON-фид Schema v1 или фид Schema v2 с группами политик в JSON или NDJSON.
+  - `ocserv` создаёт профиль маршрутов split-tunnel для одной группы доступа.
+  - `iosxe` создаёт кандидатов prefix-list и route-map для Cisco IOS XE и применяет их по SSH с проверкой `known_hosts`.
+  - `file` создаёт текстовый список CIDR.
+- **Circuit breaker:** необязательный флаг `--circuit-breaker` защищает все пять целей. Он блокирует обновление, если новое покрытие слишком отличается от последнего зафиксированного.
+- **Подписанные артефакты:** GeoRoute может подписывать фиды GoBGP и профили `ocserv` манифестами RFC 8785 JCS + HKDF-SHA-256. Он также вычисляет точную разность наборов CIDR (`--max-drop-ratio`).
+- **Control plane API:** даёт удалённый доступ к демону через один контракт Protobuf и его документ OpenAPI 3.2.1. По умолчанию все серверы API отключены.
+  - Транспорты: gRPC поверх TLS 1.3, HTTPS REST поверх TLS 1.3 и gRPC через локальный Unix domain socket (UDS). Сервер UDS проверяет peer credentials и требует Linux или macOS. События передаёт только gRPC.
+  - Аутентификация: операторы подписывают каждый запрос ключом OpenSSH Ed25519. Автоматизация использует HKDF-HMAC-SHA-256.
+  - Авторизация: управление доступом на основе ролей (RBAC) определяет пять ролей. Разделение обязанностей (SoD) требует, чтобы второй principal одобрил override для circuit breaker или новый ключ.
+  - Безопасность запросов: сервер отклоняет повторный nonce. Область идемпотентности мутаций — `(principal, audience, operation, idempotency_key)`. Сервер хранит завершённую запись не менее 24 часов и возвращает сохранённый ответ на идентичный повтор. Журнал аудита с записью только в конец фиксирует мутации и отказы.
+- **Операторский CLI `grctl`:** отдельный бинарный файл, который вызывает control plane API через gRPC, HTTPS или UDS. Он также проверяет манифесты и сравнивает списки CIDR без сети.
+- **Наблюдаемость:** HTTP-сервер по умолчанию отключён и требует режима демона. Чтобы включить его, укажите `--refresh-interval=12h --http-addr=127.0.0.1:9090`. Необязательный флаг `--enable-pprof` требует адреса loopback.
+  - Пробы: `/live` и `/ready`.
+  - Метрики: `/metrics` отдаёт текст Prometheus или OpenMetrics 1.0. Exemplar OpenMetrics содержит `trace_id` и `span_id`.
+  - Журналы: записи JSON и текста содержат `run_id` каждого цикла. GeoRoute маскирует секреты.
+  - OpenTelemetry Protocol (OTLP): необязательный флаг `--otlp-endpoint` включает экспорт трассировок, метрик и журналов через OTLP/gRPC или OTLP/HTTP. Экспорт охватывает однократные и периодические циклы маршрутизации. Офлайн-проверка манифеста, сравнение CIDR и восстановление ключей администраторов завершаются до запуска OTLP. Размер очередей ограничен. Экспорт работает по принципу fail-open: сбой коллектора не меняет результат маршрутизации.
 
 ## Схема работы
 
-Одно проверенное покрытие префиксов поступает в одну цель за запуск: `frr` (по умолчанию), `gobgp-feed`, `iosxe` или `file`. Для цели `frr` GeoRoute обновляет `nftables` до BGP.
+Одно проверенное покрытие префиксов поступает в одну цель за запуск: `frr` (по умолчанию), `gobgp-feed`, `ocserv`, `iosxe` или `file`. Для цели `frr` GeoRoute обновляет `nftables` до BGP. В режиме демона `grctl` может начать запуск через control plane API.
 
 ![Архитектура control plane и data plane в georoute](docs/assets/architecture-control-data-plane.svg)
 
 ```mermaid
 flowchart LR
-    Sources["Источники префиксов"] --> Cover["Проверенное минимальное покрытие"]
-    Cover --> Target{"Какая цель?"}
+    Grctl["grctl или автоматизация"] -->|"gRPC, HTTPS или UDS"| Api["Control plane API"]
+    Api -->|"Начинает запуск"| Cycle
+    subgraph Cycle["Цикл GeoRoute"]
+        Sources["Источники префиксов"] --> Cover["Проверенное минимальное покрытие"]
+        Cover --> Breaker["Необязательный circuit breaker"]
+        Breaker --> Target{"Какая цель?"}
+    end
     Target -->|"frr"| Nft["Наборы nftables"]
     Nft --> Bgp["FRR BGP"]
-    Target -->|"gobgp-feed"| Feed["JSON-фид GoBGP"]
+    Target -->|"gobgp-feed"| Feed["Фид GoBGP, Schema v1 или v2"]
+    Target -->|"ocserv"| Profile["Профиль split-tunnel для ocserv"]
     Target -->|"iosxe"| Router["Cisco IOS XE"]
     Target -->|"file"| File["Файл CIDR"]
+    Cycle -.-> Signals["Пробы, метрики, журналы и необязательный OTLP"]
 ```
 
-[Обзор архитектуры](docs/ru/architecture/overview.md) описывает порядок обновления.
+[Обзор архитектуры](docs/ru/architecture/overview.md) описывает порядок обновления. [Справочник control plane API](docs/ru/specs/control-plane-api.md) описывает границы доверия.
 
 ## Установка
 
@@ -59,16 +83,22 @@ flowchart LR
 
 [Скачать файлы выпуска](https://github.com/ioplane/georoute/releases/latest)
 
-| ОС | Архитектуры | Файлы |
-|---|---|---|
-| Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
-| FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` для `pkg(8)` |
-| OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| Программа | ОС | Архитектуры | Файлы |
+|---|---|---|---|
+| `georoute` | Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| `georoute` | FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` для `pkg(8)` |
+| `georoute` | OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| `georoute` | Контейнеры Linux и Kubernetes | `amd64`, `arm64` | OCI-образ, [чарт Helm](docs/ru/helm.md) |
+| `grctl` | Linux (`linux`) | `amd64`, `arm64` | `.tar.gz`, `.deb`, `.rpm`, Alpine `.apk`, Arch Linux `.pkg.tar.zst` |
+| `grctl` | FreeBSD (`freebsd`) | `amd64`, `arm64` | `.tar.gz`, `.pkg` для `pkg(8)` |
+| `grctl` | OpenBSD (`openbsd`), macOS (`darwin`) | `amd64`, `arm64` | `.tar.gz` |
+| `grctl` | Windows (`windows`) | `amd64`, `arm64` | `.zip` |
 
-Каждый архив и пакет содержит `georoute.1.gz`. В GitHub Releases также доступны
-`SHA256SUMS` и две спецификации состава ПО (SBOM) для каждого архива в форматах CycloneDX и SPDX.
+Выпуски после `v2.3.0` содержат `grctl`. Каждый архив и пакет содержит страницу руководства своей программы, `georoute.1.gz` или `grctl.1.gz`.
+В GitHub Releases также доступны `SHA256SUMS` и две спецификации состава ПО (SBOM) для каждого архива в форматах CycloneDX и SPDX.
+Подпись Cosign для `SHA256SUMS` и аттестации SLSA Build Provenance охватывают файлы обеих программ.
 
-Скачайте мультиархитектурный OCI-образ для `linux/amd64` и `linux/arm64`.
+Скачайте мультиархитектурный OCI-образ `georoute` для `linux/amd64` и `linux/arm64`.
 
 ```bash
 docker pull ghcr.io/ioplane/georoute:latest
@@ -207,6 +237,10 @@ make podman-ci
 | Источники данных и API-провайдеры | [docs/ru/data-sources.md](docs/ru/data-sources.md) | [docs/en/data-sources.md](docs/en/data-sources.md) |
 | Клиент IP intelligence (TLS 1.3) | [docs/ru/ipintel-client.md](docs/ru/ipintel-client.md) | [docs/en/ipintel-client.md](docs/en/ipintel-client.md) |
 | Контракт circuit breaker | [docs/ru/circuit-breaker.md](docs/ru/circuit-breaker.md) | [docs/en/circuit-breaker.md](docs/en/circuit-breaker.md) |
+| Справочник фида GoBGP Schema v2 | [docs/ru/specs/gobgp-feed-schema-v2.md](docs/ru/specs/gobgp-feed-schema-v2.md) | [docs/en/specs/gobgp-feed-schema-v2.md](docs/en/specs/gobgp-feed-schema-v2.md) |
+| Справочник профиля split-tunnel для ocserv | [docs/ru/specs/ocserv-split-tunnel.md](docs/ru/specs/ocserv-split-tunnel.md) | [docs/en/specs/ocserv-split-tunnel.md](docs/en/specs/ocserv-split-tunnel.md) |
+| Справочник CLI grctl | [docs/ru/specs/grctl-cli.md](docs/ru/specs/grctl-cli.md) | [docs/en/specs/grctl-cli.md](docs/en/specs/grctl-cli.md) |
+| Справочник control plane API | [docs/ru/specs/control-plane-api.md](docs/ru/specs/control-plane-api.md) | [docs/en/specs/control-plane-api.md](docs/en/specs/control-plane-api.md) |
 | Глоссарий | [docs/ru/glossary.md](docs/ru/glossary.md) | [docs/en/glossary.md](docs/en/glossary.md) |
 | Стандарт документации | [docs/ru/standards/documentation.md](docs/ru/standards/documentation.md) | [docs/en/standards/documentation.md](docs/en/standards/documentation.md) |
 | Шаблоны документов | [docs/ru/templates/README.md](docs/ru/templates/README.md) | [docs/en/templates/README.md](docs/en/templates/README.md) |

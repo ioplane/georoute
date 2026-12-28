@@ -55,7 +55,7 @@ flowchart TD
 
 ## Control plane API trust boundary
 
-> **Availability:** the control plane API is not available yet. Issues #54, #49 and #55 implement it. This section defines required controls, not current behavior.
+> **Availability:** The `main` branch contains the control plane API (#54, #49, #55) and the operator CLI `grctl` (#60, #61). The API is off by default until an operator configures a listener. This section defines the required controls.
 
 [ADR-0007](../adr/0007-control-plane-api-contract.md) adds a remote control path. A control request is untrusted input until all checks pass. The path has its own zones, from Zone C0 to Zone C4. They do not replace Zone 0 to Zone 3.
 
