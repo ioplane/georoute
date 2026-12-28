@@ -6,9 +6,12 @@ import (
 	"math"
 	"net"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ioplane/georoute/internal/cover"
 )
@@ -148,6 +151,80 @@ func cliLine(raw string) (string, bool) {
 	}
 
 	return line, false
+}
+
+var archiveScheme = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+func validArchivePath(line string) bool {
+	path, ok := strings.CutPrefix(line, "The next archive file will be named ")
+	scheme, name, found := strings.Cut(path, ":")
+	return ok && found && archiveScheme.MatchString(scheme) && name != "" &&
+		utf8.ValidString(name) && !strings.ContainsFunc(name, invalidPathChar)
+}
+
+func verifyRevertProbe(out string) error {
+	var limit, path bool
+	for raw := range strings.SplitSeq(out, "\n") {
+		line, _ := cliLine(raw) // fail-silent-ok: archive fields count with or without a prompt.
+		switch {
+		case strings.HasPrefix(line, "The maximum archive configurations"):
+			if limit || !validArchiveLimit(line) {
+				return ErrRevertUnsupported
+			}
+			limit = true
+		case strings.HasPrefix(line, "The next archive file"):
+			if path || !validArchivePath(line) {
+				return ErrRevertUnsupported
+			}
+			path = true
+		}
+	}
+	if !path || strings.Contains(out, "Archive feature not enabled") {
+		return ErrRevertUnsupported
+	}
+	return verifyRollbackTimer(out)
+}
+
+func validArchiveLimit(line string) bool {
+	value, ok := strings.CutPrefix(line, "The maximum archive configurations allowed is ")
+	if !ok || !strings.HasSuffix(value, ".") {
+		return false
+	}
+	n, err := strconv.ParseUint(strings.TrimSuffix(value, "."), 10, 64)
+	return err == nil && n > 0
+}
+
+func invalidPathChar(r rune) bool {
+	return unicode.IsSpace(r) || unicode.IsControl(r)
+}
+
+func verifyRollbackTimer(out string) error {
+	const idle = "%No Rollback Confirmed Change pending"
+	var seen bool
+	for raw := range strings.SplitSeq(out, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		switch line {
+		case idle:
+			if seen {
+				return ErrRevertTimerBusy
+			}
+			seen = true
+		default:
+			if cliRejected(line) {
+				return ErrRevertUnsupported
+			}
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "Time configured(or reconfigured):") ||
+				strings.HasPrefix(line, "Timer type:") || strings.HasPrefix(line, "Timer value:") ||
+				strings.HasPrefix(line, "User:") || strings.HasPrefix(line, "Rollback Confirmed Change:") {
+				return ErrRevertTimerBusy
+			}
+		}
+	}
+	if !seen {
+		return ErrRevertTimerBusy
+	}
+	return nil
 }
 
 func cliRejected(out string) bool {

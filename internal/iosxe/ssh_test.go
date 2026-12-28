@@ -267,3 +267,13 @@ func TestSessionInitializationDeadline(t *testing.T) {
 		})
 	}
 }
+
+func TestConfirmDeadlineAfterShell(t *testing.T) {
+	t.Parallel()
+	conn := &stalledConn{requests: make(chan *ssh.Request)}
+	client := &ssh.Client{Conn: conn}
+	_, err := runSession(t.Context(), client, confirmScript, maxOutputBytes, func() error { return context.DeadlineExceeded })
+	if !errors.Is(err, context.DeadlineExceeded) || conn.stdin.Len() != 0 {
+		t.Fatalf("deadline error=%v input=%q", err, conn.stdin.String())
+	}
+}

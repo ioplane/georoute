@@ -8,6 +8,7 @@ import (
 	"math/big"
 	"net"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -242,6 +243,7 @@ type Flags struct {
 	IOSXEVRFLeakRouteMapSeq int
 	IOSXEStaticTag          int
 	IOSXEApplyMaxPrefixes   int
+	IOSXERevertTimerMinutes int
 	AllowTLS12Sources       bool
 	staleDisabled           bool
 	BGPToolsMerge           bool
@@ -252,6 +254,8 @@ type Flags struct {
 	UpdateNft               bool
 	IOSXEReplacePrefixList  bool
 	EnablePprof             bool
+
+	IOSXEAllowUnsafeNoRevert bool
 }
 
 // RegisterMainFlags binds all georoute CLI flags onto fs.
@@ -468,6 +472,16 @@ func registerIOSXEFlags(fs *flag.FlagSet, flags *Flags) {
 	fs.IntVar(&flags.IOSXEStaticTag, "iosxe-static-tag", 0, "optional IOS XE static route tag")
 	fs.IntVar(&flags.IOSXEApplyMaxPrefixes, "iosxe-apply-max-prefixes", iosxe.DefaultApplyMaxPrefixes,
 		"maximum IPv4 prefixes allowed in IOS XE apply mode")
+	fs.Func("iosxe-revert-timer", "IOS XE rollback timer in minutes (1..120, default 5)", func(raw string) error {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < iosxe.MinRevertTimerMinutes || n > iosxe.MaxRevertTimerMinutes {
+			return fmt.Errorf("%w: --iosxe-revert-timer must be in 1..120", ErrInvalidStartup)
+		}
+		flags.IOSXERevertTimerMinutes = n
+		return nil
+	})
+	fs.BoolVar(&flags.IOSXEAllowUnsafeNoRevert, "iosxe-unsafe-no-revert-timer", false,
+		"disable IOS XE automatic rollback for emergency use")
 	fs.BoolVar(&flags.IOSXESaveConfig, "iosxe-save-config", false, "write memory after IOS XE apply postcheck")
 	fs.BoolVar(&flags.IOSXEReplacePrefixList, "iosxe-replace-prefix-list", false,
 		"render 'no ip prefix-list <name>' before IOS XE prefix-list entries")
@@ -626,6 +640,7 @@ func (f *Flags) applyIOSXEDefaults(cc string) {
 	f.IOSXEVRFLeakRouteMapSeq = cfg.VRFLeakRouteMapSeq
 	f.IOSXESSHTimeout = cfg.SSHTimeout
 	f.IOSXESSHPort = cfg.SSHPort
+	f.IOSXERevertTimerMinutes = cfg.RevertTimerMinutes
 }
 
 // FRRConfig builds the vertical-slice frr.Config from Flags.
@@ -696,8 +711,11 @@ func (f *Flags) IOSXEConfig() iosxe.Config {
 		VRFLeakRouteMapSeq: f.IOSXEVRFLeakRouteMapSeq,
 		StaticTag:          f.IOSXEStaticTag,
 		ApplyMaxPrefixes:   f.IOSXEApplyMaxPrefixes,
-		SaveConfig:         f.IOSXESaveConfig,
-		ReplacePrefixList:  f.IOSXEReplacePrefixList,
+
+		RevertTimerMinutes:  f.IOSXERevertTimerMinutes,
+		AllowUnsafeNoRevert: f.IOSXEAllowUnsafeNoRevert,
+		SaveConfig:          f.IOSXESaveConfig,
+		ReplacePrefixList:   f.IOSXEReplacePrefixList,
 	}
 }
 
@@ -816,7 +834,7 @@ func validateDaemonMode(f Flags) error {
 
 func strictIOSXEOption(name string) bool {
 	switch name {
-	case "iosxe-family", "iosxe-prefix-list-v6", "iosxe-route-map-v6",
+	case "iosxe-unsafe-no-revert-timer", "iosxe-family", "iosxe-prefix-list-v6", "iosxe-route-map-v6",
 		"iosxe-static-next-hop-v6", "iosxe-static-route-map-v6", "iosxe-static-route-name-v6",
 		"iosxe-vrf-leak-route-map-v6", "iosxe-exclude-file", "iosxe-mgmt-cidrs":
 		return true

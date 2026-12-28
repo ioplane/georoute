@@ -517,9 +517,24 @@ If a standard refresh is sufficient, do not use `--force`. Follow steps 5 and 6 
 | `iosxe apply prefix limit exceeded` | Unchanged | Review the prefix count and `--iosxe-apply-max-prefixes` |
 | `iosxe ssh preflight` | Unchanged | Check the SSH address, the `0600` key and the `known_hosts` file |
 | `iosxe preflight` | Unchanged | Correct the malformed entries in the managed prefix list or named routes |
+| `iosxe archive or revert timer not supported` | Unchanged | Check `show archive` output and privileges for both probe commands |
+| `iosxe rollback timer already active` | Unchanged | Check `show archive config rollback timer`. Wait for the other transaction to finish |
+| `iosxe configure confirm failed or timed out` | Confirmation uncertain. Save skipped | Check the timer and running configuration before retrying |
 | `iosxe ssh apply`, `iosxe apply rejected` | The running configuration can be changed and is not saved | Go to section 5.2 |
 | `iosxe ssh postcheck`, `iosxe postcheck failed` | The running configuration can be changed and is not saved | Go to section 5.2 |
 | `iosxe ssh save`, `iosxe save rejected` | The running configuration passed the check. The save is unconfirmed | Check the startup configuration on the router |
+
+Check both IOS XE 17.x replies before retrying.
+
+1. Find exactly one `The next archive file will be named <scheme>:<name>` line in `show archive`.
+   The scheme must match `[A-Za-z0-9_-]+`. The path must be nonempty with no whitespace or control characters.
+   Both `bootflash:archive-1` and `flash:config-1` qualify. Neither `-` nor `bootflash:` qualifies.
+2. Configuration Versioning or remote archive output can omit `The maximum archive configurations allowed is <N>.`.
+   If present, verify that N is a decimal integer of at least 1.
+   Include indented lines. Duplicate paths or limits block apply.
+3. Check that `show archive config rollback timer` reports exactly one line matching `%No Rollback Confirmed Change pending`.
+   Do not retry if you see active timer details, `Archive feature not enabled` or any other diagnostic
+   starting with `%`, `[Failed]` or `Failed`.
 
 ### 5.2 Compare the router with the candidate
 
@@ -533,8 +548,13 @@ If a standard refresh is sufficient, do not use `--force`. Follow steps 5 and 6 
 
 2. Read the running configuration on the router with `show running-config`.
 3. Compare the prefix list, the named static routes, the route-maps and the BGP stanza with the candidate.
-4. If the router differs, restore the approved configuration in a maintenance window.
-5. Repeat the apply only after you correct the cause. Expected result: the log contains `iosxe apply postcheck passed`.
+4. Check `show archive config rollback timer` before restoring or retrying. Never cancel another operator's timer.
+   If apply failed, wait for automatic rollback. GeoRoute attempts `configure revert now` only when apply succeeded
+   and the configuration check before confirmation failed.
+5. After `configure confirm`, GeoRoute requires an idle timer and a fresh match against the running configuration.
+   If either check fails, GeoRoute skips `write memory` and preserves the circuit breaker baseline.
+   In emergency mode without a timer, verify and restore the configuration manually.
+   Restore any remaining differences in a maintenance window. Verify the entire cycle after retrying.
 
 ### 5.3 Check a signed feed mismatch
 

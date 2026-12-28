@@ -48,7 +48,7 @@ func TestIPv4CandidateAndScript(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const script = "terminal length 0\nconfigure terminal\nno ip prefix-list PL-GEOROUTE-RU-V4\nno " +
+	const script = "terminal length 0\nconfigure terminal revert timer 5\nno ip prefix-list PL-GEOROUTE-RU-V4\nno " +
 		staleRoute + "\n" + golden + "\nend\nexit\n"
 	for _, candidate := range []string{direct, rendered} {
 		if candidate != golden {

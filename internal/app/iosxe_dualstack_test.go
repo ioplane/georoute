@@ -62,6 +62,10 @@ func TestIOSXEDualCLI(t *testing.T) {
 func TestIOSXEDualStartup(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "out")
 	for _, extra := range [][]string{
+		{"--mode=render", "--iosxe-revert-timer=-1"},
+		{"--mode=render", "--iosxe-revert-timer=0"},
+		{"--mode=render", "--iosxe-revert-timer=121"},
+		{"--mode=render", "--iosxe-revert-timer=5", "--iosxe-unsafe-no-revert-timer"},
 		{"--mode=apply", "--iosxe-family=ipv6"},
 		{"--mode=apply", "--iosxe-family=all"},
 		{"--mode=render", "--iosxe-family=bad"},
@@ -147,5 +151,62 @@ func TestBreakerIOSXEDual(t *testing.T) {
 			t.Fatalf("%s: %v", family, err)
 		}
 		checkBaseline(t, f, "ipv6", "aggregate", "2001:db8::/127")
+	}
+}
+
+func TestIOSXETimerEnvironment(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		env     map[string]string
+		minutes int
+		unsafe  bool
+		invalid bool
+	}{
+		{nil, 5, false, false},
+		{map[string]string{"GEOROUTE_IOSXE_REVERT_TIMER": "1"}, 1, false, false},
+		{map[string]string{"GEOROUTE_IOSXE_REVERT_TIMER": "120"}, 120, false, false},
+		{map[string]string{"GEOROUTE_IOSXE_UNSAFE_NO_REVERT_TIMER": "true"}, 0, true, false},
+		{map[string]string{"GEOROUTE_IOSXE_REVERT_TIMER": "0"}, 0, false, true},
+		{map[string]string{"GEOROUTE_IOSXE_UNSAFE_NO_REVERT_TIMER": ""}, 0, false, true},
+		{map[string]string{"GEOROUTE_IOSXE_REVERT_TIMER": "5", "GEOROUTE_IOSXE_UNSAFE_NO_REVERT_TIMER": "true"}, 0, false, true},
+	} {
+		var f Flags
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterMainFlags(fs, &f, new(bool))
+		if err := fs.Parse([]string{"--target=iosxe", "--mode=render", "--country=UZ"}); err != nil {
+			t.Fatal(err)
+		}
+		err := ApplyEnvLookup(fs, func(key string) (string, bool) { v, ok := tc.env[key]; return v, ok })
+		f.ApplyDefaults()
+		if err == nil {
+			err = validateStartup(&f, fs)
+		}
+		if (err != nil) != tc.invalid || !tc.invalid && (f.IOSXERevertTimerMinutes != tc.minutes || f.IOSXEAllowUnsafeNoRevert != tc.unsafe) {
+			t.Fatalf("env=%v minutes=%d unsafe=%t error=%v", tc.env, f.IOSXERevertTimerMinutes, f.IOSXEAllowUnsafeNoRevert, err)
+		}
+	}
+}
+
+func TestIOSXETimerCLI(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		arg     string
+		minutes int
+		unsafe  bool
+	}{
+		{"--iosxe-revert-timer=17", 17, false},
+		{"--iosxe-unsafe-no-revert-timer", 0, true},
+	} {
+		var f Flags
+		fs := flag.NewFlagSet("test", flag.ContinueOnError)
+		RegisterMainFlags(fs, &f, new(bool))
+		if err := fs.Parse([]string{"--target=iosxe", "--mode=render", "--country=UZ", tc.arg}); err != nil {
+			t.Fatal(err)
+		}
+		f.ApplyDefaults()
+		cfg := f.IOSXEConfig()
+		if err := validateStartup(&f, fs); err != nil || cfg.RevertTimerMinutes != tc.minutes || cfg.AllowUnsafeNoRevert != tc.unsafe {
+			t.Fatalf("arg=%s minutes=%d unsafe=%t error=%v", tc.arg, cfg.RevertTimerMinutes, cfg.AllowUnsafeNoRevert, err)
+		}
 	}
 }

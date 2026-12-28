@@ -1071,6 +1071,7 @@ func breakerIOSXEApplyFlags(t *testing.T) Flags {
 	t.Helper()
 	f := breakerFlags(t, TargetIOSXE)
 	f.TargetMode = TargetModeApply
+	f.IOSXEAllowUnsafeNoRevert, f.IOSXERevertTimerMinutes = true, 0
 	f.IOSXESSHHost, f.IOSXESSHUser = "203.0.113.1", "operator"
 	f.IOSXESSHKeyFile, f.IOSXEKnownHostsFile = f.TargetOutput+".key", f.TargetOutput+".known"
 
@@ -2567,4 +2568,88 @@ func checkSignedPairState(t *testing.T, phase, change string) {
 		t.Fatalf("state change before %s: %v", phase, err)
 	}
 	assertStagingUnchanged(t, before)
+}
+
+func TestBreakerIOSXETransaction(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		want  error
+		phase string
+		save  bool
+	}{
+		{iosxe.ErrRevertUnsupported, "probe", true},
+		{iosxe.ErrApplyRejected, "apply", true},
+		{iosxe.ErrPostcheckFailed, "verify", true},
+		{iosxe.ErrConfirmUncertain, "confirm", true},
+		{iosxe.ErrConfirmUncertain, "omit", false},
+		{iosxe.ErrConfirmUncertain, "omit", true},
+		{iosxe.ErrConfirmUncertain, "reverted", true},
+		{nil, "success", true},
+	} {
+		f := breakerIOSXEApplyFlags(t)
+		f.IOSXEAllowUnsafeNoRevert, f.IOSXERevertTimerMinutes = false, iosxe.DefaultRevertTimerMinutes
+		f.IOSXESaveConfig = tc.save
+		path := putBaseline(t, f, testPrefix1, time.Unix(1, 0))
+		before := pairBytes(t, path)
+		c := targetCovers{v4: feedPrefixes(t, testPrefix1+" "+testPrefix2)}
+		candidate, err := iosxe.Render(f.IOSXEConfig(), c.v4)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exchange := breakerTransactionExchange(t, tc.phase, candidate)
+		ops := targetOps{syncParent: fsio.SyncParent}
+		ops.exchange = func(ctx context.Context, script string) (string, string, error) {
+			if !bytes.Equal(before, pairBytes(t, path)) {
+				t.Fatal("baseline changed during transaction")
+			}
+			return exchange(ctx, script)
+		}
+		err = ops.run(t.Context(), f, discardLogger(), nil, c)
+		if !errors.Is(err, tc.want) || bytes.Equal(before, pairBytes(t, path)) != (tc.want != nil) {
+			t.Fatalf("phase=%s save=%t transaction error=%v want=%v", tc.phase, tc.save, err, tc.want)
+		}
+	}
+}
+
+func breakerTransactionExchange(t *testing.T, phase, candidate string) iosxe.SSHExchange {
+	t.Helper()
+	const idle = "%No Rollback Confirmed Change pending\n"
+	state := ""
+	return func(_ context.Context, script string) (string, string, error) {
+		switch {
+		case strings.Contains(script, "show archive\n"):
+			if phase == "probe" {
+				return "Archive feature not enabled", "", nil
+			}
+			return "The maximum archive configurations allowed is 10.\n" +
+				"The next archive file will be named bootflash:archive-1\n" + idle, "", nil
+		case strings.Contains(script, "show archive config rollback timer"):
+			if phase == "omit" {
+				return "Timer type: absolute timer\nTimer value: 5 min\n", "", nil
+			}
+			return idle, "", nil
+		case strings.Contains(script, "configure terminal revert timer 5"):
+			if phase == "apply" {
+				return "% Invalid input", "", nil
+			}
+			if phase != "verify" {
+				state = candidate
+			}
+		case strings.Contains(script, "show running-config"):
+			return "edge#show running-config\n" + state + "\nend\nedge#exit\n", "", nil
+		case strings.Contains(script, "configure confirm"):
+			if phase == "confirm" {
+				return idle, "", nil
+			}
+			if phase == "reverted" {
+				state = ""
+			}
+		case strings.Contains(script, "write memory") && phase == "success":
+			return "[OK]", "", nil
+		case strings.Contains(script, "configure revert now") && phase == "verify":
+		default:
+			t.Fatalf("phase=%s unexpected script: %s", phase, script)
+		}
+		return "", "", nil
+	}
 }

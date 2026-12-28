@@ -30,6 +30,15 @@ func dialogueConfig() Config {
 	return cfg
 }
 
+func applyScripts(cfg Config, candidate string, logger *slog.Logger, run func(string) (shellResult, error)) error {
+	cfg.AllowUnsafeNoRevert, cfg.RevertTimerMinutes = true, 0
+	cfg.Exchange = func(_ context.Context, script string) (string, string, error) {
+		out, err := run(script)
+		return out.stdout, out.stderr, err
+	}
+	return ApplyOverSSH(context.Background(), cfg, candidate, logger)
+}
+
 func snapshot(state string) string {
 	return "edge#show running-config\r\n" + state + "\r\nend\r\nedge#exit\r\n"
 }
@@ -324,6 +333,79 @@ func TestUnchangedRoutesAndReplacement(t *testing.T) {
 		}
 		if d.commands[1] != "terminal length 0\nconfigure terminal\n"+candidate+"\nend\nexit\n" {
 			t.Errorf("unexpected cleanup: %q", d.commands[1])
+		}
+	}
+}
+
+func TestRevertProbe(t *testing.T) {
+	t.Parallel()
+	const maximum = "The maximum archive configurations allowed is 10.\n"
+	const next = "The next archive file will be named bootflash:archive-1\r\n"
+	const ready = maximum + next
+	const versioning = "Device# show archive\n" +
+		"There are currently 0 archive configurations saved.\n" +
+		"The next archive file will be named flash:config-1\n" +
+		"Archive #  Name\n"
+	const idle = "%No Rollback Confirmed Change pending"
+	for _, tc := range []struct {
+		want error
+		out  string
+	}{
+		{nil, ready + idle},
+		{nil, versioning + "Device# show archive config rollback timer\r\n" + idle + "\r\n"},
+		{nil, next + idle},
+		{ErrRevertTimerBusy, ready + "No Rollback Confirmed Change pending"},
+		{ErrRevertUnsupported, ready + "% No Rollback Confirmed Change pending"},
+		{ErrRevertTimerBusy, ready + idle + "\n" + idle},
+		{ErrRevertUnsupported, "Archive feature not enabled\n" + idle},
+		{ErrRevertUnsupported, ready + "% Archive feature not enabled\n" + idle},
+		{ErrRevertUnsupported, maximum + idle},
+		{ErrRevertUnsupported, ready + " The maximum archive configurations allowed is 0.\n" + idle},
+		{ErrRevertUnsupported, ready + maximum + idle},
+		{ErrRevertUnsupported, ready + " " + next + idle},
+		{ErrRevertUnsupported, "The next archive file will be named -\n" + idle},
+		{ErrRevertUnsupported, "The next archive file will be named bootflash:\n" + idle},
+		{ErrRevertUnsupported, "The next archive file will be named :config-1\n" + idle},
+		{ErrRevertUnsupported, "The next archive file will be named bad.scheme:config-1\n" + idle},
+		{ErrRevertUnsupported, strings.Replace(ready, "10.", "0.", 1) + idle},
+		{ErrRevertUnsupported, strings.Replace(ready, "10.", "-1.", 1) + idle},
+		{ErrRevertUnsupported, strings.Replace(ready, "10.", "ten.", 1) + idle},
+		{ErrRevertUnsupported, strings.Replace(ready, "10.", "10", 1) + idle},
+		{ErrRevertUnsupported, strings.Replace(ready, "bootflash:archive-1", "", 1) + idle},
+		{ErrRevertUnsupported, strings.Replace(ready, "archive-1", "bad path", 1) + idle},
+		{ErrRevertUnsupported, strings.Replace(ready, "archive-1", "bad\x00", 1) + idle},
+		{ErrRevertUnsupported, next + "[Failed]\n" + idle},
+		{ErrRevertUnsupported, next + "Failed: archive\n" + idle},
+		{ErrRevertUnsupported, next + "% Invalid input\n" + idle},
+		{ErrRevertUnsupported, next + "Archive feature not enabled\n" + idle},
+		{ErrRevertTimerBusy, ready + "Time configured(or reconfigured): now\nTimer type: absolute timer\nTimer value: 5 min\nUser: operator"},
+		{ErrRevertTimerBusy, ready + idle + "\nTimer value: 5 min"},
+		{ErrRevertUnsupported, idle},
+		{ErrRevertUnsupported, ready + idle + "\n% Invalid input"},
+		{ErrRevertUnsupported, ready + "Archive feature not enabled\n" + idle},
+		{ErrRevertTimerBusy, ready},
+		{ErrRevertUnsupported, ready + idle + "?"},
+		{ErrRevertTimerBusy, ready + idle + "\nRollback Confirmed Change: pending"},
+	} {
+		if err := verifyRevertProbe(tc.out); !errors.Is(err, tc.want) {
+			t.Fatalf("%q: %v", tc.out, err)
+		}
+	}
+}
+
+func TestTimerValidationBeforeSSH(t *testing.T) {
+	t.Parallel()
+	cfg := dialogueConfig()
+	cfg.TargetMode = ModeApply
+	cfg.Exchange = func(context.Context, string) (string, string, error) {
+		t.Fatal("SSH started with invalid timer")
+		return "", "", ErrConfig
+	}
+	for _, n := range []int{-1, 0, MaxRevertTimerMinutes + 1, DefaultRevertTimerMinutes} {
+		cfg.RevertTimerMinutes = n
+		cfg.AllowUnsafeNoRevert = n == DefaultRevertTimerMinutes
+		if !errors.Is(Validate(cfg), ErrConfig) || !errors.Is(ApplyOverSSH(t.Context(), cfg, "", slog.Default()), ErrConfig) {
+			t.Fatalf("accepted timer=%d unsafe=%t", n, cfg.AllowUnsafeNoRevert)
 		}
 	}
 }

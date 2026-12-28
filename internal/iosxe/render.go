@@ -32,6 +32,12 @@ const (
 	DefaultDenySeq = 9999
 	// DefaultApplyMaxPrefixes caps live SSH apply prefix counts by default.
 	DefaultApplyMaxPrefixes = 100
+	// DefaultRevertTimerMinutes sets the router rollback window.
+	DefaultRevertTimerMinutes = 5
+	// MinRevertTimerMinutes is the shortest accepted rollback window.
+	MinRevertTimerMinutes = 1
+	// MaxRevertTimerMinutes is the longest accepted rollback window.
+	MaxRevertTimerMinutes = 120
 	// DefaultSSHPort is the default TCP port for IOS XE SSH sessions.
 	DefaultSSHPort = 22
 	// DefaultSSHTimeout bounds a single IOS XE SSH dial + command script run.
@@ -107,8 +113,11 @@ type Config struct {
 	VRFLeakRouteMapSeq int
 	StaticTag          int
 	ApplyMaxPrefixes   int
+	RevertTimerMinutes int
 	SaveConfig         bool
 	ReplacePrefixList  bool
+
+	AllowUnsafeNoRevert bool
 }
 
 // ApplyCountryDefaults populates country-derived IOS XE defaults when unset.
@@ -149,12 +158,30 @@ func ApplyCountryDefaults(cfg *Config, countryUpper string, isIOSXETarget bool) 
 	if cfg.VRFLeakRouteMapSeq == 0 {
 		cfg.VRFLeakRouteMapSeq = DefaultVRFLeakRouteMapSeq
 	}
+	applySSHDefaults(cfg)
+}
+
+func applySSHDefaults(cfg *Config) {
+	if !cfg.AllowUnsafeNoRevert && cfg.RevertTimerMinutes == 0 {
+		cfg.RevertTimerMinutes = DefaultRevertTimerMinutes
+	}
 	if cfg.SSHTimeout == 0 {
 		cfg.SSHTimeout = DefaultSSHTimeout
 	}
 	if cfg.SSHPort == 0 {
 		cfg.SSHPort = DefaultSSHPort
 	}
+}
+
+func (cfg Config) validateTimer() error {
+	if cfg.AllowUnsafeNoRevert {
+		if cfg.RevertTimerMinutes != 0 {
+			return fmt.Errorf("%w: --iosxe-revert-timer conflicts with --iosxe-unsafe-no-revert-timer", ErrConfig)
+		}
+	} else if cfg.RevertTimerMinutes < MinRevertTimerMinutes || cfg.RevertTimerMinutes > MaxRevertTimerMinutes {
+		return fmt.Errorf("%w: --iosxe-revert-timer must be in 1..120", ErrConfig)
+	}
+	return nil
 }
 
 // Validate checks IOS XE mode, object syntax, sequences, and apply SSH prerequisites.
@@ -165,6 +192,9 @@ func Validate(cfg Config) error {
 	}
 	if cfg.TargetMode == ModeApply {
 		return ValidateApplyGuard(cfg, 0)
+	}
+	if err := cfg.validateTimer(); err != nil {
+		return err
 	}
 	return cfg.validateObjects()
 }
@@ -267,6 +297,9 @@ func ValidateApplyGuard(cfg Config, prefixCount int) error {
 		return fmt.Errorf("%w: target %q does not support %q", ErrUnsupportedMode, "iosxe", cfg.TargetMode)
 	}
 	if err := cfg.checkFamily(); err != nil {
+		return err
+	}
+	if err := cfg.validateTimer(); err != nil {
 		return err
 	}
 	if cfg.ApplyMaxPrefixes > 0 && prefixCount > cfg.ApplyMaxPrefixes {
@@ -506,7 +539,11 @@ func RenderApplyScript(cfg Config, candidate string, current, want ManagedState)
 	removals := ipv4Removals(cfg, current.ipv4, want.ipv4)
 	const fixedLines = 5
 	commands := make([]string, 0, len(removals)+fixedLines)
-	commands = append(commands, "terminal length 0", "configure terminal")
+	begin := "configure terminal"
+	if !cfg.AllowUnsafeNoRevert {
+		begin += " revert timer " + strconv.Itoa(cfg.RevertTimerMinutes)
+	}
+	commands = append(commands, "terminal length 0", begin)
 	commands = append(commands, removals...)
 	commands = append(commands, candidate, "end", "exit")
 

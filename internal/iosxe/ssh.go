@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"strconv"
@@ -27,6 +28,12 @@ const (
 )
 
 var (
+	// ErrRevertUnsupported reports missing archive or rollback support.
+	ErrRevertUnsupported = errors.New("iosxe archive or revert timer not supported")
+	// ErrRevertTimerBusy reports a missing idle confirmation.
+	ErrRevertTimerBusy = errors.New("iosxe rollback timer already active")
+	// ErrConfirmUncertain reports an unconfirmed transaction.
+	ErrConfirmUncertain = errors.New("iosxe configure confirm failed or timed out")
 	// ErrOutputTruncated reports a script exceeding the shared stdout and stderr limit.
 	ErrOutputTruncated = errors.New("iosxe SSH output limit exceeded")
 	// ErrApplyRejected reports an IOS XE CLI error.
@@ -103,29 +110,25 @@ func ApplyOverSSH(ctx context.Context, cfg Config, candidate string, logger *slo
 	if cfg.effectiveFamily() != cover.FamilyIPv4 {
 		return ErrUnsupportedFamily
 	}
-	if cfg.Exchange == nil {
-		return runScripts(cfg, candidate, logger, func(script string, check func() error) (shellResult, error) {
-			return runSSHScript(ctx, cfg, script, check)
-		})
+	if err := cfg.validateTimer(); err != nil {
+		return err
 	}
+	session := applySession{cfg: cfg, candidate: candidate, logger: logger, now: time.Now}
 
-	return applyScripts(cfg, candidate, logger, func(script string) (shellResult, error) {
-		stdout, stderr, err := cfg.Exchange(ctx, script)
-
-		return shellResult{stdout: stdout, stderr: stderr}, err
-	})
+	return session.execute(ctx)
 }
 
-func applyScripts(cfg Config, candidate string, logger *slog.Logger, run func(string) (shellResult, error)) error {
-	return runScripts(cfg, candidate, logger, func(script string, check func() error) (shellResult, error) {
-		if check != nil {
-			if err := check(); err != nil {
-				return shellResult{}, fmt.Errorf("before iosxe apply: %w", err)
-			}
+func (s *applySession) run(ctx context.Context, script string, check func() error) (shellResult, error) {
+	if s.cfg.Exchange == nil {
+		return runSSHScript(ctx, s.cfg, script, check)
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return shellResult{}, fmt.Errorf("before iosxe command: %w", err)
 		}
-
-		return run(script)
-	})
+	}
+	stdout, stderr, err := s.cfg.Exchange(ctx, script)
+	return shellResult{stdout: stdout, stderr: stderr}, err
 }
 
 func runSSHScript(ctx context.Context, cfg Config, script string, check func() error) (shellResult, error) {
@@ -188,6 +191,9 @@ func executeShell(client *ssh.Client, script string, out *shellOutput, check fun
 	if err = session.RequestPty("vt100", iosxePTYHeight, iosxePTYWidth, ssh.TerminalModes{ssh.ECHO: 0}); err != nil {
 		return fmt.Errorf("request pty: %w", err)
 	}
+	if script == confirmScript && check != nil {
+		return sendConfirm(session, check)
+	}
 	if check != nil {
 		if err = check(); err != nil {
 			return fmt.Errorf("before iosxe apply: %w", err)
@@ -201,6 +207,31 @@ func executeShell(client *ssh.Client, script string, out *shellOutput, check fun
 		return fmt.Errorf("ssh script failed: %w", err)
 	}
 
+	return nil
+}
+
+// Check the deadline after the shell handshake, immediately before writing confirm.
+func sendConfirm(session *ssh.Session, check func() error) error {
+	input, err := session.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("open confirm input: %w", err)
+	}
+	if err = session.Shell(); err != nil {
+		return fmt.Errorf("start confirm shell: %w", err)
+	}
+	if err = check(); err != nil {
+		return fmt.Errorf("before iosxe confirm: %w", err)
+	}
+	if _, err = io.WriteString(input, confirmScript); err != nil {
+		return fmt.Errorf("write confirm: %w", err)
+	}
+	// The peer may close the channel after reading exit, before we send EOF.
+	if err = input.Close(); err != nil && !errors.Is(err, io.EOF) {
+		return fmt.Errorf("close confirm input: %w", err)
+	}
+	if err = session.Wait(); err != nil {
+		return fmt.Errorf("wait for confirm: %w", err)
+	}
 	return nil
 }
 

@@ -201,6 +201,7 @@ func TestApplyDefaults(t *testing.T) {
 				RetryAttempts:           3,
 				RetryBaseDelay:          2 * time.Second,
 				IOSXESSHPort:            iosxe.DefaultSSHPort,
+				IOSXERevertTimerMinutes: iosxe.DefaultRevertTimerMinutes,
 				FRRReloadScript:         resolvedScript,
 				NftBinary:               frr.DefaultNftBinary,
 				Target:                  DefaultTarget,
@@ -243,6 +244,7 @@ func TestApplyDefaults(t *testing.T) {
 				RetryAttempts:           3,
 				RetryBaseDelay:          2 * time.Second,
 				IOSXESSHPort:            iosxe.DefaultSSHPort,
+				IOSXERevertTimerMinutes: iosxe.DefaultRevertTimerMinutes,
 				FRRReloadScript:         resolvedScript,
 				NftBinary:               frr.DefaultNftBinary,
 				Target:                  DefaultTarget,
@@ -1030,6 +1032,7 @@ func TestRunTargetModeGuards(t *testing.T) {
 		IOSXERouteMap:         iosxeRUDefaultRouteMap,
 		IOSXEApplyMaxPrefixes: 1,
 	}
+	iosFlags.ApplyDefaults()
 	covers.v4 = feedPrefixes(t, testPrefix1+" "+testPrefix2)
 	err = runTarget(t.Context(), iosFlags, discardLogger(), nil, covers)
 	if !errors.Is(err, iosxe.ErrApplyPrefixLimit) {

@@ -260,6 +260,8 @@ See [baseline creation and recovery](circuit-breaker.md) and [decision logs and 
 | `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` | Router SSH endpoint and username. |
 | `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Mandatory `0600` private key and `known_hosts` verification file. |
 | `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | SSH session timeout and post-check `write memory` toggle. |
+| `--iosxe-revert-timer` / `GEOROUTE_IOSXE_REVERT_TIMER` | `5` | `iosxe` (`apply`) | Automatic rollback timer in minutes, from 1 to 120. |
+| `--iosxe-unsafe-no-revert-timer` / `GEOROUTE_IOSXE_UNSAFE_NO_REVERT_TIMER` | `false` | `iosxe` (`apply`) | Emergency override. Omit the explicit timer when enabled. |
 
 ### ocserv profile
 
@@ -328,7 +330,33 @@ With `--iosxe-bgp-as`, one BGP block contains a section for each selected nonemp
 
 Reserve the prefix-list and static route name for one feed. Apply removes obsolete routes with that exact name,
 including the last routes when you disable the static next hop. A different name leaves the old routes unmanaged.
-Use a maintenance window. A failed apply can change the running configuration without saving it.
+Schedule a maintenance window and prevent concurrent changes. SSH apply supports IPv4 only.
+Transactional apply is the default. Configure `archive` on the IOS XE router.
+After reading the configuration, GeoRoute runs `show archive` and `show archive config rollback timer`.
+GeoRoute supports two IOS XE 17.x `show archive` formats.
+
+- Exactly one line must read `The next archive file will be named <scheme>:<name>`.
+  The scheme contains one or more characters from `[A-Za-z0-9_-]`.
+  The name or path after the colon must be nonempty and contain no whitespace or control characters.
+- A local archive can report `The maximum archive configurations allowed is 10.`.
+  Configuration Versioning and remote archives can omit this line.
+  If present, the limit must be a positive decimal integer followed by a period.
+  Duplicate fields block apply, even on indented lines.
+
+`show archive config rollback timer` must return exactly one status line matching
+`%No Rollback Confirmed Change pending`. Omitting `%` or adding a space after it fails the check.
+GeoRoute rejects active timer details, `Archive feature not enabled` and any other diagnostic
+starting with `%`, `[Failed]` or `Failed`.
+
+GeoRoute starts with `configure terminal revert timer N`. If SSH fails or the CLI rejects a command during apply,
+GeoRoute leaves the timer alone because it may belong to another operator. Unconfirmed changes expire on the router.
+Only after a clean apply and a failed configuration check does GeoRoute attempt `configure revert now` within five seconds.
+Apply, verification, confirmation and both final checks share a deadline 15 seconds before timer expiry.
+An earlier cycle deadline wins.
+
+Use `--iosxe-unsafe-no-revert-timer` only in an emergency.
+GeoRoute logs a warning and uses `configure terminal` without the archive probe, timer or confirmation.
+A failure can leave changes in the running configuration. Independent verification remains mandatory.
 
 1. GeoRoute reads the running configuration over SSH. It rejects malformed entries in the managed list before any change.
    Each entry needs a unique positive sequence number, `permit` or `deny`, and an IPv4 network.
@@ -340,7 +368,10 @@ Use a maintenance window. A failed apply can change the running configuration wi
    For a static next hop or BGP, the entire static route-map must match, including all clauses and subcommands.
    GeoRoute checks the required outbound and VRF clauses and allows other clauses in those maps.
    With BGP, the configured ASN must redistribute static routes through the static route-map in the IPv4 address family.
-4. Only a successful check allows `--iosxe-save-config` to run `write memory`.
+4. After verification succeeds, GeoRoute sends `configure confirm` within the transaction deadline.
+   In separate SSH sessions, GeoRoute checks that the timer is idle and compares the running configuration with the candidate again.
+   If confirmation fails or its outcome is uncertain, GeoRoute skips the save and preserves the circuit breaker baseline.
+5. With `--iosxe-save-config`, GeoRoute runs `write memory` after both final checks or after verification in emergency mode.
    The final response must be `[OK]`. If the router shows prompts or echoes commands, `write memory` must precede `[OK]`.
    A diagnostic line starting with `%` stops the operation. A `%` inside a description is allowed.
 

@@ -35,6 +35,7 @@ type sshFault struct {
 	cancelHandshake context.CancelFunc
 	beforeConfirm   func()
 	diagnostic      string
+	invalidAt       string
 	omit            string
 	saveReply       string
 	dropAfter       string
@@ -54,21 +55,22 @@ type ptyRequest struct {
 
 // One connection per script, in wire order. Inspect the transcript only after stop.
 type testRouter struct {
-	now           func() time.Time
-	expires       time.Time
-	pending       []string
-	startupConfig []string
-	ptys          []ptyRequest
-	faults        map[int]sshFault
-	listener      net.Listener
-	active        net.Conn
-	server        ssh.ServerConfig
-	scripts       []string
-	running       []string
-	sessions      int
-	mu            sync.Mutex
-	workers       sync.WaitGroup
-	stopped       bool
+	now            func() time.Time
+	expires        time.Time
+	pending        []string
+	startupConfig  []string
+	ptys           []ptyRequest
+	faults         map[int]sshFault
+	listener       net.Listener
+	active         net.Conn
+	server         ssh.ServerConfig
+	scripts        []string
+	running        []string
+	sessions       int
+	mu             sync.Mutex
+	workers        sync.WaitGroup
+	archiveEnabled bool
+	stopped        bool
 }
 
 func routerKey(t *testing.T) (ssh.Signer, ed25519.PrivateKey) {
@@ -121,7 +123,7 @@ func startRouter(t *testing.T, initial string, faults map[int]sshFault) (*testRo
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := &testRouter{listener: listener, faults: faults, now: time.Now}
+	r := &testRouter{archiveEnabled: true, listener: listener, faults: faults, now: time.Now}
 	t.Cleanup(r.stop)
 	address, port, err := net.SplitHostPort(listener.Addr().String())
 	if err != nil {
@@ -281,12 +283,15 @@ func (r *testRouter) shell(conn net.Conn, ch ssh.Channel, requests <-chan *ssh.R
 		}
 		var output string
 		var stream io.Writer = ch
-		if fault.diagnostic != "" {
+		switch {
+		case line == fault.invalidAt && line != "":
+			output = invalidInput
+		case fault.diagnostic != "":
 			output = fault.diagnostic
 			if fault.stderr {
 				stream = ch.Stderr()
 			}
-		} else {
+		default:
 			if line == "configure confirm" && fault.beforeConfirm != nil {
 				fault.beforeConfirm()
 			}
@@ -351,13 +356,27 @@ func (c *routerCLI) command(line, saveReply string) string {
 		c.configuring = false
 	}
 	switch {
+	case line == "show archive":
+		if !r.archiveEnabled {
+			return "Archive feature not enabled\n"
+		}
+		return "The maximum archive configurations allowed is 10.\n" +
+			"The next archive file will be named bootflash:georoute-archive-1\n"
+	case line == "show archive config rollback timer":
+		if r.expires.IsZero() {
+			return "%No Rollback Confirmed Change pending\n"
+		}
+		return fmt.Sprintf("Time configured(or reconfigured): 12:00:00 UTC\nTimer type: absolute timer\nTimer value: %.0f min\nUser: operator\n",
+			r.expires.Sub(r.now()).Minutes())
+	case line == "configure revert now" && !r.expires.IsZero():
+		r.rollbackLocked()
 	case line == "show running-config":
 		return snapshot(strings.Join(r.running, "\n"))
 	case strings.HasPrefix(line, section+" "):
 		return filteredConfig(r.running, strings.TrimPrefix(line, section+" "))
 	case line == "configure terminal" && !c.configuring:
 		c.configuring = true
-	case strings.HasPrefix(line, timer) && r.expires.IsZero() && !c.configuring:
+	case strings.HasPrefix(line, timer) && r.archiveEnabled && r.expires.IsZero() && !c.configuring:
 		minutes, err := strconv.ParseUint(strings.TrimPrefix(line, timer), 10, 16)
 		if err != nil || minutes == 0 {
 			return invalidInput
@@ -372,6 +391,8 @@ func (c *routerCLI) command(line, saveReply string) string {
 		r.pending = nil
 		r.expires = time.Time{}
 		c.ownsTimer = false
+	case line == "configure confirm":
+		return "% No Rollback Confirmed Change pending\n"
 	case line == "write memory" && !c.configuring && r.expires.IsZero():
 		if saveReply != "" {
 			return saveReply
@@ -469,7 +490,10 @@ func TestRouterApply(t *testing.T) {
 			}
 			r.stop()
 			candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
-			want := []string{expectedShow, "terminal length 0\nconfigure terminal\n" + candidate + "\nend\nexit\n", expectedShow}
+			want := []string{expectedShow, probeScript, "terminal length 0\nconfigure terminal revert timer 5\n" + candidate + "\nend\nexit\n", expectedShow, confirmScript, rollbackTimerScript, expectedShow}
+			if !r.expires.IsZero() || r.pending != nil || slices.Equal(r.startupConfig, r.running) != save {
+				t.Fatalf("timer=%v startup=%q running=%q", r.expires, r.startupConfig, r.running)
+			}
 			if save {
 				want = append(want, "terminal length 0\nwrite memory\nexit\n")
 			}
@@ -499,12 +523,12 @@ func TestRouterIncremental(t *testing.T) {
 	}
 	r.stop()
 	want := otherRoute + "\n" + mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
-	if len(r.scripts) != 9 || strings.Join(r.running, "\n") != want {
+	if len(r.scripts) != 21 || strings.Join(r.running, "\n") != want {
 		t.Fatalf("scripts=%q state=%q", r.scripts, r.running)
 	}
-	if strings.Contains(r.scripts[4], "no ip ") || !strings.Contains(r.scripts[4], staleLine) ||
-		!strings.Contains(r.scripts[7], "no ip prefix-list "+cfg.PrefixList+"\nno ip route 198.51.100.0 ") ||
-		strings.Contains(r.scripts[7], "no "+routeLine) {
+	if strings.Contains(r.scripts[9], "no ip ") || !strings.Contains(r.scripts[9], staleLine) ||
+		!strings.Contains(r.scripts[16], "no ip prefix-list "+cfg.PrefixList+"\nno ip route 198.51.100.0 ") ||
+		strings.Contains(r.scripts[16], "no "+routeLine) {
 		t.Fatalf("unexpected diff: %q", r.scripts)
 	}
 }
@@ -534,6 +558,7 @@ func TestRouterPhaseFailures(t *testing.T) {
 		} {
 			t.Run(phase+"/"+tc.name, func(t *testing.T) {
 				r, cfg := startRouter(t, "", map[int]sshFault{session: tc.fault})
+				cfg.AllowUnsafeNoRevert, cfg.RevertTimerMinutes = true, 0
 				err := applyRouter(t, cfg, testCIDR)
 				r.stop()
 				if err == nil || r.sessions != session || len(r.scripts) != session || strings.Contains(strings.Join(r.scripts, ""), "write memory") != (session == 4) {
@@ -581,6 +606,7 @@ func TestRouterStopsOnFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, cfg := startRouter(t, "", map[int]sshFault{tc.session: tc.fault})
+			cfg.AllowUnsafeNoRevert, cfg.RevertTimerMinutes = true, 0
 			if tc.fault.stallAfter != "" {
 				cfg.SSHTimeout = time.Second
 			}
@@ -668,7 +694,7 @@ func TestRouterRevertTimer(t *testing.T) {
 		script := begin + inspect + "configure confirm\nshow running-config\nexit\n"
 		out, err := runSSHScript(t.Context(), cfg, script, nil)
 		r.stop()
-		if err != nil || out.stdout != snapshot(staged)+invalidInput+snapshot(initial) ||
+		if err != nil || out.stdout != snapshot(staged)+"% No Rollback Confirmed Change pending\n"+snapshot(initial) ||
 			!r.expires.IsZero() || r.pending != nil || r.sessions != 1 {
 			t.Fatalf("expiry: output=%q err=%v sessions=%d expires=%v", out, err, r.sessions, r.expires)
 		}
@@ -823,6 +849,7 @@ func TestExchangeHookFailure(t *testing.T) {
 		}
 		return snapshot(""), "", nil
 	}
+	cfg.AllowUnsafeNoRevert, cfg.RevertTimerMinutes = true, 0
 	cfg.BeforeApply = func() error { return context.Canceled }
 	if err := ApplyOverSSH(t.Context(), cfg, candidate, slog.Default()); !errors.Is(err, context.Canceled) || calls != 1 {
 		t.Fatalf("error=%v calls=%d", err, calls)
@@ -830,58 +857,181 @@ func TestExchangeHookFailure(t *testing.T) {
 }
 
 func TestApplySessionOrder(t *testing.T) {
-	const save = "terminal length 0\nwrite memory\nexit\n"
 	for _, tc := range []struct {
-		probeErr   error
-		confirmErr error
-		wantErr    error
-		name       string
-		omit       string
+		want   error
+		name   string
+		faults map[int]sshFault
+		last   string
 	}{
-		{name: "verified"},
-		{name: "probe failed", probeErr: context.Canceled, wantErr: context.Canceled},
-		{name: "verify failed", omit: permitLine, wantErr: ErrPostcheckFailed},
-		{name: "confirm failed", confirmErr: context.Canceled, wantErr: context.Canceled},
+		{ErrRevertUnsupported, "probe failed", map[int]sshFault{2: {status: 1}}, probeScript},
+		{ErrRevertUnsupported, "probe diagnostic", map[int]sshFault{2: {diagnostic: invalidInput, stderr: true}}, probeScript},
+		{ErrPostcheckFailed, "verify failed", map[int]sshFault{3: {omit: permitLine}}, revertScript},
+		{ErrApplyRejected, "verify diagnostic", map[int]sshFault{4: {diagnostic: invalidInput}}, revertScript},
+		{ErrConfirmUncertain, "confirm failed", map[int]sshFault{5: {status: 1}}, confirmScript},
+		{ErrConfirmUncertain, "confirm stderr", map[int]sshFault{5: {diagnostic: invalidInput, stderr: true}}, confirmScript},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r, cfg := startRouter(t, "", map[int]sshFault{2: {omit: tc.omit}})
-			candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
-			var steps []string
-			session := applySession{
-				cfg:       cfg,
-				candidate: candidate,
-				logger:    slog.Default(),
-				run: func(script string, check func() error) (shellResult, error) {
-					steps = append(steps, script)
-
-					return runSSHScript(t.Context(), cfg, script, check)
-				},
-				probe: func() error {
-					steps = append(steps, "probe")
-
-					return tc.probeErr
-				},
-				confirm: func() error {
-					steps = append(steps, "confirm")
-
-					return tc.confirmErr
-				},
-			}
-			err := session.execute()
+			r, cfg := startRouter(t, staleLine, tc.faults)
+			err := applyRouter(t, cfg, testCIDR)
 			r.stop()
-			want := []string{expectedShow, "probe"}
-			if tc.probeErr == nil {
-				want = append(want, "terminal length 0\nconfigure terminal\n"+candidate+"\nend\nexit\n", expectedShow)
+			if !errors.Is(err, tc.want) || r.scripts[len(r.scripts)-1] != tc.last ||
+				slices.Contains(r.scripts, confirmScript) != (tc.last == confirmScript) ||
+				strings.Contains(strings.Join(r.scripts, ""), "write memory") {
+				t.Fatalf("scripts=%q error=%v", r.scripts, err)
 			}
-			if tc.probeErr == nil && tc.omit == "" {
-				want = append(want, "confirm")
-			}
-			if tc.wantErr == nil {
-				want = append(want, save)
-			}
-			if !errors.Is(err, tc.wantErr) || !slices.Equal(steps, want) {
-				t.Fatalf("steps=%q error=%v, want %q error=%v", steps, err, want, tc.wantErr)
+			if tc.last != confirmScript && (strings.Join(r.running, "\n") != staleLine || !r.expires.IsZero()) {
+				t.Fatalf("running=%q expires=%v", r.running, r.expires)
 			}
 		})
+	}
+}
+
+func TestRouterForeignTimer(t *testing.T) {
+	r, cfg := startRouter(t, staleLine, nil)
+	expiry := time.Now().Add(time.Minute)
+	cfg.BeforeApply = func() error {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		r.expires = expiry
+		r.pending = []string{otherRoute}
+		return nil
+	}
+	err := applyRouter(t, cfg, testCIDR)
+	r.stop()
+	if !errors.Is(err, ErrApplyRejected) || len(r.scripts) != 3 || slices.Contains(r.scripts, revertScript) ||
+		!r.expires.Equal(expiry) || !slices.Equal(r.pending, []string{otherRoute}) || !slices.Equal(r.running, []string{staleLine}) {
+		t.Fatalf("error=%v scripts=%q expiry=%v pending=%q running=%q", err, r.scripts, r.expires, r.pending, r.running)
+	}
+}
+
+func TestRouterApplyFailureWithoutOwnership(t *testing.T) {
+	for _, fault := range []sshFault{{invalidAt: routeLine}, {dropAfter: permitLine}} {
+		r, cfg := startRouter(t, staleLine, map[int]sshFault{3: fault})
+		err := applyRouter(t, cfg, testCIDR)
+		r.stop()
+		if err == nil || (fault.invalidAt != "" && !errors.Is(err, ErrApplyRejected)) || len(r.scripts) != 3 {
+			t.Fatalf("error=%v scripts=%q", err, r.scripts)
+		}
+	}
+}
+
+func TestRouterConfirmUncertain(t *testing.T) {
+	const confirm = "configure confirm"
+	for _, tc := range []struct {
+		name  string
+		fault sshFault
+		save  bool
+	}{
+		{"drop", sshFault{dropAfter: confirm}, true},
+		{"stall", sshFault{stallAfter: confirm}, true},
+		{"omit", sshFault{omit: confirm}, false},
+		{"omit with save", sshFault{omit: confirm}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, cfg := startRouter(t, staleLine, map[int]sshFault{5: tc.fault})
+			cfg.SaveConfig = tc.save
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			candidate := mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)})
+			err := ApplyOverSSH(ctx, cfg, candidate, slog.Default())
+			r.stop()
+			if !errors.Is(err, ErrConfirmUncertain) || strings.Contains(strings.Join(r.scripts, ""), "write memory") ||
+				slices.Contains(r.scripts, revertScript) || !strings.Contains(r.scripts[4], confirm) {
+				t.Fatalf("error=%v scripts=%q", err, r.scripts)
+			}
+			if tc.fault.stallAfter != "" && !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatal(err)
+			}
+			if tc.fault.omit != "" && (r.expires.IsZero() || !errors.Is(err, ErrRevertTimerBusy)) {
+				t.Fatalf("error=%v timer=%v", err, r.expires)
+			}
+		})
+	}
+}
+
+func TestRouterProbeGuards(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		r, cfg := startRouter(t, staleLine, nil)
+		want := ErrRevertUnsupported
+		r.mu.Lock()
+		r.archiveEnabled = busy
+		if busy {
+			r.expires = time.Now().Add(time.Minute)
+			r.pending = []string{otherRoute}
+			want = ErrRevertTimerBusy
+		}
+		expiry := r.expires
+		r.mu.Unlock()
+		err := applyRouter(t, cfg, testCIDR)
+		r.stop()
+		if !errors.Is(err, want) || !slices.Equal(r.scripts, []string{expectedShow, probeScript}) ||
+			!r.expires.Equal(expiry) || strings.Join(r.running, "\n") != staleLine {
+			t.Fatalf("scripts=%q error=%v running=%q", r.scripts, err, r.running)
+		}
+	}
+}
+
+func TestRouterUnsafeOverride(t *testing.T) {
+	r, cfg := startRouter(t, "", nil)
+	r.mu.Lock()
+	r.archiveEnabled = false
+	r.mu.Unlock()
+	cfg.AllowUnsafeNoRevert, cfg.RevertTimerMinutes = true, 0
+	err := applyRouter(t, cfg, testCIDR)
+	r.stop()
+	if err != nil || len(r.scripts) != 4 || !strings.Contains(r.scripts[1], "configure terminal\n") ||
+		!slices.Equal(r.startupConfig, r.running) || slices.Contains(r.scripts, confirmScript) {
+		t.Fatalf("scripts=%q error=%v", r.scripts, err)
+	}
+}
+
+func TestRouterAutomaticRollback(t *testing.T) {
+	for _, drop := range []bool{false, true} {
+		now := time.Now()
+		faults := map[int]sshFault{5: {beforeConfirm: func() { now = now.Add(6 * time.Minute) }}}
+		if drop {
+			faults = map[int]sshFault{4: {dropAfter: strings.Split(expectedShow, "\n")[1]}, 5: {reject: "session"}}
+		}
+		r, cfg := startRouter(t, staleLine, faults)
+		r.mu.Lock()
+		r.now = func() time.Time { return now }
+		r.mu.Unlock()
+		err := applyRouter(t, cfg, testCIDR)
+		r.stop()
+		if drop {
+			if err == nil || r.expires.IsZero() || !slices.Contains(r.running, permitLine) || slices.Contains(r.scripts, confirmScript) {
+				t.Fatalf("drop=%v running=%q scripts=%q", err, r.running, r.scripts)
+			}
+			now = r.expires.Add(time.Second)
+			r.expireLocked()
+		} else if !errors.Is(err, ErrConfirmUncertain) {
+			t.Fatal(err)
+		}
+		if !r.expires.IsZero() || strings.Join(r.running, "\n") != staleLine || strings.Contains(strings.Join(r.scripts, ""), "write memory") {
+			t.Fatalf("running=%q scripts=%q", r.running, r.scripts)
+		}
+	}
+}
+
+func TestRouterTransactionDeadline(t *testing.T) {
+	r, cfg := startRouter(t, staleLine, nil)
+	cfg.RevertTimerMinutes = 1
+	start := time.Now()
+	calls := 0
+	session := applySession{
+		cfg: cfg, candidate: mustRender(t, cfg, []netip.Prefix{mustPrefix(t, testCIDR)}), logger: slog.Default(),
+		now: func() time.Time {
+			calls++
+			if calls > 2 {
+				return start.Add(45 * time.Second)
+			}
+			return start
+		},
+	}
+	err := session.execute(t.Context())
+	r.stop()
+	if !errors.Is(err, context.DeadlineExceeded) || len(r.scripts) != 4 || r.scripts[3] != expectedShow ||
+		r.expires.IsZero() {
+		t.Fatalf("error=%v scripts=%q", err, r.scripts)
 	}
 }
