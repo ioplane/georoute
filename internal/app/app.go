@@ -320,6 +320,9 @@ func Run(
 	m *telemetry.Metrics,
 ) error {
 	logger = f.countryLogger(logger)
+	if err := f.validateCoverSelection(); err != nil {
+		return err
+	}
 	// A daemon can encounter different symlinks on a later cycle.
 	if err := f.CheckArtifactPaths(); err != nil {
 		return err
@@ -373,13 +376,15 @@ func runRIPE(ctx context.Context, f Flags, version string, logger *slog.Logger, 
 }
 
 type sourceSnapshot struct {
-	policies policyCovers
-	v4       []netip.Prefix
-	v6       []netip.Prefix
-	blocksV4 []netip.Prefix
-	blocksV6 []netip.Prefix
-	rawV4    int
-	rawV6    int
+	policies  policyCovers
+	blockedV4 []netip.Prefix
+	blockedV6 []netip.Prefix
+	v4        []netip.Prefix
+	v6        []netip.Prefix
+	blocksV4  []netip.Prefix
+	blocksV6  []netip.Prefix
+	rawV4     int
+	rawV6     int
 }
 
 func runSingleSource(
@@ -414,7 +419,13 @@ func runSingleSource(
 		m.SetPrefixCount("v4", "merged", len(v4))
 		m.SetPrefixCount("v6", "merged", len(v6))
 	}
-	covers := targetCovers{policies: snap.policies, v4: v4, v6: v6}
+	covers := targetCovers{
+		policies:  snap.policies,
+		v4:        v4,
+		v6:        v6,
+		blockedV4: snap.blockedV4,
+		blockedV6: snap.blockedV6,
+	}
 	if err := runTarget(ctx, f, logger, m, covers); err != nil {
 		return err
 	}
@@ -497,9 +508,11 @@ func loadAndLogExtras(
 }
 
 type targetCovers struct {
-	policies policyCovers
-	v4       []netip.Prefix
-	v6       []netip.Prefix
+	policies  policyCovers
+	v4        []netip.Prefix
+	v6        []netip.Prefix
+	blockedV4 []netip.Prefix
+	blockedV6 []netip.Prefix
 }
 
 type targetOps struct {
@@ -609,6 +622,9 @@ func (ops targetOps) commitTarget(
 }
 
 func renderTargetCandidate(f *Flags, covers *targetCovers) (string, error) {
+	if err := f.validateCoverSelection(); err != nil {
+		return "", err
+	}
 	switch f.Target {
 	case TargetFRR:
 		return "", nil

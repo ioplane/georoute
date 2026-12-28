@@ -42,7 +42,7 @@ func (f *ArtifactFlags) RegisterArtifacts(fs *flag.FlagSet) {
 	fs.StringVar(&f.ManifestOut, "manifest-out", "", "signed GoBGP manifest path")
 	fs.StringVar(&f.KeyFile, "manifest-key-file", "", "0600 hex key file")
 	fs.StringVar(&f.VerifyManifest, "verify-manifest", "", "manifest to verify")
-	fs.StringVar(&f.VerifyFeed, "verify-feed", "", "JSON feed to authenticate")
+	fs.StringVar(&f.VerifyFeed, "verify-feed", "", "GoBGP feed or ocserv profile to authenticate")
 	fs.StringVar(&f.DiffPrev, "diff-prev", "", "previous CIDR list")
 	fs.StringVar(&f.DiffNext, "diff-next", "", "next CIDR list")
 	fs.StringVar(&f.MaxDrop, "max-drop-ratio", "", "maximum removed address fraction (num/den)")
@@ -50,8 +50,8 @@ func (f *ArtifactFlags) RegisterArtifacts(fs *flag.FlagSet) {
 
 // HandleArtifacts processes positional argument rejection and offline --verify-* / --diff-* commands.
 func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, int) {
-	var err error
-	if fs.NArg() > 0 {
+	err := validateExplicitArtifactFlags(fs)
+	if err == nil && fs.NArg() > 0 {
 		err = fmt.Errorf("%w: unexpected positional arguments: %v", gobgp.ErrFeed, fs.Args())
 	}
 	fs.Visit(func(opt *flag.Flag) {
@@ -64,6 +64,10 @@ func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, in
 			return
 		}
 		switch opt.Name {
+		case "gobgp-schema-version", "gobgp-format":
+			if f.Target == TargetOcserv {
+				err = fmt.Errorf("%w: --%s is incompatible with --target=ocserv", ErrInvalidStartup, opt.Name)
+			}
 		case "manifest-out", "manifest-key-file", "verify-manifest", "verify-feed",
 			"diff-prev", "diff-next", "max-drop-ratio", "gobgp-family":
 			if opt.Value.String() == "" {
@@ -111,6 +115,31 @@ func (f *Flags) executeDiffArtifacts(ctx context.Context, verify bool) error {
 	return f.runDiff(ctx)
 }
 
+func (f *Flags) isGoBGPV1() bool {
+	return f.Target == TargetGoBGPFeed && (f.GoBGPSchemaVersion == "" || f.GoBGPSchemaVersion == "1") &&
+		(f.GoBGPFormat == "" || f.GoBGPFormat == "json")
+}
+
+// Resolve the domain from trusted configuration before opening any artifact.
+func (f *Flags) manifestDomain() (manifest.Domain, error) {
+	switch {
+	case f.isGoBGPV1():
+		return manifest.DomainGoBGPV1, nil
+	case f.Target == TargetGoBGPFeed && f.GoBGPSchemaVersion == "2":
+		switch f.GoBGPFormat {
+		case "", "json":
+			return manifest.DomainGoBGPV2JSON, nil
+		case "ndjson":
+			return manifest.DomainGoBGPV2NDJSON, nil
+		}
+	case f.Target == TargetOcserv && f.GoBGPFormat == "" && f.GoBGPSchemaVersion == "":
+		return manifest.DomainOcservV1, nil
+	}
+
+	return "", fmt.Errorf("%w: unsupported manifest target %q, schema %q, format %q",
+		ErrInvalidStartup, f.Target, f.GoBGPSchemaVersion, f.GoBGPFormat)
+}
+
 func (f *Flags) executeVerifyArtifacts() error {
 	if f.ManifestOut != "" || f.VerifyManifest == "" || f.VerifyFeed == "" {
 		return fmt.Errorf("%w: expected manifest and feed", gobgp.ErrFeed)
@@ -119,14 +148,31 @@ func (f *Flags) executeVerifyArtifacts() error {
 	return f.VerifySignedFeed()
 }
 
+// VerifySignedFeed selects the offline domain before loading the key or feed.
+func (f *Flags) VerifySignedFeed() error {
+	config := *f
+	if config.Target == "" {
+		config.Target = TargetGoBGPFeed
+	}
+	domain, err := config.manifestDomain()
+	if err != nil {
+		return err
+	}
+
+	return f.verifyArtifact(domain)
+}
+
 func (f *Flags) validateManifestOutputFlags() (bool, error) {
+	if _, err := f.manifestDomain(); err != nil {
+		return true, err
+	}
 	if err := f.CheckArtifactPaths(); err != nil {
 		return true, err
 	}
 	if f.ManifestOut == "" {
 		return true, fmt.Errorf("%w: missing manifest operation", gobgp.ErrFeed)
 	}
-	if f.Target != TargetGoBGPFeed || f.ManifestOut == TargetOutputStdout {
+	if f.ManifestOut == TargetOutputStdout {
 		return true, fmt.Errorf("%w: expected a separate GoBGP manifest path", gobgp.ErrFeed)
 	}
 
@@ -656,6 +702,18 @@ func (f *ArtifactFlags) LoadKey() (*manifest.Key, error) {
 
 // VerifySignedFeed authenticates VerifyFeed against VerifyManifest using LoadKey.
 func (f *ArtifactFlags) VerifySignedFeed() error {
+	return f.verifyArtifact(manifest.DomainGoBGPV1)
+}
+
+func maxArtifactBytes(domain manifest.Domain) int64 {
+	if domain == manifest.DomainOcservV1 {
+		return 1 << 20
+	}
+
+	return ripe.MaxBodyBytes
+}
+
+func (f *ArtifactFlags) verifyArtifact(domain manifest.Domain) error {
 	k, err := f.LoadKey()
 	if err != nil {
 		return err
@@ -663,8 +721,8 @@ func (f *ArtifactFlags) VerifySignedFeed() error {
 	defer k.Zero()
 
 	readManifest := artifactReader(f.VerifyManifest, maxManifestFileBytes)
-	readFeed := artifactReader(f.VerifyFeed, ripe.MaxBodyBytes)
-	if err := k.VerifyPair(readManifest, readFeed); err != nil {
+	readFeed := artifactReader(f.VerifyFeed, maxArtifactBytes(domain))
+	if err := k.VerifyPairForDomain(domain, readManifest, readFeed); err != nil {
 		return fmt.Errorf("verify signed feed: %w", err)
 	}
 
@@ -710,6 +768,10 @@ func (f *Flags) WriteSignedOutput(ctx context.Context, candidate string) error {
 }
 
 func (f *Flags) writeSignedOutput(ctx context.Context, candidate string, ops pairOps) error {
+	domain, err := f.manifestDomain()
+	if err != nil {
+		return err
+	}
 	before, err := f.artifactPaths(nil, nil)
 	if err != nil {
 		return err
@@ -717,7 +779,7 @@ func (f *Flags) writeSignedOutput(ctx context.Context, candidate string, ops pai
 	if f.ManifestOut == "" || f.ManifestOut == TargetOutputStdout {
 		return fmt.Errorf("%w: expected a separate GoBGP manifest path", ErrInvalidStartup)
 	}
-	if len(candidate) >= ripe.MaxBodyBytes {
+	if int64(len(candidate)) > maxArtifactBytes(domain) {
 		return fmt.Errorf("%w: signed feed exceeds size limit", gobgp.ErrFeed)
 	}
 	k, err := f.LoadKey()
@@ -726,17 +788,26 @@ func (f *Flags) writeSignedOutput(ctx context.Context, candidate string, ops pai
 	}
 	defer k.Zero()
 
-	return ops.signAndPublish(ctx, f, before, candidate, k.Sign)
+	return ops.signAndPublish(ctx, f, before, domain, candidate, func(feed []byte) ([]byte, error) {
+		return k.SignForDomain(domain, feed)
+	})
 }
 
 func (ops pairOps) signAndPublish(
 	ctx context.Context,
 	f *Flags,
 	before []artifactPath,
+	domain manifest.Domain,
 	candidate string,
 	sign func([]byte) ([]byte, error),
 ) error {
-	feed := []byte(candidate + "\n")
+	feed, err := formatTargetOutput(candidate)
+	if err != nil {
+		return err
+	}
+	if int64(len(feed)) > maxArtifactBytes(domain) {
+		return fmt.Errorf("%w: signed feed exceeds size limit", gobgp.ErrFeed)
+	}
 	raw, err := sign(feed)
 	if err != nil {
 		return fmt.Errorf("sign: %w", err)
@@ -1005,6 +1076,17 @@ func (f *Flags) runDiff(ctx context.Context) error {
 	return nil
 }
 
+func formatTargetOutput(contents string) ([]byte, error) {
+	if strings.TrimSuffix(contents, "\n") == "" || strings.HasSuffix(contents, "\n\n") {
+		return nil, fmt.Errorf("%w: empty output or multiple trailing newlines", gobgp.ErrFeed)
+	}
+	if !strings.HasSuffix(contents, "\n") {
+		contents += "\n"
+	}
+
+	return []byte(contents), nil
+}
+
 // WriteTargetOutput writes contents with a trailing newline to stdout ("-" or "") or atomically to path.
 func WriteTargetOutput(ctx context.Context, path, contents string, syncFile func(*os.File) error) error {
 	return writeTargetOutput(ctx, path, contents, syncFile, nil)
@@ -1019,13 +1101,17 @@ func writeTargetOutput(
 	if err := ctx.Err(); err != nil {
 		return fmt.Errorf("write target output: %w", err)
 	}
+	data, err := formatTargetOutput(contents)
+	if err != nil {
+		return err
+	}
 	if path == "" || path == TargetOutputStdout {
 		if beforeRename != nil {
 			if err := beforeRename(); err != nil {
 				return fmt.Errorf("before stdout: %w", err)
 			}
 		}
-		if _, err := fmt.Fprintln(os.Stdout, contents); err != nil {
+		if _, err := os.Stdout.Write(data); err != nil {
 			return fmt.Errorf("write stdout: %w", err)
 		}
 
@@ -1035,7 +1121,7 @@ func writeTargetOutput(
 	if beforeRename != nil {
 		check = func() error { return errors.Join(beforeRename(), ctx.Err()) }
 	}
-	if err := fsio.AtomicWriteChecked(path, []byte(contents+"\n"), check, syncFile); err != nil {
+	if err := fsio.AtomicWriteChecked(path, data, check, syncFile); err != nil {
 		return fmt.Errorf("write target output: %w", err)
 	}
 

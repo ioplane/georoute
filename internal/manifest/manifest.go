@@ -1,4 +1,4 @@
-// Package manifest authenticates canonical GoBGP feed JSON.
+// Package manifest authenticates GoBGP feeds and ocserv profiles.
 package manifest
 
 import (
@@ -13,12 +13,24 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
-	"io"
+	"net/netip"
+	"regexp"
 	"strconv"
+	"unicode/utf8"
+)
+
+// Domain identifies the configured payload format and HKDF info.
+type Domain string
+
+// Manifest domains separate keys even for identical payload bytes.
+const (
+	DomainGoBGPV1       Domain = "georoute-gobgp-manifest-v1"
+	DomainGoBGPV2JSON   Domain = "georoute-gobgp-manifest-v2-json"
+	DomainGoBGPV2NDJSON Domain = "georoute-gobgp-manifest-v2-ndjson"
+	DomainOcservV1      Domain = "georoute-ocserv-manifest-v1"
 )
 
 const (
-	domain            = "georoute-gobgp-manifest-v1"
 	hexDigitsPerByte  = 2
 	manifestSaltBytes = 16
 	safeJSONIntBits   = 53
@@ -72,11 +84,8 @@ func ParseKey(raw []byte) (*Key, error) {
 // Canonical returns RFC 8785 bytes for JSON with safe integer numbers only.
 func Canonical(raw []byte) ([]byte, error) {
 	dec := jsontext.NewDecoder(bytes.NewReader(raw))
-	for {
+	for dec.PeekKind() != 0 {
 		tok, err := dec.ReadToken()
-		if errors.Is(err, io.EOF) {
-			break
-		}
 		if err != nil {
 			return nil, fmt.Errorf("read JSON: %w", err)
 		}
@@ -94,6 +103,165 @@ func Canonical(raw []byte) ([]byte, error) {
 	}
 
 	return v, nil
+}
+
+// Valid reports whether the domain has a defined payload contract.
+func (d Domain) Valid() bool {
+	switch d {
+	case DomainGoBGPV1, DomainGoBGPV2JSON, DomainGoBGPV2NDJSON, DomainOcservV1:
+		return true
+	default:
+		return false
+	}
+}
+
+func (d Domain) payload(raw []byte) ([]byte, error) {
+	switch d {
+	case DomainGoBGPV1, DomainGoBGPV2JSON:
+		data, err := Canonical(raw)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		if !isJSONObject(data) {
+			return nil, ErrInvalid
+		}
+
+		return data, nil
+	case DomainGoBGPV2NDJSON, DomainOcservV1:
+		if !d.validLines(raw) {
+			return nil, ErrInvalid
+		}
+
+		return raw, nil
+	default:
+		return nil, ErrInvalid
+	}
+}
+
+func isJSONObject(data []byte) bool {
+	return len(data) > 0 && data[0] == '{' && data[len(data)-1] == '}'
+}
+
+var ocservHeader = regexp.MustCompile(`^# georoute target=ocserv schema=1 country=[A-Z]{2} ` +
+	`group=[a-z0-9][a-z0-9._-]{0,63} expansion=0$`)
+
+func (d Domain) validLines(raw []byte) bool {
+	if len(raw) == 0 || raw[len(raw)-1] != '\n' || bytes.ContainsRune(raw, '\r') ||
+		bytes.HasPrefix(raw, []byte("\ufeff")) || !utf8.Valid(raw) {
+		return false
+	}
+	body := raw[:len(raw)-1]
+	if d == DomainGoBGPV2NDJSON {
+		return validNDJSON(body)
+	}
+
+	return validOcserv(body)
+}
+
+func validOcserv(body []byte) bool {
+	header, routes, found := bytes.Cut(body, []byte{'\n'})
+	if !found || !ocservHeader.Match(header) || !bytes.HasPrefix(routes, []byte("route = ")) {
+		return false
+	}
+	var noRoute bool
+	var prev netip.Prefix
+	var pending []netip.Prefix
+	for line := range bytes.SplitSeq(routes, []byte{'\n'}) {
+		name, value, ok := bytes.Cut(line, []byte(" = "))
+		if !ok {
+			return false
+		}
+		switch string(name) {
+		case "route":
+			if noRoute {
+				return false
+			}
+		case "no-route":
+			if !noRoute {
+				noRoute = true
+				prev = netip.Prefix{}
+			}
+		default:
+			return false
+		}
+		raw := string(value)
+		p, err := netip.ParsePrefix(raw)
+		if err != nil || !validOcservPrefix(raw, prev, p, noRoute) {
+			return false
+		}
+		prev = p
+		if !noRoute {
+			pending = append(pending, p)
+			continue
+		}
+		pending, ok = advanceOcservRoutes(pending, p)
+		if !ok {
+			return false
+		}
+	}
+
+	return true
+}
+
+// Both groups are sorted, so discard earlier routes only after ruling out overlap.
+func advanceOcservRoutes(routes []netip.Prefix, excluded netip.Prefix) ([]netip.Prefix, bool) {
+	for len(routes) > 0 {
+		if routes[0].Overlaps(excluded) {
+			return nil, false
+		}
+		if excluded.Addr().Less(routes[0].Addr()) {
+			break
+		}
+		routes = routes[1:]
+	}
+
+	return routes, true
+}
+
+func validOcservPrefix(raw string, prev, p netip.Prefix, noRoute bool) bool {
+	if raw != p.String() || p.Bits() <= 0 || p.Addr().Is4In6() || p != p.Masked() {
+		return false
+	}
+	if !prev.IsValid() {
+		return true
+	}
+	if !prev.Addr().Less(p.Addr()) || prev.Overlaps(p) {
+		return false
+	}
+
+	return noRoute || prev.Bits() != p.Bits() ||
+		!netip.PrefixFrom(prev.Addr(), prev.Bits()-1).Masked().Contains(p.Addr())
+}
+
+func validNDJSON(body []byte) bool {
+	header, rest, found := bytes.Cut(body, []byte{'\n'})
+	if !found || !validRecord(header, `"header"`) {
+		return false
+	}
+	const maxPolicies = 3
+	for count := 0; ; count++ {
+		line, tail, more := bytes.Cut(rest, []byte{'\n'})
+		if !more {
+			return count > 0 && validRecord(line, `"trailer"`)
+		}
+		if count == maxPolicies || !validRecord(line, `"policy"`) {
+			return false
+		}
+		rest = tail
+	}
+}
+
+func validRecord(line []byte, want string) bool {
+	if !isJSONObject(line) {
+		return false
+	}
+	canonical, err := Canonical(line)
+	if err != nil || !bytes.Equal(line, canonical) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+
+	return json.Unmarshal(line, &fields) == nil && string(fields["record"]) == want
 }
 
 //nolint:tagliatelle // External manifest v1 wire schema uses hmacSha256.
@@ -114,7 +282,12 @@ func (e envelope) encode() ([]byte, error) {
 
 // Sign authenticates the SHA-256 digest with a fresh salt.
 func (k Key) Sign(feed []byte) ([]byte, error) {
-	payload, err := Canonical(feed)
+	return k.SignForDomain(DomainGoBGPV1, feed)
+}
+
+// SignForDomain authenticates the configured payload with a fresh salt.
+func (k Key) SignForDomain(domain Domain, feed []byte) ([]byte, error) {
+	payload, err := domain.payload(feed)
 	if err != nil {
 		return nil, err
 	}
@@ -139,6 +312,14 @@ func (k Key) Sign(feed []byte) ([]byte, error) {
 // VerifyPair authenticates a feed between two reads of the same manifest.
 // Each read must return an independent snapshot.
 func (k Key) VerifyPair(readManifest, readFeed func() ([]byte, error)) error {
+	return k.VerifyPairForDomain(DomainGoBGPV1, readManifest, readFeed)
+}
+
+// VerifyPairForDomain requires a stable manifest across both reads.
+func (k Key) VerifyPairForDomain(domain Domain, readManifest, readFeed func() ([]byte, error)) error {
+	if !domain.Valid() {
+		return ErrInvalid
+	}
 	first, err := readManifest()
 	if err != nil {
 		return fmt.Errorf("read manifest: %w", err)
@@ -147,7 +328,7 @@ func (k Key) VerifyPair(readManifest, readFeed func() ([]byte, error)) error {
 	if err != nil {
 		return fmt.Errorf("read feed: %w", err)
 	}
-	if err = k.Verify(feed, first); err != nil {
+	if err = k.VerifyForDomain(domain, feed, first); err != nil {
 		return fmt.Errorf("verify: %w", err)
 	}
 	last, err := readManifest()
@@ -163,6 +344,14 @@ func (k Key) VerifyPair(readManifest, readFeed func() ([]byte, error)) error {
 
 // Verify authenticates the complete canonical payload and strict envelope.
 func (k Key) Verify(feed, raw []byte) error {
+	return k.VerifyForDomain(DomainGoBGPV1, feed, raw)
+}
+
+// VerifyForDomain checks the envelope against the expected domain and payload.
+func (k Key) VerifyForDomain(domain Domain, feed, raw []byte) error {
+	if !domain.Valid() {
+		return ErrInvalid
+	}
 	canonical, err := Canonical(raw)
 	if err != nil {
 		return err
@@ -183,7 +372,7 @@ func (k Key) Verify(feed, raw []byte) error {
 	if err != nil || len(salt) != manifestSaltBytes || hex.EncodeToString(salt) != e.Salt {
 		return ErrInvalid
 	}
-	payload, err := Canonical(feed)
+	payload, err := domain.payload(feed)
 	if err != nil {
 		return err
 	}
@@ -202,11 +391,11 @@ func (k Key) Verify(feed, raw []byte) error {
 	return nil
 }
 
-func (k Key) tag(digest [sha256.Size]byte, salt []byte, info string) ([]byte, error) {
+func (k Key) tag(digest [sha256.Size]byte, salt []byte, info Domain) ([]byte, error) {
 	if k.keyMaterial == nil || len(k.secret) != sha256.Size {
 		return nil, errKey
 	}
-	derived, err := hkdf.Key(sha256.New, k.secret, salt, info, sha256.Size)
+	derived, err := hkdf.Key(sha256.New, k.secret, salt, string(info), sha256.Size)
 	if err != nil {
 		return nil, fmt.Errorf("derive MAC key: %w", err)
 	}

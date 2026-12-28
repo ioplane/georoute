@@ -108,6 +108,7 @@ type multiCycle struct {
 	accounting envelope
 	fetcher    providers.Fetcher
 	store      shardStore
+	opts       provenance.MergeOptions
 	flags      Flags
 	geo        int
 	observed   int
@@ -140,6 +141,9 @@ func newMultiCycle(f Flags, fetcher *providers.Fetcher, logger *slog.Logger, met
 
 func (c *multiCycle) run(ctx context.Context, selected []string, version string) error {
 	err := c.collect(ctx, orderProvidersForASNResolution(selected, c.flags), version)
+	if err == nil {
+		err = c.configureMerge()
+	}
 	if err == nil {
 		err = c.stage(ctx)
 	}
@@ -461,7 +465,7 @@ func (c *multiCycle) observe(ctx context.Context, raw provenance.Observation) er
 	if overlap {
 		return c.store.observe(ctx, o)
 	}
-	if c.flags.Multi.RPKIVRPSource != "" && o.OriginASN != 0 && o.Policy.Routable() {
+	if c.opts.RejectRPKIInvalid && o.OriginASN != 0 && provenance.EffectivePolicy(o, c.opts).Routable() {
 		c.accounting.add(o.Prefix)
 
 		return c.store.add(ctx, packRow(o.Prefix, o.OriginASN, countID, 0))
@@ -487,30 +491,34 @@ func (c *multiCycle) vrp(ctx context.Context, v provenance.VRP) error {
 	return c.store.add(ctx, packRow(v.Prefix, v.ASN, vrpID, v.MaxLength))
 }
 
-func (c *multiCycle) merge(ctx context.Context) error {
+func (c *multiCycle) configureMerge() error {
 	f := c.flags.Multi
 	excluded, err := parseExcludedProviders(f.ExcludeProviderTypes)
 	if err != nil {
 		return err
 	}
-	c.output.filter, err = parsePolicyFilter(f.GoBGPPolicyFilter)
+	c.opts = provenance.MergeOptions{
+		TargetCountry:          c.flags.Country,
+		TraceOracle:            c.trace,
+		RejectRPKIInvalid:      f.RPKIVRPSource != "",
+		ExcludedProviderTypes:  excluded,
+		RequireDFZAnnounced:    f.RequireDFZAnnounced,
+		ExcludeSpecialUse:      f.ExcludeSpecialUse,
+		ExcludeDocumentation:   f.ExcludeDocumentation,
+		StrictIPv6Global:       f.StrictIPv6Global,
+		AssignPolicyByProvider: f.PolicyByProvider,
+	}
+
+	return nil
+}
+
+func (c *multiCycle) merge(ctx context.Context) error {
+	var err error
+	c.output.filter, err = parsePolicyFilter(c.flags.Multi.GoBGPPolicyFilter)
 	if err != nil {
 		return err
 	}
-	m := shardMerger{
-		store: &c.store, output: &c.output, limit: shardRows,
-		opts: provenance.MergeOptions{
-			TargetCountry:          c.flags.Country,
-			TraceOracle:            c.trace,
-			RejectRPKIInvalid:      f.RPKIVRPSource != "",
-			ExcludedProviderTypes:  excluded,
-			RequireDFZAnnounced:    f.RequireDFZAnnounced,
-			ExcludeSpecialUse:      f.ExcludeSpecialUse,
-			ExcludeDocumentation:   f.ExcludeDocumentation,
-			StrictIPv6Global:       f.StrictIPv6Global,
-			AssignPolicyByProvider: f.PolicyByProvider,
-		},
-	}
+	m := shardMerger{store: &c.store, output: &c.output, limit: shardRows, opts: c.opts}
 	for c.store.window.trimmed {
 		if err = c.store.scan(ctx, m.accept); err != nil {
 			return err

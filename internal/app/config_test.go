@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -73,6 +75,28 @@ func TestDaemonHTTPFlags(t *testing.T) {
 	}
 }
 
+func TestRunRejectsSingleSourceGuards(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected RIPE request")
+	}))
+	defer srv.Close()
+	for name, multi := range map[string]MultiSourceFlags{
+		"require-dfz-announced":  {RequireDFZAnnounced: true},
+		"blocklist-sources":      {BlocklistSources: "blocks.txt"},
+		"rpki-vrp-source":        {RPKIVRPSource: "vrps.json"},
+		"asn-catalog":            {ASNCatalogSource: "asns.csv"},
+		"exclude-provider-types": {ExcludeProviderTypes: "vpn"},
+		"policy-by-provider":     {PolicyByProvider: true},
+	} {
+		f := Flags{Source: SourceRIPE, Country: "UZ", FeedURL: srv.URL, Multi: multi}
+		err := Run(t.Context(), f, "test", discardLogger(), nil)
+		if !errors.Is(err, ErrInvalidStartup) || !strings.Contains(err.Error(), "--"+name) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+}
+
 func TestSingleSourceRejectsMultiSourceGuards(t *testing.T) {
 	for _, source := range []string{SourceRIPE, SourceIPIntel} {
 		for _, tc := range []struct{ name, value string }{
@@ -84,6 +108,12 @@ func TestSingleSourceRejectsMultiSourceGuards(t *testing.T) {
 			{"exclude-provider-types", "vpn"},
 			{"policy-by-provider", "true"},
 			{"policy-by-provider", "false"},
+			{"exclude-special-use", "true"},
+			{"exclude-special-use", "false"},
+			{"exclude-documentation", "true"},
+			{"exclude-documentation", "false"},
+			{"strict-ipv6-global", "true"},
+			{"strict-ipv6-global", "false"},
 		} {
 			t.Run(source+"/"+tc.name+"="+tc.value, func(t *testing.T) {
 				args := []string{"--source=" + source, "--target=file", "--mode=render"}

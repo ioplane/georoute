@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/ioplane/georoute/internal/fsio"
+	"github.com/ioplane/georoute/internal/gobgp"
 	"github.com/ioplane/georoute/internal/manifest"
 )
 
@@ -151,7 +152,7 @@ func TestCancelAfterSigningPreservesOutputs(t *testing.T) {
 
 		return os.ErrInvalid
 	}}
-	err = ops.signAndPublish(ctx, f, before, secondFeed, func(feed []byte) ([]byte, error) {
+	err = ops.signAndPublish(ctx, f, before, manifest.DomainGoBGPV1, secondFeed, func(feed []byte) ([]byte, error) {
 		raw, signErr := key.Sign(feed)
 		if signErr != nil {
 			t.Fatal(signErr)
@@ -238,15 +239,16 @@ func pairBytes(t *testing.T, path string) []byte {
 	return data
 }
 
-func verifyPairCLI(t *testing.T, f *Flags, want int) {
+func verifyPairCLI(t *testing.T, f *Flags, want int, opts ...string) {
 	t.Helper()
-	args := []string{
-		"--verify-feed=" + f.TargetOutput,
-		"--verify-manifest=" + f.ManifestOut,
-		"--manifest-key-file=" + f.KeyFile,
-	}
-	if code := RunCLI(t.Context(), args, "test"); code != want {
-		t.Fatalf("verify exit code = %d, want %d", code, want)
+	args := make([]string, 0, 3+len(opts))
+	args = append(args,
+		"--verify-feed="+f.TargetOutput,
+		"--verify-manifest="+f.ManifestOut,
+		"--manifest-key-file="+f.KeyFile,
+	)
+	if code := RunCLI(t.Context(), append(args, opts...), "test"); code != want {
+		t.Fatalf("verify %v exit code = %d, want %d", opts, code, want)
 	}
 }
 
@@ -1169,5 +1171,254 @@ func TestConcurrentSignedPairReader(t *testing.T) {
 		if err := f.VerifySignedFeed(); err != nil || string(pairBytes(t, f.TargetOutput)) != candidate+"\n" {
 			t.Fatalf("generation %d did not commit: %v", generation, err)
 		}
+	}
+}
+
+const (
+	ndjsonFeed = `{"record":"header"}
+{"record":"policy"}
+{"record":"trailer"}
+`
+	ocservMetadata = "# georoute target=ocserv schema=1 country=UZ group=uz-split expansion=0\n"
+	ocservRoute    = "route = 192.0.2.0/25"
+	ocservFeed     = ocservMetadata + ocservRoute
+)
+
+func TestOfflineManifestDomain(t *testing.T) {
+	for _, tc := range []struct {
+		target, schema, format string
+		domain                 manifest.Domain
+		feed                   string
+	}{
+		{TargetGoBGPFeed, "", "", manifest.DomainGoBGPV1, firstFeed},
+		{TargetGoBGPFeed, "", "json", manifest.DomainGoBGPV1, firstFeed},
+		{TargetGoBGPFeed, "1", "", manifest.DomainGoBGPV1, firstFeed},
+		{TargetGoBGPFeed, "1", "json", manifest.DomainGoBGPV1, firstFeed},
+		{TargetGoBGPFeed, "2", "", manifest.DomainGoBGPV2JSON, firstFeed},
+		{TargetGoBGPFeed, "2", "json", manifest.DomainGoBGPV2JSON, firstFeed},
+		{TargetGoBGPFeed, "2", "ndjson", manifest.DomainGoBGPV2NDJSON, ndjsonFeed},
+		{TargetOcserv, "", "", manifest.DomainOcservV1, ocservFeed},
+	} {
+		t.Run(tc.target+"/"+tc.schema+"/"+tc.format, func(t *testing.T) {
+			f := signedPairFlags(t)
+			f.Target, f.GoBGPSchemaVersion, f.GoBGPFormat = tc.target, tc.schema, tc.format
+			if err := f.WriteSignedOutput(t.Context(), tc.feed); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.verifyArtifact(tc.domain); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.VerifySignedFeed(); err != nil {
+				t.Fatal(err)
+			}
+			if tc.target == TargetOcserv {
+				verifyPairCLI(t, f, 0, "--target="+tc.target)
+				t.Setenv("GEOROUTE_TARGET", TargetOcserv)
+				verifyPairCLI(t, f, 0)
+				verifyPairCLI(t, f, 2, "--target=")
+
+				return
+			}
+			want := 0
+			if tc.schema == "" || tc.format == "" {
+				want = 2
+			}
+			schema, format := "--gobgp-schema-version="+tc.schema, "--gobgp-format="+tc.format
+			verifyPairCLI(t, f, want, "--target="+tc.target, schema, format)
+			verifyPairCLI(t, f, 2, "--target=", schema, format)
+			if tc.format == "ndjson" {
+				t.Setenv("GEOROUTE_GOBGP_SCHEMA_VERSION", tc.schema)
+				t.Setenv("GEOROUTE_GOBGP_FORMAT", tc.format)
+				verifyPairCLI(t, f, 0)
+			} else if tc.schema == "" && tc.format == "" {
+				verifyPairCLI(t, f, 0)
+				verifyPairCLI(t, f, 0, "--target="+tc.target)
+			}
+		})
+	}
+}
+
+func TestInvalidOfflineManifestDomain(t *testing.T) {
+	f := signedPairFlags(t)
+	f.KeyFile = filepath.Join(t.TempDir(), "missing")
+	verifyPairCLI(t, f, 2, "--target=")
+	for _, tc := range []struct{ target, schema, format string }{
+		{TargetGoBGPFeed, "", "ndjson"},
+		{TargetGoBGPFeed, "1", "ndjson"},
+		{TargetGoBGPFeed, "3", "json"},
+		{TargetGoBGPFeed, "2", "unknown"},
+		{TargetOcserv, "", "json"},
+		{TargetOcserv, "1", ""},
+		{TargetOcserv, "1", "ndjson"},
+		{TargetOcserv, "2", ""},
+		{TargetFRR, "", ""},
+		{TargetIOSXE, "", ""},
+		{TargetFile, "", ""},
+		{"unknown", "", ""},
+	} {
+		f.Target, f.GoBGPSchemaVersion, f.GoBGPFormat = tc.target, tc.schema, tc.format
+		if err := f.VerifySignedFeed(); !errors.Is(err, ErrInvalidStartup) {
+			t.Errorf("%v: expected configuration error before file access, got %v", tc, err)
+		}
+		opts := []string{"--target=" + tc.target}
+		if tc.schema != "" {
+			opts = append(opts, "--gobgp-schema-version="+tc.schema)
+		}
+		if tc.format != "" {
+			opts = append(opts, "--gobgp-format="+tc.format)
+		}
+		verifyPairCLI(t, f, 2, opts...)
+	}
+	for _, opt := range []string{"--gobgp-schema-version=", "--gobgp-format="} {
+		verifyPairCLI(t, f, 2, "--target=ocserv", opt)
+		live := testFeedFlags(t)
+		fs := flag.NewFlagSet("startup", flag.ContinueOnError)
+		RegisterFeedFlags(fs, &live)
+		if err := fs.Parse([]string{opt}); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateStartup(&live, fs); !errors.Is(err, ErrInvalidStartup) {
+			t.Errorf("startup with %s: %v", opt, err)
+		}
+	}
+}
+
+func TestOcservArtifactLimit(t *testing.T) {
+	t.Parallel()
+	const limit = 1 << 20
+	f := signedPairFlags(t)
+	f.Target = TargetOcserv
+	const lineSize = len("\nno-route = 2001:db8:1000::/48")
+	const remaining = limit - len(ocservFeed) - 1
+	var b strings.Builder
+	b.Grow(limit)
+	b.WriteString(strings.Replace(ocservFeed, "uz-split", "uz-split"+strings.Repeat("x", remaining%lineSize), 1))
+	for i := range remaining / lineSize {
+		fmt.Fprintf(&b, "\nno-route = 2001:db8:%x::/48", 0x1000+i)
+	}
+	profile := b.String()
+	if err := f.WriteSignedOutput(t.Context(), profile); err != nil {
+		t.Fatal(err)
+	}
+	if got := pairBytes(t, f.TargetOutput); len(got) != limit || got[limit-1] != '\n' {
+		t.Fatalf("expected %d bytes including LF, got %d", limit, len(got))
+	}
+	if err := f.VerifySignedFeed(); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"x", "x\n"} {
+		if err := f.WriteSignedOutput(t.Context(), profile+suffix); !errors.Is(err, gobgp.ErrFeed) {
+			t.Fatalf("oversized publication with suffix %q: %v", suffix, err)
+		}
+	}
+	if err := f.VerifySignedFeed(); err != nil {
+		t.Fatalf("previous pair: %v", err)
+	}
+	if err := os.WriteFile(f.TargetOutput, []byte(profile+"x\n"), fsio.SecretFileMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.VerifySignedFeed(); !errors.Is(err, fsio.ErrArtifact) {
+		t.Fatalf("oversized verification: %v", err)
+	}
+}
+
+func TestTargetOutputTrailingLF(t *testing.T) {
+	for _, tc := range []struct {
+		target, schema, format string
+		candidate, want        string
+	}{
+		{TargetGoBGPFeed, "", "", firstFeed, "{\"prefix\":\"192.0.2.0/24\"}\n"},
+		{TargetGoBGPFeed, "2", "json", firstFeed + "\n", "{\"prefix\":\"192.0.2.0/24\"}\n"},
+		{TargetGoBGPFeed, "2", "ndjson", ndjsonFeed, ndjsonFeed},
+		{TargetOcserv, "", "", ocservFeed + "\n", ocservFeed + "\n"},
+	} {
+		t.Run(tc.target+"/"+tc.schema+"/"+tc.format, func(t *testing.T) {
+			stdout := captureStdout(t)
+			unsigned := filepath.Join(t.TempDir(), "unsigned")
+			for _, path := range []string{unsigned, TargetOutputStdout} {
+				if err := WriteTargetOutput(t.Context(), path, tc.candidate, nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f := signedPairFlags(t)
+			f.Target, f.GoBGPSchemaVersion, f.GoBGPFormat = tc.target, tc.schema, tc.format
+			if err := f.WriteSignedOutput(t.Context(), tc.candidate); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{stdout.Name(), unsigned, f.TargetOutput} {
+				got := pairBytes(t, path)
+				if bytes.HasSuffix(got, []byte("\n\n")) || string(got) != tc.want {
+					t.Errorf("%s: got %q, want %q", path, got, tc.want)
+				}
+			}
+			if err := f.VerifySignedFeed(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestTargetOutputRejectsInvalidFraming(t *testing.T) {
+	stdout := captureStdout(t)
+	unsigned := filepath.Join(t.TempDir(), "unsigned")
+	f := signedPairFlags(t)
+	for _, candidate := range []string{"", "\n", "\n\n", firstFeed + "\n\n"} {
+		for _, path := range []string{unsigned, TargetOutputStdout} {
+			if err := WriteTargetOutput(t.Context(), path, candidate, nil); !errors.Is(err, gobgp.ErrFeed) {
+				t.Errorf("%s: expected framing error for %q, got %v", path, candidate, err)
+			}
+		}
+		if err := f.WriteSignedOutput(t.Context(), candidate); !errors.Is(err, gobgp.ErrFeed) {
+			t.Errorf("signed output: expected framing error for %q, got %v", candidate, err)
+		}
+		assertMissing(t, unsigned)
+		assertMissing(t, f.TargetOutput)
+		assertMissing(t, f.ManifestOut)
+		if got := pairBytes(t, stdout.Name()); len(got) != 0 {
+			t.Fatalf("unexpected stdout %q", got)
+		}
+	}
+}
+
+func TestRejectOfflineOnlyRendering(t *testing.T) {
+	t.Parallel()
+	f := testFeedFlags(t)
+	f.ApplyDefaults()
+	for _, tc := range []struct {
+		want                   error
+		target, schema, format string
+	}{
+		{ErrInvalidStartup, TargetGoBGPFeed, "2", "json"},
+		{ErrInvalidStartup, TargetGoBGPFeed, "2", "ndjson"},
+		{ErrInvalidStartup, TargetGoBGPFeed, "1", "ndjson"},
+		{ErrUnsupportedTarget, TargetOcserv, "", ""},
+	} {
+		f.Target, f.GoBGPSchemaVersion, f.GoBGPFormat = tc.target, tc.schema, tc.format
+		if err := ValidateStartup(f); !errors.Is(err, tc.want) {
+			t.Errorf("startup %v: %v", tc, err)
+		}
+		if candidate, err := renderTargetCandidate(&f, &targetCovers{}); candidate != "" || !errors.Is(err, tc.want) {
+			t.Errorf("render %v: %q, %v", tc, candidate, err)
+		}
+	}
+}
+
+func TestSingleSourceCoverSelection(t *testing.T) {
+	t.Parallel()
+	f := testFeedFlags(t)
+	f.ApplyDefaults()
+	f.Multi.GoBGPPolicyFilter = "201"
+	if err := ValidateStartup(f); !errors.Is(err, ErrInvalidStartup) {
+		t.Fatalf("RIPE policy filter: %v", err)
+	}
+	f.Multi.GoBGPPolicyFilter = ""
+	f.GoBGPSchemaVersion = "2"
+	if err := Run(t.Context(), f, "test", discardLogger(), nil); !errors.Is(err, ErrInvalidStartup) {
+		t.Fatalf("unsupported schema: %v", err)
+	}
+	f.GoBGPSchemaVersion = ""
+	f.Target = TargetOcserv
+	if err := ValidateStartup(f); !errors.Is(err, ErrUnsupportedTarget) {
+		t.Fatalf("unsupported live target: %v", err)
 	}
 }

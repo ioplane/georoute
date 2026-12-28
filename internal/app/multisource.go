@@ -249,10 +249,15 @@ func parseExcludedProviders(raw string) (map[provenance.ProviderType]bool, error
 }
 
 func parsePolicyFilter(raw string) (map[provenance.Policy]bool, error) {
-	items := splitCSVList(raw)
-	out := make(map[provenance.Policy]bool, len(items))
-	for _, item := range items {
+	if raw == "" {
+		return nil, nil //nolint:nilnil // A nil map means no policy filter was requested.
+	}
+	out := make(map[provenance.Policy]bool)
+	for item := range strings.SplitSeq(raw, ",") {
 		pol := provenance.Policy(strings.TrimSpace(item))
+		if pol == "" {
+			return nil, fmt.Errorf("%w: --gobgp-policy-filter contains an empty item", ErrInvalidStartup)
+		}
 		if !pol.Routable() {
 			return nil, fmt.Errorf("%w: --gobgp-policy-filter %q must be 201, 202, or 203", ErrMultiSource, item)
 		}
@@ -305,23 +310,19 @@ func runMultiSource(
 		return cycle.runFile(ctx, selected, version)
 	}
 	out := multiOutput{target: f.Target}
-	cycle.output.emit = out.stage
-	var policies policyCovers
-	if f.Breaker.Enabled {
-		policies = make(policyCovers)
-		cycle.output.emit = func(pol provenance.Policy, p netip.Prefix) error {
-			if pol != "" && (p.Addr().Is4() || targetSupportsIPv6(f.Target)) {
-				policies[pol] = append(policies[pol], p)
-			}
-
-			return out.stage(pol, p)
-		}
+	if needsPolicyCovers(&f) {
+		out.covers.policies = make(policyCovers)
 	}
+	cycle.output.emit = out.stage
 	if err = cycle.render(ctx, selected, version, &out); err != nil {
 		return err
 	}
 
-	return runTarget(ctx, f, logger, m, targetCovers{policies: policies, v4: out.v4, v6: out.v6})
+	return runTarget(ctx, f, logger, m, out.covers)
+}
+
+func needsPolicyCovers(f *Flags) bool {
+	return f.Breaker.Enabled || f.Target == TargetGoBGPFeed
 }
 
 func (c *multiCycle) render(ctx context.Context, selected []string, version string, out *multiOutput) error {
@@ -692,8 +693,7 @@ func ipintelObservations(
 	asns []ipintel.ASNRecord,
 	known map[uint32]providers.ASNMeta,
 ) (*providers.Snapshot, error) {
-	excluded, err := parseExcludedProviders(f.Multi.ExcludeProviderTypes)
-	if err != nil {
+	if _, err := parseExcludedProviders(f.Multi.ExcludeProviderTypes); err != nil {
 		return nil, err
 	}
 	strict := requiresASNClassification(f)
@@ -714,10 +714,9 @@ func ipintelObservations(
 		if strict && (rec.OriginASN == 0 || pt == "" || pt == provenance.ProviderUnknown) {
 			return nil, fmt.Errorf("%w: unconfirmed ipintel provider for %s", providers.ErrFormat, rec.Prefix)
 		}
-		if excluded[pt] {
-			pol = provenance.PolicyBlock
-		} else if f.Multi.PolicyByProvider && pol.Routable() {
-			pol = provenance.PolicyForProvider(pt)
+		if f.Multi.PolicyByProvider && pol.Routable() {
+			// Merge derives provider policy from 201 after building the target envelope.
+			pol = provenance.Policy201
 		}
 		snap.Observations = append(snap.Observations, provenance.Observation{
 			Prefix:    rec.Prefix,

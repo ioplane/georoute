@@ -35,7 +35,10 @@ func assertCovers(t *testing.T, got capturedCovers, dropped int, want provenance
 	t.Helper()
 	expected := capturedCovers{"": slices.Concat(want.IPv4, want.IPv6)}
 	policies := [...]provenance.Policy{
-		provenance.Policy201, provenance.Policy202, provenance.Policy203, provenance.PolicyBlock,
+		provenance.Policy201, provenance.Policy202, provenance.Policy203,
+	}
+	if ps := slices.Concat(want.BlockedV4, want.BlockedV6); len(ps) > 0 {
+		expected[provenance.PolicyBlock] = ps
 	}
 	for _, pol := range policies {
 		if ps := slices.Concat(want.ByPolicyV4[pol], want.ByPolicyV6[pol]); len(ps) > 0 {
@@ -120,21 +123,72 @@ func TestShardEquivalence(t *testing.T) {
 func checkShards(t *testing.T, seed uint64, dfz bool) {
 	t.Helper()
 	obs, routes, vrps, blocks := shardFixture(seed)
+	checkShardMerge(t, MultiSourceFlags{RequireDFZAnnounced: dfz, PolicyByProvider: seed%2 == 0},
+		obs, routes, vrps, blocks)
+}
+
+func TestShardInvalidVPNEquivalence(t *testing.T) {
+	t.Parallel()
+	for _, flags := range []MultiSourceFlags{{PolicyByProvider: true}, {ExcludeProviderTypes: "vpn"}} {
+		for _, scenario := range []string{"crossing", "duplicate", "outside"} {
+			t.Run(fmt.Sprintf("byProvider=%t/%s", flags.PolicyByProvider, scenario), func(t *testing.T) {
+				t.Parallel()
+				var obs []provenance.Observation
+				vrps := make([]provenance.VRP, 0, 2)
+				for family := range 2 {
+					root := corpusPrefix(family, 0, 0)
+					vrps = append(vrps, provenance.VRP{Prefix: root, ASN: 64496, MaxLength: uint8(root.Bits() + 8)})
+					vpn := provenance.Observation{
+						Prefix: corpusPrefix(family, 0, 1), Country: "UZ", Source: provenance.SourceIPInfo,
+						OriginASN: 64497, Provider: provenance.ProviderVPN,
+					}
+					obs = append(obs, provenance.Observation{
+						Prefix: corpusPrefix(family, 128, 1), Country: "UZ", Source: provenance.SourceRIR,
+					})
+					switch scenario {
+					case "crossing":
+						obs = append(obs, provenance.Observation{
+							Prefix: corpusPrefix(family, 64, 2), Country: "UZ", Source: provenance.SourceRIR,
+						})
+					case "duplicate":
+						obs = append(obs, vpn)
+					case "outside":
+						vpn.Country = "OT"
+					}
+					obs = append(obs, vpn)
+				}
+				checkShardMerge(t, flags, obs, nil, vrps, nil)
+			})
+		}
+	}
+}
+
+func checkShardMerge(t *testing.T, flags MultiSourceFlags, obs []provenance.Observation,
+	routes []provenance.DFZRoute, vrps []provenance.VRP, blocks []netip.Prefix,
+) {
+	t.Helper()
 	table, err := provenance.NewVRPTable(vrps)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flags.RPKIVRPSource = "vrps"
+	c := newMultiCycle(Flags{Country: "UZ", Multi: flags}, &providers.Fetcher{}, discardLogger(), nil)
+	if err = c.configureMerge(); err != nil {
+		t.Fatal(err)
+	}
+	excluded, err := parseExcludedProviders(flags.ExcludeProviderTypes)
 	if err != nil {
 		t.Fatal(err)
 	}
 	opts := provenance.MergeOptions{
 		TargetCountry: "UZ", VRPs: table, RejectRPKIInvalid: true,
-		DFZAnnounced: routes, RequireDFZAnnounced: dfz, AdditionalExclusions: blocks,
-		AssignPolicyByProvider: seed%2 == 0,
+		DFZAnnounced: routes, RequireDFZAnnounced: flags.RequireDFZAnnounced, AdditionalExclusions: blocks,
+		AssignPolicyByProvider: flags.PolicyByProvider, ExcludedProviderTypes: excluded,
 	}
 	want, err := provenance.Merge(obs, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := Flags{Country: "UZ", Multi: MultiSourceFlags{RPKIVRPSource: "vrps", RequireDFZAnnounced: dfz}}
-	c := newMultiCycle(f, &providers.Fetcher{}, discardLogger(), nil)
 	for _, o := range obs {
 		if err = c.discover(o); err != nil {
 			t.Fatal(err)
@@ -162,10 +216,9 @@ func checkShards(t *testing.T, seed uint64, dfz bool) {
 			t.Fatal(err)
 		}
 	}
-	opts.VRPs, opts.DFZAnnounced, opts.AdditionalExclusions = nil, nil, nil
 	for _, limit := range []int{1, 7, shardRows} {
 		got := make(capturedCovers)
-		m := shardMerger{store: &c.store, limit: limit, opts: opts, output: &shardOutput{emit: got.add}}
+		m := shardMerger{store: &c.store, limit: limit, opts: c.opts, output: &shardOutput{emit: got.add}}
 		if err = m.merge(t.Context()); err != nil {
 			t.Fatal(err)
 		}
@@ -800,5 +853,38 @@ func TestLateTargetClassification(t *testing.T) {
 		if !slices.Equal(got[provenance.Policy203], []netip.Prefix{netip.MustParsePrefix("192.0.2.0/24")}) {
 			t.Fatalf("lost earlier classification: %v", got)
 		}
+	}
+}
+
+func TestShardFilteredBlockedCovers(t *testing.T) {
+	t.Parallel()
+	f := Flags{Target: TargetGoBGPFeed}
+	if !needsPolicyCovers(&f) {
+		t.Fatal("GoBGP lost policy groups without a breaker")
+	}
+	out := multiOutput{target: f.Target}
+	out.covers.policies = make(policyCovers)
+	shards := shardOutput{emit: out.stage, filter: map[provenance.Policy]bool{provenance.Policy202: true}}
+	p := netip.MustParsePrefix
+	result := provenance.MergeResult{
+		ByPolicyV4: map[provenance.Policy][]netip.Prefix{provenance.Policy201: {p("192.0.2.128/25")}},
+		ByPolicyV6: map[provenance.Policy][]netip.Prefix{provenance.Policy202: {p("2001:db8::80/121")}},
+		BlockedV4:  []netip.Prefix{p("192.0.2.0/25")},
+		BlockedV6:  []netip.Prefix{p("2001:db8::/121")},
+	}
+	for _, lo := range []netip.Addr{netip.IPv4Unspecified(), netip.IPv6Unspecified()} {
+		if err := shards.append(result, lo, netip.Addr{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := shards.flush(); err != nil {
+		t.Fatal(err)
+	}
+	got := out.covers
+	if !slices.Equal(got.blockedV4, result.BlockedV4) || !slices.Equal(got.blockedV6, result.BlockedV6) ||
+		len(got.v4) != 0 || !slices.Equal(got.v6, result.ByPolicyV6[provenance.Policy202]) ||
+		len(got.policies) != 2 || !slices.Equal(got.policies[provenance.Policy201], result.ByPolicyV4[provenance.Policy201]) ||
+		!slices.Equal(got.policies[provenance.Policy202], got.v6) {
+		t.Fatalf("filtered covers: %+v", got)
 	}
 }

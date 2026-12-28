@@ -2441,6 +2441,7 @@ func TestMissingBaselineAppearsDuringSourceLoad(t *testing.T) {
 func TestStreamedFileBreakerCommit(t *testing.T) {
 	t.Parallel()
 	f := geofeedFlags(t)
+	f.Multi.GoBGPPolicyFilter = ""
 	f.Breaker = breakerFlags(t, TargetFile).Breaker
 	f.Multi.BlocklistSources = writeConflictCSV(t, "192.0.2.0/25\n")
 	run := func() error { return Run(t.Context(), f, "test", discardLogger(), nil) }
@@ -2455,6 +2456,12 @@ func TestStreamedFileBreakerCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	const want = "192.0.2.128/25"
+	if got := string(pairBytes(t, f.TargetOutput)); got != want+"\n" {
+		t.Fatalf("unfiltered file includes blocked addresses: %q", got)
+	}
+	if err := run(); err != nil {
+		t.Fatalf("replay with committed baselines: %v", err)
+	}
 	for _, policy := range []string{"aggregate", "201"} {
 		checkBaseline(t, f, "ipv4", policy, want)
 	}

@@ -30,8 +30,7 @@ type multiOutput struct {
 	file    *os.File
 	digest  hash.Hash
 	target  string
-	v4      []netip.Prefix
-	v6      []netip.Prefix
+	covers  targetCovers
 	sample  []byte
 	size    int64
 	count4  int
@@ -49,8 +48,25 @@ func (o *multiOutput) startFile(file *os.File) {
 	o.lines = bufio.NewWriterSize(dst, runBuffer)
 }
 
+func (o *multiOutput) stagePolicy(pol provenance.Policy, p netip.Prefix) {
+	switch {
+	case pol == provenance.PolicyBlock:
+		if p.Addr().Is4() {
+			o.covers.blockedV4 = append(o.covers.blockedV4, p)
+		} else {
+			o.covers.blockedV6 = append(o.covers.blockedV6, p)
+		}
+	case o.covers.policies != nil && pol.Routable() && (p.Addr().Is4() || targetSupportsIPv6(o.target)):
+		o.covers.policies[pol] = append(o.covers.policies[pol], p)
+	}
+}
+
 func (o *multiOutput) stage(pol provenance.Policy, p netip.Prefix) error {
 	if pol != "" {
+		if o.target != TargetFile {
+			o.stagePolicy(pol, p)
+		}
+
 		return nil
 	}
 	if err := cover.RejectZeroLength([]netip.Prefix{p}, "multi-source"); err != nil {
@@ -59,14 +75,14 @@ func (o *multiOutput) stage(pol provenance.Policy, p netip.Prefix) error {
 	if p.Addr().Is6() {
 		o.count6++
 		if targetSupportsIPv6(o.target) {
-			o.v6 = append(o.v6, p)
+			o.covers.v6 = append(o.covers.v6, p)
 		}
 
 		return nil
 	}
 	o.count4++
 	if o.target != TargetFile {
-		o.v4 = append(o.v4, p)
+		o.covers.v4 = append(o.covers.v4, p)
 
 		return nil
 	}

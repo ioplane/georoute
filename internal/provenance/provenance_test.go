@@ -14,6 +14,93 @@ func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
 }
 
+func TestProviderBlockPreservesTargetEnvelope(t *testing.T) {
+	t.Parallel()
+	v4 := netip.MustParsePrefix("192.0.2.0/24")
+	v6 := netip.MustParsePrefix("2001:db8::/48")
+	for _, opts := range []MergeOptions{
+		{TargetCountry: "UZ", AssignPolicyByProvider: true},
+		{TargetCountry: "UZ", ExcludedProviderTypes: map[ProviderType]bool{ProviderVPN: true}},
+	} {
+		for _, policy := range []Policy{Policy201, PolicyBlock} {
+			got, err := Merge([]Observation{
+				{Prefix: v4, Country: "UZ", Source: SourceIPInfo, Policy: policy, Provider: ProviderVPN},
+				{Prefix: v6, Country: "UZ", Source: SourceIPInfo, Policy: policy, Provider: ProviderVPN},
+			}, opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var want4, want6 []netip.Prefix
+			if policy == Policy201 {
+				want4, want6 = []netip.Prefix{v4}, []netip.Prefix{v6}
+			}
+			if !slices.Equal(got.BlockedV4, want4) || !slices.Equal(got.BlockedV6, want6) ||
+				len(got.ByPolicyV4)+len(got.ByPolicyV6)+len(got.IPv4)+len(got.IPv6) != 0 {
+				t.Errorf("assign=%t policy=%s: %+v", opts.AssignPolicyByProvider, policy, got)
+			}
+		}
+	}
+}
+
+func TestProviderBlockBeforeRPKI(t *testing.T) {
+	t.Parallel()
+	v4 := netip.MustParsePrefix("192.0.2.0/24")
+	v6 := netip.MustParsePrefix("2001:db8::/48")
+	vpn4 := netip.MustParsePrefix("192.0.2.0/25")
+	vpn6 := netip.MustParsePrefix("2001:db8::/49")
+	vrps, err := NewVRPTable([]VRP{
+		{Prefix: v4, ASN: 64496, MaxLength: 25},
+		{Prefix: v6, ASN: 64496, MaxLength: 49},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, opts := range []MergeOptions{
+		{AssignPolicyByProvider: true},
+		{ExcludedProviderTypes: map[ProviderType]bool{ProviderVPN: true}},
+	} {
+		opts.TargetCountry = "UZ"
+		opts.VRPs = vrps
+		opts.RejectRPKIInvalid = true
+		got, mergeErr := Merge([]Observation{
+			{Prefix: v4, Country: "UZ", Source: SourceRIR},
+			{Prefix: v6, Country: "UZ", Source: SourceRIR},
+			{Prefix: vpn4, Country: "UZ", Source: SourceIPInfo, Policy: Policy201, Provider: ProviderVPN, OriginASN: 64497},
+			{Prefix: vpn6, Country: "UZ", Source: SourceIPInfo, Policy: Policy201, Provider: ProviderVPN, OriginASN: 64497},
+		}, opts)
+		if mergeErr != nil {
+			t.Fatal(mergeErr)
+		}
+		if got.RPKIDropped != 0 || !slices.Equal(got.BlockedV4, []netip.Prefix{vpn4}) ||
+			!slices.Equal(got.BlockedV6, []netip.Prefix{vpn6}) ||
+			!slices.Equal(got.IPv4, []netip.Prefix{netip.MustParsePrefix("192.0.2.128/25")}) ||
+			!slices.Equal(got.IPv6, []netip.Prefix{netip.MustParsePrefix("2001:db8:0:8000::/49")}) {
+			t.Errorf("assign=%t: %+v", opts.AssignPolicyByProvider, got)
+		}
+	}
+}
+
+func TestRPKIDroppedRouteDoesNotExpandTargetEnvelope(t *testing.T) {
+	t.Parallel()
+	parent := netip.MustParsePrefix("192.0.2.0/24")
+	vpn := netip.MustParsePrefix("192.0.2.0/25")
+	vrps, err := NewVRPTable([]VRP{{Prefix: parent, ASN: 64496, MaxLength: 25}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Merge([]Observation{
+		{Prefix: parent, Country: "UZ", Source: SourceRIR, OriginASN: 64497},
+		{Prefix: vpn, Country: "UZ", Source: SourceIPInfo, Provider: ProviderVPN, OriginASN: 64497},
+		{Prefix: parent, Country: "UZ", Source: SourceIP2Proxy, Policy: PolicyBlock},
+	}, MergeOptions{TargetCountry: "UZ", VRPs: vrps, RejectRPKIInvalid: true, AssignPolicyByProvider: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.RPKIDropped != 1 || len(got.IPv4) != 0 || !slices.Equal(got.BlockedV4, []netip.Prefix{vpn}) {
+		t.Fatalf("expected only the reclassified VPN in the target envelope: %+v", got)
+	}
+}
+
 func TestAuthorityPrecedenceAndCarveOut(t *testing.T) {
 	t.Parallel()
 
@@ -330,4 +417,117 @@ func TestRejectReservedTargetCountries(t *testing.T) {
 			t.Fatalf("Merge with TargetCountry=%q succeeded, want fail-closed error", reserved)
 		}
 	}
+}
+
+func TestGeofeedIgnoreWithExcludedUnknownProvider(t *testing.T) {
+	t.Parallel()
+	p := netip.MustParsePrefix
+	got, err := Merge([]Observation{
+		{Prefix: p("192.0.2.0/24"), Source: SourceRIR, Country: "UZ", Provider: ProviderISP},
+		{Prefix: p("2001:db8::/48"), Source: SourceRIR, Country: "UZ", Provider: ProviderISP},
+		{Prefix: p("192.0.2.0/25"), Source: SourceGeofeed, Policy: PolicyIgnore, Provider: ProviderUnknown},
+		{Prefix: p("2001:db8::/49"), Source: SourceGeofeed, Policy: PolicyIgnore, Provider: ProviderUnknown},
+	}, MergeOptions{
+		TargetCountry:         "UZ",
+		ExcludedProviderTypes: map[ProviderType]bool{ProviderUnknown: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.IPv4, []netip.Prefix{p("192.0.2.128/25")}) ||
+		!slices.Equal(got.IPv6, []netip.Prefix{p("2001:db8:0:8000::/49")}) ||
+		len(got.BlockedV4) != 0 || len(got.BlockedV6) != 0 {
+		t.Fatalf("unexpected geofeed ignore partition: %+v", got)
+	}
+}
+
+func TestOperatorOverrideWithExcludedUnknownProvider(t *testing.T) {
+	t.Parallel()
+	p := netip.MustParsePrefix
+	v4, v6 := p("192.0.2.0/24"), p("2001:db8::/48")
+	cut4, cut6 := p("192.0.2.0/25"), p("2001:db8::/49")
+	got, err := Merge([]Observation{
+		{Prefix: v4, Source: SourceIP2Proxy, Policy: PolicyBlock},
+		{Prefix: v6, Source: SourceIP2Proxy, Policy: PolicyBlock},
+		{Prefix: v4, Source: SourceOperatorOverride, Country: "UZ", Policy: Policy201},
+		{Prefix: v6, Source: SourceOperatorOverride, Country: "UZ", Policy: Policy201},
+	}, MergeOptions{
+		TargetCountry:          "UZ",
+		AssignPolicyByProvider: true,
+		ExcludedProviderTypes:  map[ProviderType]bool{ProviderUnknown: true},
+		AdditionalExclusions:   []netip.Prefix{cut4, cut6},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.IPv4, []netip.Prefix{p("192.0.2.128/25")}) ||
+		!slices.Equal(got.IPv6, []netip.Prefix{p("2001:db8:0:8000::/49")}) ||
+		!slices.Equal(got.BlockedV4, []netip.Prefix{cut4}) ||
+		!slices.Equal(got.BlockedV6, []netip.Prefix{cut6}) {
+		t.Fatalf("unexpected operator override partition: %+v", got)
+	}
+}
+
+func TestBlockedPartition(t *testing.T) {
+	t.Parallel()
+	p := netip.MustParsePrefix
+	obs := []Observation{
+		{Prefix: p("192.0.2.0/24"), Source: SourceRIR, Country: "UZ"},
+		{Prefix: p("192.0.2.0/25"), Source: SourceIPInfo, Country: "UZ", Provider: ProviderVPN},
+		{Prefix: p("192.0.2.0/26"), Source: SourceOperatorOverride, Country: "UZ", Policy: Policy203},
+		{Prefix: p("192.0.2.128/26"), Source: SourceIP2Proxy, Policy: PolicyBlock},
+		{Prefix: p("198.51.100.0/24"), Source: SourceRIR, Country: "DE"},
+		{Prefix: p("2001:db8::/120"), Source: SourceRIR, Country: "UZ"},
+		{Prefix: p("2001:db8::/121"), Source: SourceIPInfo, Country: "UZ", Provider: ProviderHosting},
+		{Prefix: p("2001:db8::/122"), Source: SourceOperatorOverride, Country: "UZ", Policy: Policy202},
+		{Prefix: p("2001:db8::80/122"), Source: SourceIP2Proxy, Policy: PolicyBlock},
+		{Prefix: p("2001:db8:1::/48"), Source: SourceRIR, Country: "DE"},
+	}
+	opts := MergeOptions{
+		TargetCountry:          "UZ",
+		AssignPolicyByProvider: true,
+		ExcludedProviderTypes:  map[ProviderType]bool{ProviderHosting: true},
+		AdditionalExclusions: []netip.Prefix{
+			p("192.0.2.0/27"), p("198.51.100.0/24"), p("2001:db8::/123"), p("2001:db8:1::/48"),
+		},
+	}
+	got, err := Merge(obs, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(blocked, want []netip.Prefix, policies map[Policy][]netip.Prefix) {
+		t.Helper()
+		if !slices.Equal(blocked, want) {
+			t.Fatalf("blocked %v, want %v", blocked, want)
+		}
+		for pol, routes := range policies {
+			if !pol.Routable() {
+				t.Fatalf("unexpected policy %q", pol)
+			}
+			for _, route := range routes {
+				for _, cut := range blocked {
+					if route.Overlaps(cut) {
+						t.Fatalf("%s overlaps %s", route, cut)
+					}
+				}
+			}
+		}
+	}
+	check(got.BlockedV4, []netip.Prefix{p("192.0.2.0/27"), p("192.0.2.64/26"), p("192.0.2.128/26")}, got.ByPolicyV4)
+	check(got.BlockedV6, []netip.Prefix{p("2001:db8::/123"), p("2001:db8::40/122"), p("2001:db8::80/122")}, got.ByPolicyV6)
+	if !slices.Equal(got.ByPolicyV4[Policy203], []netip.Prefix{p("192.0.2.32/27")}) ||
+		!slices.Equal(got.ByPolicyV6[Policy202], []netip.Prefix{p("2001:db8::20/123")}) {
+		t.Fatalf("operator override lost: %+v", got)
+	}
+	opts.RequireDFZAnnounced = true
+	opts.DFZAnnounced = []DFZRoute{
+		{Prefix: p("192.0.2.64/27"), OriginASN: 64496},
+		{Prefix: p("2001:db8::80/123"), OriginASN: 64496},
+	}
+	got, err = Merge(obs, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(got.BlockedV4, []netip.Prefix{p("192.0.2.64/27")}, got.ByPolicyV4)
+	check(got.BlockedV6, []netip.Prefix{p("2001:db8::80/123")}, got.ByPolicyV6)
 }

@@ -102,7 +102,7 @@ func (m *shardMerger) countRepeat(row shardRow) {
 		return
 	}
 	if id != countID && (id < firstObservationID || int(id) >= len(m.store.templates) ||
-		!m.store.templates[id].Policy.Routable()) {
+		!provenance.EffectivePolicy(m.store.templates[id], m.opts).Routable()) {
 		return
 	}
 	if m.repeats == nil {
@@ -196,7 +196,7 @@ func (s *shardInput) resolve(start netip.Addr) (provenance.MergeResult, error) {
 func (s *shardInput) adjustDrops(start netip.Addr) int {
 	delta := 0
 	for _, o := range s.obs {
-		if o.Prefix.Addr().Less(start) && o.OriginASN != 0 && o.Policy.Routable() &&
+		if o.Prefix.Addr().Less(start) && o.OriginASN != 0 && provenance.EffectivePolicy(o, s.opts).Routable() &&
 			s.opts.VRPs.Validate(o.Prefix, o.OriginASN) == provenance.RPKIInvalid {
 			delta--
 		}
@@ -219,12 +219,15 @@ type shardOutput struct {
 }
 
 func (s *shardOutput) append(result provenance.MergeResult, lo, hi netip.Addr) error {
-	all, policies := result.IPv4, result.ByPolicyV4
+	all, policies, blocked := result.IPv4, result.ByPolicyV4, result.BlockedV4
 	if lo.Is6() {
-		all, policies = result.IPv6, result.ByPolicyV6
+		all, policies, blocked = result.IPv6, result.ByPolicyV6, result.BlockedV6
 	}
 	if s.pending == nil {
 		s.pending = make(map[provenance.Policy][]netip.Prefix)
+	}
+	if err := s.clip(provenance.PolicyBlock, blocked, lo, hi); err != nil {
+		return err
 	}
 	var selected []netip.Prefix
 	for pol, ps := range policies {

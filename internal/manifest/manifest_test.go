@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"strings"
 	"testing"
 
@@ -160,5 +161,231 @@ func TestVerifyPairRequiresStableManifest(t *testing.T) {
 				t.Fatalf("reads=%d, err=%v, want %v", reads, got, tc.want)
 			}
 		})
+	}
+}
+
+func domainTestKey(t *testing.T) *Key {
+	t.Helper()
+	key, err := ParseKey([]byte("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(key.Zero)
+
+	return key
+}
+
+func TestDomainKATVectors(t *testing.T) {
+	t.Parallel()
+	key := domainTestKey(t)
+	const saltHex = "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+	salt, err := hex.DecodeString(saltHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const header = `{"record":"header","schema_version":2}` + "\n"
+	for _, tc := range []struct {
+		domain  Domain
+		payload string
+		digest  string
+		mac     string
+	}{
+		{
+			DomainGoBGPV1, `{"country":"UZ","schema_version":1}`,
+			"cc1cb653ebcca26f2e2536398a414b20d269c610a4a8e981a97ccd4be9f53224",
+			"f4a4b2bed274e4449ca7ae0db8b13eb11e5e25344669d92e9e59378aa7c6102e",
+		},
+		{
+			DomainGoBGPV2JSON, `{"country":"UZ","schema_version":2}`,
+			"cbc3e02f2c7e30f69a5cc7bf6cf77451cc434af4cdc21f830f26a721389113b8",
+			"aa42db6e0ea8e9e41646d9d3180133307fbe8ce6093d5a33a44f8517e832be35",
+		},
+		{
+			DomainGoBGPV2NDJSON, header + `{"record":"trailer","policy_records":0}` + "\n",
+			"27d37ed0f5bc2a0748a0371c1232a758967a7eda3c7ec26356c87bf15969ef27",
+			"cbe92efd70f7bc8818d071ac4ad6f6300340199284728bcbe9a5f67c9b1d2cb1",
+		},
+		{
+			DomainGoBGPV2NDJSON, header + `{"policy_records":0,"record":"trailer"}` + "\n",
+			"023aa76856da8915c545052d4bc82165f73208fb36b93457e6523de5463aa061",
+			"c0c352d9f5122c2e65e401d7840d40944b9a09df443dccf8c2eb8c6d20e3c027",
+		},
+		{
+			DomainGoBGPV2NDJSON, canonicalNDJSON,
+			"22dd59815e1c2dd4e3de46664ed761227bebe1dcc6b4c2fc695ef738819b8300",
+			"41cf808bef4ad2b724b7e1e83a0f0bb4cef2552f23fb7ae7b6f0ef58eb45d62b",
+		},
+		// Keep the original private-address fixture only as a digest.
+		{
+			DomainOcservV1, "",
+			"26c72bf1894de2c892ef9183b1ad7985493c8c69f02cf16c5dab4a3086202c4f",
+			"020a6e21b95296ba1dd831caab55c21046074ecfc6a16b2bc0bd47c3e96a5463",
+		},
+		{
+			DomainOcservV1, "# georoute target=ocserv schema=1 country=UZ group=uz-split expansion=0\n" +
+				"route = 192.0.2.0/25\nno-route = 198.51.100.0/24\n",
+			"8a1365708231df11d5f474e1f753eacc6bbde2d6de16e14a773d5db2588dfdca",
+			"aed448aec259183ff68be8f88aac97d743be1f3df03f9d7dc65af0067764b213",
+		},
+	} {
+		digest, decodeErr := hex.DecodeString(tc.digest)
+		if decodeErr != nil || len(digest) != sha256.Size {
+			t.Fatalf("invalid oracle digest: %v", decodeErr)
+		}
+		tag, tagErr := key.tag([sha256.Size]byte(digest), salt, tc.domain)
+		if tagErr != nil || hex.EncodeToString(tag) != tc.mac {
+			t.Fatalf("%s tag %x: %v", tc.domain, tag, tagErr)
+		}
+		if tc.payload == "" {
+			continue
+		}
+		feed := []byte(tc.payload)
+		if sum := sha256.Sum256(feed); !bytes.Equal(sum[:], digest) {
+			t.Fatalf("%s digest %x", tc.domain, sum)
+		}
+		raw := []byte(`{"hmacSha256":"` + tc.mac + `","salt":"` + saltHex + `","sha256":"` + tc.digest + `"}`)
+		var want error
+		// Both two-line oracles authenticate at the MAC layer only.
+		if tc.domain == DomainGoBGPV2NDJSON && tc.payload != canonicalNDJSON {
+			want = ErrInvalid
+		}
+		if verifyErr := key.VerifyForDomain(tc.domain, feed, raw); !errors.Is(verifyErr, want) {
+			t.Fatalf("%s verification: %v, want %v", tc.domain, verifyErr, want)
+		}
+	}
+}
+
+const (
+	canonicalNDJSON = `{"country":"UZ","family":"all","generated_at_utc":"2026-12-28T00:00:00Z","local_pref":200,` +
+		`"next_hops":{"ipv4":"203.0.113.1","ipv6":"2001:db8:ffff::1"},"policies":["201"],"record":"header","schema_version":2}
+{"communities":["64496:201"],"counts":{"ipv4":1,"ipv6":1},"ipv4_prefixes":["192.0.2.0/25"],` +
+		`"ipv6_prefixes":["2001:db8:1::/48"],"policy":"201","record":"policy","role":"access",` +
+		`"sha256":"c7d2fc5f0be43b6e92a2b7a4fec125ad1d232382f0f1868ebf6405fb39dfc893"}
+{"counts":{"blocked":{"ipv4":1,"ipv6":0},"excluded":{"ipv4":1,"ipv6":0},"ipv4":1,"ipv6":1},` +
+		`"policy_records":1,"record":"trailer","sha256":"08a1fdafa973414ef3c0589b2a3b73e6ade9ebfd372465b6dfb17d14b05565fb"}
+`
+	profileHeader = "# georoute target=ocserv schema=1 country=UZ group=uz-split expansion=0\n"
+	profileRoute  = "route = 192.0.2.0/25\n"
+	headerLine    = `{"record":"header"}` + "\n"
+	policyLine    = `{"record":"policy"}` + "\n"
+	trailerLine   = `{"record":"trailer"}` + "\n"
+)
+
+func TestDomainSeparation(t *testing.T) {
+	t.Parallel()
+	key := domainTestKey(t)
+	domains := [...]Domain{DomainGoBGPV1, DomainGoBGPV2JSON, DomainGoBGPV2NDJSON, DomainOcservV1}
+	for _, signer := range domains {
+		var feed []byte
+		switch signer {
+		case DomainGoBGPV1, DomainGoBGPV2JSON:
+			feed = []byte("{}\n")
+		case DomainGoBGPV2NDJSON:
+			feed = []byte(canonicalNDJSON)
+		case DomainOcservV1:
+			feed = []byte(profileHeader + profileRoute)
+		}
+		raw, err := key.SignForDomain(signer, feed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, verifier := range domains {
+			var want error
+			if signer != verifier {
+				want = ErrInvalid
+			}
+			got := key.VerifyPairForDomain(verifier,
+				func() ([]byte, error) { return bytes.Clone(raw), nil },
+				func() ([]byte, error) { return bytes.Clone(feed), nil })
+			if !errors.Is(got, want) {
+				t.Errorf("%s -> %s: %v, want %v", signer, verifier, got, want)
+			}
+		}
+	}
+}
+
+func TestDomainFraming(t *testing.T) {
+	t.Parallel()
+	key := domainTestKey(t)
+	for domain, invalid := range map[Domain][]string{
+		DomainGoBGPV1:     {"null", "1", "[]", `"x"`},
+		DomainGoBGPV2JSON: {"null", "1", "[]", `"x"`},
+		DomainGoBGPV2NDJSON: {
+			headerLine + trailerLine, headerLine + strings.Repeat(policyLine, 4) + trailerLine,
+			headerLine, headerLine + policyLine, headerLine + trailerLine + trailerLine,
+			headerLine + trailerLine + policyLine, policyLine + trailerLine,
+			headerLine + headerLine + trailerLine, headerLine + "{}\n" + trailerLine,
+			headerLine + `{"record":1}` + "\n" + trailerLine,
+			headerLine + `{"record":"unknown"}` + "\n" + trailerLine,
+			headerLine + `{"Record":"policy"}` + "\n" + trailerLine,
+			headerLine + `{"record": "policy"}` + "\n" + trailerLine,
+			"", "{}", "{}\r\n", "\ufeff{}\n", "\n", "{}\n\n", "{\"z\":0,\"a\":1}\n",
+			"1.0\n", "9007199254740992\n", "\xff\n", "null\n", "1\n", "[]\n", "\"x\"\n", "{}\nnull\n",
+		},
+		DomainOcservV1: {
+			profileHeader + "no-route = 2001:db8::/48\n",
+			profileHeader + profileRoute + "no-route = 192.0.2.128/25\nroute = 2001:db8::/48\n",
+			profileHeader + "route = 2001:db8::/48\n" + profileRoute,
+			profileHeader + profileRoute + "no-route = 2001:db8::/48\nno-route = 192.0.2.128/25\n",
+			profileHeader + "route = " + netip.PrefixFrom(netip.AddrFrom4([4]byte{}), 0).String() + "\n",
+			profileHeader + "route = 192.0.2.1/25\n",
+			profileHeader + "route = 2001:0db8::/32\n",
+			profileHeader + "route = 198.51.100.0/24\n" + profileRoute,
+			profileHeader + profileRoute + profileRoute,
+			profileHeader + profileRoute + "route = 192.0.2.64/26\n",
+			profileHeader + profileRoute + "route = 192.0.2.128/25\n",
+			profileHeader + profileRoute + "route = 2001:db8::/33\nroute = 2001:db8:8000::/33\n",
+			profileHeader + profileRoute + "no-route = 192.0.2.128/25\nno-route = 192.0.2.128/25\n",
+			profileHeader + profileRoute + "no-route = 192.0.2.0/25\n",
+			profileHeader + "route = 192.0.2.0/24\nno-route = 192.0.2.0/25\n",
+			profileHeader + profileRoute + "no-route = 192.0.2.0/24\n",
+			profileHeader + "route = 2001:db8::/48\nno-route = 2001:db8::/48\n",
+			profileHeader + "route = 2001:db8::/32\nno-route = 2001:db8:1::/48\n",
+			profileHeader + "route = 2001:db8:1::/48\nno-route = 2001:db8::/32\n",
+			profileHeader + profileRoute + "route = 2001:db8::/32\n" +
+				"no-route = 198.51.100.0/24\nno-route = 2001:db8:1::/48\n",
+			profileHeader + profileRoute + "no-route = 2001:db8:1::/48\nno-route = 2001:db8::/48\n",
+			profileHeader + profileRoute + "no-route = 2001:db8::/32\nno-route = 2001:db8:1::/48\n",
+			profileHeader + "route = ::ffff:192.0.2.0/120\n",
+			"{}\n", profileRoute, profileHeader, profileHeader + "route = \n", profileHeader + "other = 192.0.2.0/25\n",
+			strings.Replace(profileHeader, "UZ", "Uz", 1) + profileRoute,
+			strings.Replace(profileHeader, "uz-split", ".bad", 1) + profileRoute,
+			strings.Replace(profileHeader, "uz-split", strings.Repeat("a", 65), 1) + profileRoute,
+			profileHeader + profileRoute + "\n", profileHeader + "route = 192.0.2.0/25 \n",
+			"", "route", "route\r\n", "\ufeffroute\n", "\xff\n", "\n", "route = 192.0.2.0/25\n\n",
+			"route = 192.0.2.0/25 \n", "route = 192.0.2.0/25\t\n", "# header \nroute = 192.0.2.0/25\n",
+		},
+	} {
+		var valid string
+		switch domain {
+		case DomainGoBGPV1, DomainGoBGPV2JSON:
+			valid = "{}\n"
+		case DomainGoBGPV2NDJSON:
+			valid = headerLine + strings.Repeat(policyLine, 3) + trailerLine
+		case DomainOcservV1:
+			valid = profileHeader + "route = 198.51.100.0/24\nroute = 2001:db8::/48\n" +
+				"no-route = 192.0.2.0/25\nno-route = 192.0.2.128/25\nno-route = 2001:db8:1::/48\n"
+		}
+		raw, err := key.SignForDomain(domain, []byte(valid))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range invalid {
+			if _, signErr := key.SignForDomain(domain, []byte(bad)); !errors.Is(signErr, ErrInvalid) {
+				t.Errorf("%s signed %q: %v", domain, bad, signErr)
+			}
+			if verifyErr := key.VerifyForDomain(domain, []byte(bad), raw); !errors.Is(verifyErr, ErrInvalid) {
+				t.Errorf("%s verified %q: %v", domain, bad, verifyErr)
+			}
+		}
+	}
+	for _, unknown := range []Domain{"", "unknown"} {
+		if _, err := key.SignForDomain(unknown, []byte("{}")); !errors.Is(err, ErrInvalid) {
+			t.Errorf("signed unknown domain: %v", err)
+		}
+		if !errors.Is(key.VerifyForDomain(unknown, nil, nil), ErrInvalid) ||
+			!errors.Is(key.VerifyPairForDomain(unknown, nil, nil), ErrInvalid) {
+			t.Error("accepted unknown domain")
+		}
 	}
 }

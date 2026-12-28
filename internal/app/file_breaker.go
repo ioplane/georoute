@@ -96,6 +96,9 @@ func (b *baselineBatch) refreshSeed(f *Flags) error {
 
 func (keys fileKeys) emitter(shards *shardOutput, out *multiOutput) func(provenance.Policy, netip.Prefix) error {
 	return func(pol provenance.Policy, p netip.Prefix) error {
+		if pol == provenance.PolicyBlock {
+			return nil
+		}
 		// The shard merger emits all winning policies, even those excluded from the final union.
 		if p.Addr().Is4() && (pol == "" || len(shards.filter) == 0 || shards.filter[pol]) {
 			if err := keys[pol].add(p); err != nil {

@@ -273,16 +273,18 @@ func checkFamilyOracles(t *testing.T, rng *rand.Rand, obs []Observation, opts Me
 		byPolicy map[Policy][]netip.Prefix
 		input    []Observation
 		out      []netip.Prefix
+		blocked  []netip.Prefix
 		dfz      []netip.Prefix
 		is4      bool
 	}{
-		{got.ByPolicyV4, v4, got.IPv4, dfz4, true},
-		{got.ByPolicyV6, v6, got.IPv6, dfz6, false},
+		{got.ByPolicyV4, v4, got.IPv4, got.BlockedV4, dfz4, true},
+		{got.ByPolicyV6, v6, got.IPv6, got.BlockedV6, dfz6, false},
 	} {
 		envelope := buildTargetEnvelope(family.input, opts.TargetCountry)
 		o := sweepOracle{
-			intervals: buildSweepIntervals(family.input, nil, envelope, opts.TargetCountry),
+			intervals: buildSweepIntervals(family.input, nil, envelope, opts),
 			byPolicy:  family.byPolicy, targetCountry: opts.TargetCountry, out: family.out,
+			blocked: family.blocked, envelope: envelope,
 			dfz: family.dfz, is4: family.is4, requireDFZ: opts.RequireDFZAnnounced,
 		}
 		checkOracleReference(t, rng, o, true)
@@ -311,7 +313,8 @@ func oracleProbes(o sweepOracle) []u128 {
 		add(iv.start, iv.end)
 	}
 	for _, ps := range [][]netip.Prefix{
-		o.out, o.dfz, o.byPolicy[Policy201], o.byPolicy[Policy202], o.byPolicy[Policy203], o.byPolicy[PolicyBlock],
+		o.out, o.dfz, o.blocked, o.envelope,
+		o.byPolicy[Policy201], o.byPolicy[Policy202], o.byPolicy[Policy203], o.byPolicy[PolicyBlock],
 	} {
 		for _, p := range ps {
 			add(prefixBounds(p))
@@ -465,6 +468,11 @@ func brutePolicy(o sweepOracle, best *sweepInterval, addr netip.Addr) Policy {
 }
 
 func bruteMatches(o sweepOracle, best *sweepInterval, addr netip.Addr) bool {
+	blocked := best != nil && best.policy == PolicyBlock && bruteContains(o.envelope, addr) &&
+		(!o.requireDFZ || bruteContains(o.dfz, addr))
+	if bruteContains(o.blocked, addr) != blocked {
+		return false
+	}
 	want := brutePolicy(o, best, addr)
 	if bruteContains(o.out, addr) != want.Routable() {
 		return false

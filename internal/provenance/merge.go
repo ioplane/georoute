@@ -44,11 +44,11 @@ func Merge(observations []Observation, opts MergeOptions) (MergeResult, error) {
 		return MergeResult{}, err
 	}
 
-	res.IPv4, err = resolveFamily(v4Obs, v4Excl, v4DFZ, true, opts, res.ByPolicyV4)
+	res.IPv4, res.BlockedV4, err = resolveFamily(v4Obs, v4Excl, v4DFZ, true, opts, res.ByPolicyV4)
 	if err != nil {
 		return MergeResult{}, err
 	}
-	res.IPv6, err = resolveFamily(v6Obs, v6Excl, v6DFZ, false, opts, res.ByPolicyV6)
+	res.IPv6, res.BlockedV6, err = resolveFamily(v6Obs, v6Excl, v6DFZ, false, opts, res.ByPolicyV6)
 	if err != nil {
 		return MergeResult{}, err
 	}
@@ -76,6 +76,8 @@ func prepareObservations(
 		if err != nil {
 			return nil, nil, 0, err
 		}
+		norm.wasRoutable = norm.Policy.Routable()
+		norm.Policy = EffectivePolicy(norm, opts)
 		if opts.RejectRPKIInvalid && opts.VRPs != nil && norm.OriginASN != 0 && norm.Policy.Routable() {
 			if opts.VRPs.Validate(norm.Prefix, norm.OriginASN) == RPKIInvalid {
 				dropped++
@@ -83,7 +85,6 @@ func prepareObservations(
 				continue
 			}
 		}
-		norm = applyProviderPolicy(norm, opts)
 		if norm.Prefix.Addr().Is4() {
 			v4 = append(v4, norm)
 		} else {
@@ -94,25 +95,19 @@ func prepareObservations(
 	return v4, v6, dropped, nil
 }
 
-func applyProviderPolicy(o Observation, opts MergeOptions) Observation {
-	if !o.Policy.Routable() {
-		return o
+// EffectivePolicy returns the policy of a normalized observation before RPKI filtering.
+func EffectivePolicy(o Observation, opts MergeOptions) Policy {
+	if !o.Policy.Routable() || o.Source == SourceOperatorOverride {
+		return o.Policy
 	}
 	if opts.ExcludedProviderTypes[o.Provider] {
-		o.Policy = PolicyBlock
-
-		return o
+		return PolicyBlock
 	}
-	if opts.AssignPolicyByProvider && o.Policy == Policy201 && o.Source != SourceOperatorOverride {
-		derived := PolicyForProvider(o.Provider)
-		if derived == PolicyBlock {
-			o.Policy = PolicyBlock
-		} else {
-			o.Policy = derived
-		}
+	if opts.AssignPolicyByProvider && o.Policy == Policy201 {
+		return PolicyForProvider(o.Provider)
 	}
 
-	return o
+	return o.Policy
 }
 
 func buildStaticExclusions(opts MergeOptions) ([]netip.Prefix, []netip.Prefix, error) {
@@ -231,16 +226,21 @@ func resolveFamily(
 	is4 bool,
 	opts MergeOptions,
 	byPolicy map[Policy][]netip.Prefix,
-) ([]netip.Prefix, error) {
+) ([]netip.Prefix, []netip.Prefix, error) {
 	if len(obs) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	targetEnvelope := buildTargetEnvelope(obs, opts.TargetCountry)
 	if len(targetEnvelope) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
-	intervals := buildSweepIntervals(obs, exclusions, targetEnvelope, opts.TargetCountry)
+	intervals := buildSweepIntervals(obs, exclusions, targetEnvelope, opts)
 	rawByPolicy := sweepWinningPrefixes(intervals, is4, opts.TargetCountry)
+
+	blocked := intersectSortedCovers(cover.Aggregate(rawByPolicy[PolicyBlock]), targetEnvelope, is4)
+	if opts.RequireDFZAnnounced {
+		blocked = intersectSortedCovers(blocked, dfz, is4)
+	}
 
 	var all []netip.Prefix
 	for _, pol := range []Policy{Policy201, Policy202, Policy203} {
@@ -260,18 +260,19 @@ func resolveFamily(
 	}
 	if err := verifySweepOracle(sweepOracle{
 		byPolicy: byPolicy, targetCountry: opts.TargetCountry, intervals: intervals,
+		blocked: blocked, envelope: targetEnvelope,
 		out: merged, dfz: dfz, is4: is4, requireDFZ: opts.RequireDFZAnnounced,
 	}); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return merged, nil
+	return merged, blocked, nil
 }
 
 func buildTargetEnvelope(obs []Observation, targetCountry string) []netip.Prefix {
 	var candidates []netip.Prefix
 	for _, o := range obs {
-		if o.Country == targetCountry && o.Policy.Routable() {
+		if o.Country == targetCountry && o.wasRoutable {
 			candidates = append(candidates, o.Prefix)
 		}
 	}
@@ -300,12 +301,12 @@ func buildSweepIntervals(
 	obs []Observation,
 	exclusions []netip.Prefix,
 	targetEnvelope []netip.Prefix,
-	targetCountry string,
+	opts MergeOptions,
 ) []sweepInterval {
 	intervals := make([]sweepInterval, 0, len(targetEnvelope)*4+len(exclusions))
 	for _, o := range obs {
 		s, e := prefixBounds(o.Prefix)
-		if (o.Country != targetCountry || !o.Policy.Routable()) &&
+		if (o.Country != opts.TargetCountry || !o.Policy.Routable()) &&
 			!overlapsSortedCoverBounds(targetEnvelope, s, e) {
 			continue
 		}
@@ -404,7 +405,7 @@ func sweepWinningPrefixes(
 			break
 		}
 		winner := active.items[0]
-		if winner.country == targetCountry && winner.policy.Routable() {
+		if winner.policy == PolicyBlock || (winner.country == targetCountry && winner.policy.Routable()) {
 			out[winner.policy] = append(out[winner.policy], u128RangeToCIDRs(curPos, segEnd, is4)...)
 		}
 	}
@@ -469,6 +470,8 @@ type sweepOracle struct {
 	targetCountry string
 	intervals     []sweepInterval
 	out           []netip.Prefix
+	blocked       []netip.Prefix
+	envelope      []netip.Prefix
 	dfz           []netip.Prefix
 	is4           bool
 	requireDFZ    bool
@@ -621,8 +624,11 @@ func (o *sweepOracle) validCovers() bool {
 	if !validOracleCover(o.out, o.is4) || (o.requireDFZ && !validOracleCover(o.dfz, o.is4)) {
 		return false
 	}
-	for _, prefixes := range o.byPolicy {
-		if !validOracleCover(prefixes, o.is4) {
+	if !validOracleCover(o.blocked, o.is4) || !validOracleCover(o.envelope, o.is4) {
+		return false
+	}
+	for pol, prefixes := range o.byPolicy {
+		if !pol.Routable() || !validOracleCover(prefixes, o.is4) {
 			return false
 		}
 	}
@@ -638,11 +644,26 @@ func verifySweepOracle(o sweepOracle) error {
 	return o.scan(newOracleIndex(o.intervals))
 }
 
+func (o *sweepOracle) expectedPolicy(best *sweepInterval, announced, inTarget bool) Policy {
+	if best == nil || !announced {
+		return PolicyIgnore
+	}
+	if best.policy == PolicyBlock && inTarget {
+		return PolicyBlock
+	}
+	if best.country == o.targetCountry && best.policy.Routable() {
+		return best.policy
+	}
+
+	return PolicyIgnore
+}
+
 // Each decision holds throughout [pt, last], including both sides of every
 // boundary. Sorting and tree updates cost O(I log I), the cover cursors O(P).
 func (o *sweepOracle) scan(idx oracleIndex) error {
 	out, dfz := oracleCover(o.out), oracleCover(o.dfz)
-	policies := [...]Policy{Policy201, Policy202, Policy203, PolicyBlock}
+	blocked, envelope := oracleCover(o.blocked), oracleCover(o.envelope)
+	policies := [...]Policy{Policy201, Policy202, Policy203}
 	var covers [len(policies)]oracleCover
 	for i, pol := range policies {
 		covers[i] = o.byPolicy[pol]
@@ -653,9 +674,9 @@ func (o *sweepOracle) scan(idx oracleIndex) error {
 		last := maxAddrU128(o.is4)
 		best := idx.winnerAt(o.intervals, pt, &last)
 		announced := !o.requireDFZ || dfz.contains(pt, &last)
-		want := PolicyIgnore
-		if best != nil && best.country == o.targetCountry && best.policy.Routable() && announced {
-			want = best.policy
+		want := o.expectedPolicy(best, announced, envelope.contains(pt, &last))
+		if blocked.contains(pt, &last) != (want == PolicyBlock) {
+			return fmt.Errorf("%w: addr %s block mismatch", ErrOracleMismatch, u128ToAddr(pt, o.is4))
 		}
 		if got := out.contains(pt, &last); got != want.Routable() {
 			return fmt.Errorf("%w: addr %s got=%t want=%t",

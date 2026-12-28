@@ -250,6 +250,32 @@ func TestMultiSourceValidationErrors(t *testing.T) {
 	}
 }
 
+func TestPolicyFilterRejectsEmptyItems(t *testing.T) {
+	t.Parallel()
+	if filter, err := parsePolicyFilter(""); err != nil || filter != nil {
+		t.Fatalf("empty filter: got (%v, %v), want (nil, nil)", filter, err)
+	}
+	for _, source := range []string{SourceIPIntel, SourceMulti} {
+		f := Flags{Country: "UZ", Source: source}
+		if source == SourceIPIntel {
+			f.IPIntelURL = "https://example.invalid"
+			f.IPIntelTokenFile = "token"
+		} else {
+			f.Multi.Sources = "rir"
+		}
+		f.ApplyDefaults()
+		if err := ValidateStartup(f); err != nil {
+			t.Fatalf("%s without filter: %v", source, err)
+		}
+		for _, raw := range []string{",", "201,,202", "201,", ",201", "   ", "201, ,202"} {
+			f.Multi.GoBGPPolicyFilter = raw
+			if err := ValidateStartup(f); !errors.Is(err, ErrInvalidStartup) {
+				t.Errorf("%s filter %q: got %v, want ErrInvalidStartup", source, raw, err)
+			}
+		}
+	}
+}
+
 func TestIPIntelASNEndpointDegradationPolicy(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()

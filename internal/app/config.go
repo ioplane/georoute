@@ -39,6 +39,8 @@ const (
 	TargetFile = "file"
 	// TargetGoBGPFeed renders a schema-1 GoBGP JSON prefix feed.
 	TargetGoBGPFeed = "gobgp-feed"
+	// TargetOcserv selects offline verification of ocserv route lists.
+	TargetOcserv = "ocserv"
 	// TargetIOSXE renders or applies Cisco IOS XE prefix-list/route-map configuration.
 	TargetIOSXE = "iosxe"
 
@@ -183,6 +185,8 @@ type Flags struct {
 	Target                  string
 	TargetMode              string
 	TargetOutput            string
+	GoBGPSchemaVersion      string
+	GoBGPFormat             string
 	GoBGPCommunity          string
 	GoBGPLocalPref          string
 	GoBGPNextHop            string
@@ -394,6 +398,8 @@ func RegisterFeedFlags(fs *flag.FlagSet, f *Flags) {
 	}
 	bindMode("mode", "target mode: render|apply (default apply)", &mode, &alias)
 	bindMode("target-mode", "alias for --mode", &alias, &mode)
+	fs.StringVar(&f.GoBGPSchemaVersion, "gobgp-schema-version", "", "GoBGP schema: 1 (default) or 2 (verify only)")
+	fs.StringVar(&f.GoBGPFormat, "gobgp-format", "", "GoBGP format: json (default) or ndjson (verify schema 2 only)")
 	fs.StringVar(&f.GoBGPCommunity, "gobgp-community", "", "comma-separated standard BGP communities")
 	fs.StringVar(&f.GoBGPLocalPref, "gobgp-local-pref", "", "decimal uint32 local preference")
 	fs.StringVar(&f.GoBGPNextHop, "gobgp-next-hop", "", "IPv4 or IPv6 next hop")
@@ -750,7 +756,27 @@ func validateDaemonMode(f Flags) error {
 	return nil
 }
 
+func validateExplicitArtifactFlags(fs *flag.FlagSet) error {
+	if fs == nil {
+		return nil
+	}
+	var err error
+	fs.Visit(func(opt *flag.Flag) {
+		switch opt.Name {
+		case "target", "gobgp-schema-version", "gobgp-format":
+			if opt.Value.String() == "" {
+				err = fmt.Errorf("%w: empty --%s", ErrInvalidStartup, opt.Name)
+			}
+		}
+	})
+
+	return err
+}
+
 func validateStartup(f *Flags, fs *flag.FlagSet) error {
+	if err := validateExplicitArtifactFlags(fs); err != nil {
+		return err
+	}
 	if err := ValidateCountry(f.Country); err != nil {
 		return err
 	}
@@ -769,7 +795,24 @@ func validateStartup(f *Flags, fs *flag.FlagSet) error {
 	return validateEffectiveTargetFlags(*f)
 }
 
+func (f *Flags) validateCoverSelection() error {
+	if (f.GoBGPSchemaVersion != "" || f.GoBGPFormat != "") && !f.isGoBGPV1() {
+		return fmt.Errorf("%w: live generation supports only GoBGP schema 1 JSON", ErrInvalidStartup)
+	}
+	if IsMultiSourceMode(*f) {
+		return nil
+	}
+	if f.Source != SourceIPIntel && f.Multi.GoBGPPolicyFilter != "" {
+		return fmt.Errorf("%w: --gobgp-policy-filter requires multi-source or ipintel", ErrInvalidStartup)
+	}
+
+	return rejectMultiSourceGuards(f.Multi, nil)
+}
+
 func validateSourceFlags(f Flags, fs *flag.FlagSet) error {
+	if err := f.validateCoverSelection(); err != nil {
+		return err
+	}
 	if IsMultiSourceMode(f) {
 		return ValidateMultiSourceFlags(f)
 	}
@@ -819,6 +862,9 @@ func rejectMultiSourceGuards(m MultiSourceFlags, fs *flag.FlagSet) error {
 		{"asn-catalog", m.ASNCatalogSource != ""},
 		{"exclude-provider-types", m.ExcludeProviderTypes != ""},
 		{"policy-by-provider", m.PolicyByProvider},
+		{"exclude-special-use", m.ExcludeSpecialUse},
+		{"exclude-documentation", m.ExcludeDocumentation},
+		{"strict-ipv6-global", m.StrictIPv6Global},
 	} {
 		if guard.set || explicit[guard.name] {
 			return fmt.Errorf("%w: --%s requires multi-source mode", ErrInvalidStartup, guard.name)

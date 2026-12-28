@@ -567,6 +567,27 @@ func TestIPInfoExplicitASNBeforeBGPTools(t *testing.T) {
 	}
 }
 
+func TestIPIntelExcludedProviderOnly(t *testing.T) {
+	t.Parallel()
+	const v4, v6 = "192.0.2.0/24", "2001:db8::/32"
+	f := ipintelTestFlags(t, []ipintelPrefixItem{
+		{Prefix: v4, Country: "UZ", Source: testSourceBGP, Policy: "201", ASN: 64496},
+		{Prefix: v6, Country: "UZ", Source: testSourceBGP, Policy: "201", ASN: 64496},
+	}, `{"asn":64496,"org":"Example VPN"}`)
+	f.Multi.Sources = providerIPIntel
+	f.Multi.ExcludeProviderTypes = "vpn"
+	c := newMultiCycle(f, &providers.Fetcher{}, discardLogger(), nil)
+	got := make(capturedCovers)
+	c.output.emit = got.add
+	if err := c.run(t.Context(), []string{providerIPIntel}, "test"); err != nil {
+		t.Fatal(err)
+	}
+	assertCovers(t, got, c.dropped, provenance.MergeResult{
+		BlockedV4: []netip.Prefix{netip.MustParsePrefix(v4)},
+		BlockedV6: []netip.Prefix{netip.MustParsePrefix(v6)},
+	})
+}
+
 func TestIPIntelProviderPolicy(t *testing.T) {
 	t.Parallel()
 	const catalog = `{"asn":64496,"org":"Example Hosting"},{"asn":64497,"org":"Example VPN"}`
@@ -581,7 +602,16 @@ func TestIPIntelProviderPolicy(t *testing.T) {
 			f.Multi.Sources = sources
 			f.Multi.PolicyByProvider = true
 			f.Multi.GoBGPPolicyFilter = "202"
-			if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
+			err := Run(t.Context(), f, "test", discardLogger(), nil)
+			if sources == "" {
+				if !errors.Is(err, ErrInvalidStartup) {
+					t.Fatalf("single-source provider policy: %v", err)
+				}
+				assertMissing(t, f.TargetOutput)
+
+				return
+			}
+			if err != nil {
 				t.Fatal(err)
 			}
 			got, err := os.ReadFile(f.TargetOutput)
@@ -631,6 +661,152 @@ func TestIPIntelFormatErrorsDiscardPartialResults(t *testing.T) {
 	}
 }
 
+func TestIPIntelIndependentPolicyCovers(t *testing.T) {
+	t.Parallel()
+	f := Flags{Source: SourceIPIntel, Target: TargetGoBGPFeed}
+	f.Breaker.Enabled = false
+	var records []provenance.Observation
+	for policy, prefixes := range map[provenance.Policy]string{
+		provenance.Policy201: "192.0.2.0/24 2001:db8::/48 198.51.100.0/25 198.51.100.128/25",
+		provenance.Policy202: "192.0.2.0/25 2001:db8::/49",
+		provenance.Policy203: "192.0.2.0/26 2001:db8::/50 192.0.2.0/25",
+	} {
+		for _, p := range feedPrefixes(t, prefixes) {
+			records = append(records, provenance.Observation{Prefix: p, Policy: policy})
+		}
+	}
+	for _, blocks := range [][]netip.Prefix{nil, feedPrefixes(t, "192.0.2.0/27 2001:db8::/51")} {
+		snap, err := splitIPIntelRecords(records, blocks, nil, needsPolicyCovers(&f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for policy, prefixes := range map[provenance.Policy]string{
+			provenance.Policy201: "192.0.2.0/24 198.51.100.0/24 2001:db8::/48",
+			provenance.Policy202: "192.0.2.0/25 2001:db8::/49",
+			provenance.Policy203: "192.0.2.0/25 2001:db8::/50",
+		} {
+			want := cover.Difference(feedPrefixes(t, prefixes), blocks)
+			if got := snap.policies[policy]; !slices.Equal(got, want) {
+				t.Errorf("policy %s = %v, want %v", policy, got, want)
+			}
+		}
+		if got := slices.Concat(snap.blockedV4, snap.blockedV6); !slices.Equal(got, blocks) {
+			t.Errorf("blocked = %v, want %v", got, blocks)
+		}
+		assertIPIntelBlocksExcluded(t, snap)
+		slices.Reverse(records)
+	}
+}
+
+func assertIPIntelBlocksExcluded(t *testing.T, snap sourceSnapshot) {
+	t.Helper()
+	blocked := slices.Concat(snap.blockedV4, snap.blockedV6)
+	for _, prefixes := range snap.policies {
+		for _, p := range prefixes {
+			for _, other := range blocked {
+				if p.Overlaps(other) {
+					t.Errorf("%s overlaps %s", p, other)
+				}
+			}
+		}
+	}
+}
+
+func TestIPIntelSchemaV1Golden(t *testing.T) {
+	t.Setenv("SOURCE_DATE_EPOCH", "0")
+	f := ipintelTestFlags(t, []ipintelPrefixItem{
+		{Prefix: "192.0.2.0/24", Country: "UZ", Source: testSourceBGP, Policy: "201"},
+		{Prefix: "192.0.2.0/25", Country: "UZ", Source: testSourceBGP, Policy: "202"},
+	}, "")
+	f.Target = TargetGoBGPFeed
+	f.Multi.GoBGPPolicyFilter = "201"
+	f.GoBGPCommunity = "64496:201"
+	f.GoBGPLocalPref = "200"
+	f.GoBGPNextHop = testIPIntelNextH
+	f.GoBGPExcludeFile = filepath.Join(t.TempDir(), "cuts")
+	if err := os.WriteFile(f.GoBGPExcludeFile, []byte("203.0.113.0/24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(f.TargetOutput)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"schema_version":1,"generated_at_utc":"1970-01-01T00:00:00Z","country":"UZ","communities":["64496:201"],"local_pref":200,"next_hop":"192.0.2.10","ipv4_prefixes":["192.0.2.0/24"],"ipv6_prefixes":[],"counts":{"ipv4":1,"ipv6":0},"sha256":"e336915ff179f536c8e8fff8480a5293f82e4db826367068433f337aa7c94601"}` + "\n"
+	if string(got) != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestIPIntelFilterByAPIPolicy(t *testing.T) {
+	t.Parallel()
+	records := []provenance.Observation{
+		{Prefix: netip.MustParsePrefix("192.0.2.0/24"), Policy: provenance.Policy201},
+		{Prefix: netip.MustParsePrefix("192.0.2.0/25"), Policy: provenance.Policy202},
+		{Prefix: netip.MustParsePrefix("2001:db8::/48"), Policy: provenance.Policy201},
+		{Prefix: netip.MustParsePrefix("2001:db8::/49"), Policy: provenance.Policy202},
+	}
+	filter := map[provenance.Policy]bool{provenance.Policy201: true}
+	want := feedPrefixes(t, "192.0.2.0/24 2001:db8::/48")
+	f := Flags{Target: TargetFile, Source: SourceIPIntel}
+	for _, enabled := range []bool{true, false} {
+		f.Breaker.Enabled = enabled
+		snap, err := splitIPIntelRecords(records, nil, filter, needsPolicyCovers(&f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		v4, v6, err := buildIPIntelAggregates(snap, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(v4, want[:1]) || !slices.Equal(v6, want[1:]) {
+			t.Errorf("breaker=%t: published %v %v, want %v", enabled, v4, v6, want)
+		}
+		if enabled && (len(snap.policies) != 1 || !slices.Equal(snap.policies[provenance.Policy201], want)) {
+			t.Errorf("filtered policies = %v", snap.policies)
+		}
+	}
+}
+
+func TestIPIntelBlockedPolicyCovers(t *testing.T) {
+	t.Parallel()
+	f := Flags{Target: TargetGoBGPFeed, Source: SourceIPIntel}
+	f.Breaker.Enabled = false
+	records := []provenance.Observation{
+		{Prefix: netip.MustParsePrefix("192.0.2.0/24"), Policy: provenance.Policy201},
+		{Prefix: netip.MustParsePrefix("2001:db8::/48"), Policy: provenance.Policy201},
+		{Prefix: netip.MustParsePrefix("198.51.100.0/24"), Policy: provenance.Policy202},
+		{Prefix: netip.MustParsePrefix("2001:db8::/49"), Policy: provenance.PolicyBlock},
+	}
+	blocks := feedPrefixes(t, "203.0.113.0/24 192.0.2.0/25 2001:db8:1::/48")
+	for _, selection := range []string{"", "202"} {
+		filter, err := parsePolicyFilter(selection)
+		if err != nil {
+			t.Fatal(err)
+		}
+		snap, err := splitIPIntelRecords(records, blocks, filter, needsPolicyCovers(&f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(snap.blockedV4, feedPrefixes(t, "192.0.2.0/25")) ||
+			!slices.Equal(snap.blockedV6, feedPrefixes(t, "2001:db8::/49")) {
+			t.Errorf("filter %q: blocked %v %v", selection, snap.blockedV4, snap.blockedV6)
+		}
+		var want []netip.Prefix
+		if selection == "" {
+			want = feedPrefixes(t, "192.0.2.128/25 2001:db8:0:8000::/49")
+		}
+		if got := snap.policies[provenance.Policy201]; !slices.Equal(got, want) {
+			t.Errorf("filter %q: policy 201 = %v, want %v", selection, got, want)
+		}
+		if got := snap.policies[provenance.Policy202]; !slices.Equal(got, feedPrefixes(t, "198.51.100.0/24")) {
+			t.Errorf("filter %q: policy 202 = %v", selection, got)
+		}
+	}
+}
+
 func TestIPIntelOriginAndExclusions(t *testing.T) {
 	t.Parallel()
 	records := []ipintel.PrefixRecord{
@@ -648,7 +824,7 @@ func TestIPIntelOriginAndExclusions(t *testing.T) {
 	obs := got.Observations
 	if obs[0].OriginASN != 64496 || obs[0].Provider != provenance.ProviderISP || obs[0].Policy != provenance.Policy203 ||
 		obs[1].OriginASN != 64497 || obs[1].Provider != provenance.ProviderHosting ||
-		obs[1].Policy != provenance.PolicyBlock || obs[2].Policy != provenance.PolicyBlock {
+		obs[1].Policy != provenance.Policy202 || obs[2].Policy != provenance.PolicyBlock {
 		t.Fatalf("unexpected attribution: %+v", obs)
 	}
 	blocks, err := ipintelObservations(f, records[2:], catalog, nil)
@@ -913,6 +1089,28 @@ func TestIPIntelFailClosedCases(t *testing.T) {
 	}
 	assertRejected(t, f, cover.ErrEmptyCover)
 
+	for _, tc := range []struct{ name, first, second, block string }{
+		{
+			"IPv4", netip.PrefixFrom(netip.AddrFrom4([4]byte{}), 1).String(),
+			netip.PrefixFrom(netip.AddrFrom4([4]byte{128}), 1).String(), "192.0.2.0/24",
+		},
+		{
+			"IPv6", netip.PrefixFrom(netip.AddrFrom16([16]byte{}), 1).String(),
+			netip.PrefixFrom(netip.AddrFrom16([16]byte{128}), 1).String(), "2001:db8::/48",
+		},
+	} {
+		t.Run("blocked aggregate "+tc.name, func(t *testing.T) {
+			t.Parallel()
+			flags := ipintelTestFlags(t, []ipintelPrefixItem{
+				{Prefix: testIPIntelV4, Country: "UZ", Source: testSourceBGP, Policy: "201"},
+				{Prefix: tc.first, Country: "UZ", Source: testSourceBGP, Policy: "201"},
+				{Prefix: tc.second, Country: "UZ", Source: testSourceBGP, Policy: "201"},
+				{Prefix: tc.block, Country: "UZ", Source: "ip2location_proxy", Policy: "block"},
+			}, "")
+			assertRejected(t, flags, cover.ErrInvalidPrefix)
+		})
+	}
+
 	t.Run("ignore only with extras", func(t *testing.T) {
 		t.Parallel()
 		flags := ipintelTestFlags(t, []ipintelPrefixItem{
@@ -969,7 +1167,9 @@ func TestIPIntelFailClosedCases(t *testing.T) {
 		t.Fatalf("empty blocklist got %v, want ipintel.ErrEmptyBlocklist", err)
 	}
 
-	for _, zero := range []string{"0.0.0.0/0", "::/0"} {
+	zeroV4 := netip.PrefixFrom(netip.AddrFrom4([4]byte{}), 0).String()
+	zeroV6 := netip.PrefixFrom(netip.AddrFrom16([16]byte{}), 0).String()
+	for _, zero := range []string{zeroV4, zeroV6} {
 		srv.prefixes.Store([]ipintelPrefixItem{{Prefix: zero, Country: "UZ", Source: testSourceBGP, Policy: "201"}})
 		f = baseFlags(srv.server.URL, srv.caFile)
 		if err := Run(t.Context(), f, "test", discardLogger(), nil); !errors.Is(err, cover.ErrInvalidPrefix) {
@@ -991,7 +1191,7 @@ func TestIPIntelFailClosedCases(t *testing.T) {
 	}
 
 	zeroExtras := filepath.Join(dir, "extras-zero.txt")
-	if err := os.WriteFile(zeroExtras, []byte("0.0.0.0/0\n"), 0o600); err != nil {
+	if err := os.WriteFile(zeroExtras, []byte(zeroV4+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	srv.statusCode.Store(http.StatusOK)

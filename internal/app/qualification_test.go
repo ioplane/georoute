@@ -866,10 +866,10 @@ func TestQualificationIPIntel(t *testing.T) {
 	f := telemetryFlags(t)
 	f.Country, f.Source, f.IPIntelURL = "UZ", SourceIPIntel, srv.URL
 	f.IPIntelTokenFile = writeTokenFile(t, t.TempDir(), "tok")
-	f.Multi.PolicyByProvider = true
 	f.Multi.SourcesCacheDir = t.TempDir()
 	for _, sources := range []string{"", "ipintel"} {
 		f.Multi.Sources = sources
+		f.Multi.PolicyByProvider = sources != ""
 		body.Store(page)
 		if err := Run(t.Context(), f, "test", discardLogger(), nil); err != nil {
 			t.Fatal(err)
@@ -878,19 +878,19 @@ func TestQualificationIPIntel(t *testing.T) {
 			t.Fatal("unexpected valid IP intelligence output")
 		}
 		writeBreakerFixture(t, f.TargetOutput, "previous")
-		for _, tc := range []struct {
-			payload string
-			detail  string
-		}{
-			{strings.Replace(page, "bgp_rpki_irr", "operator_override", 1), "invalid IP intelligence page"},
-			{strings.Replace(page, "64496", "64497", 1), "unconfirmed ipintel provider"},
-			{strings.Replace(page, valid, valid+",{", 1), "invalid IP intelligence page"},
-			{page + strings.Repeat(" ", 4<<20), ipintel.ErrBodyTooLarge.Error()},
-		} {
-			body.Store(tc.payload)
+		invalid := map[string]string{
+			strings.Replace(page, "bgp_rpki_irr", "operator_override", 1): "invalid IP intelligence page",
+			strings.Replace(page, valid, valid+",{", 1):                   "invalid IP intelligence page",
+			page + strings.Repeat(" ", 4<<20):                             ipintel.ErrBodyTooLarge.Error(),
+		}
+		if f.Multi.PolicyByProvider {
+			invalid[strings.Replace(page, "64496", "64497", 1)] = "unconfirmed ipintel provider"
+		}
+		for payload, detail := range invalid {
+			body.Store(payload)
 			err := Run(t.Context(), f, "test", discardLogger(), nil)
-			if err == nil || !strings.Contains(err.Error(), tc.detail) {
-				t.Fatalf("%q: expected %q, got %v", sources, tc.detail, err)
+			if err == nil || !strings.Contains(err.Error(), detail) {
+				t.Fatalf("%q: expected %q, got %v", sources, detail, err)
 			}
 			assertQualificationFiles(t, map[string][]byte{f.TargetOutput: []byte("previous")})
 			assertMissing(t, f.CacheFile)

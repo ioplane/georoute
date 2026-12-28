@@ -65,7 +65,7 @@ func TestFileOutputBounded(t *testing.T) {
 		t.Fatalf("window not staged: %v, %v", info, statErr)
 	}
 	if out.lines.Size() != runBuffer || len(out.sample) != previewLines*(len(line)+1)-1 ||
-		len(out.v4)+len(out.v6) != 0 {
+		len(out.covers.v4)+len(out.covers.v6) != 0 {
 		t.Fatal("unbounded output retention")
 	}
 	if err = out.flushFile(true); err != nil {

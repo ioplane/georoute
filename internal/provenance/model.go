@@ -159,6 +159,8 @@ type Observation struct {
 	Provider   ProviderType
 	OriginASN  uint32
 	SourceBits uint8
+
+	wasRoutable bool // Before provider policy, for the target envelope.
 }
 
 // Normalize validates and canonicalizes an Observation before merging.
@@ -275,5 +277,7 @@ type MergeResult struct {
 	SourceCountsV6 map[Source]int
 	IPv4           []netip.Prefix
 	IPv6           []netip.Prefix
+	BlockedV4      []netip.Prefix
+	BlockedV6      []netip.Prefix
 	RPKIDropped    int
 }
