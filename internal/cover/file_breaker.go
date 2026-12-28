@@ -230,6 +230,10 @@ func (s *FileBreaker) checkMetadata(meta []byte) (*BreakerBaseline, error) {
 		return nil, err
 	}
 	base := s.prev.metadata(s.cfg.Key, at)
+	if wire.CycleID != "" && !cyclePattern.MatchString(wire.CycleID) {
+		return nil, ErrBreakerCorruptBaseline
+	}
+	base.CycleID = wire.CycleID
 	want, err := base.encode()
 	if err != nil {
 		return nil, err
@@ -251,10 +255,19 @@ func (c *fileCover) metadata(key BreakerKey, at time.Time) *BreakerBaseline {
 
 // Frame returns the canonical bytes around the staged prefix array for the commit timestamp.
 func (s *FileBreaker) Frame(at time.Time) ([]byte, []byte, error) {
+	return s.FrameWithCycle(at, "")
+}
+
+// FrameWithCycle binds streamed baseline metadata to the same cycle as the other keys.
+func (s *FileBreaker) FrameWithCycle(at time.Time, cycle string) ([]byte, []byte, error) {
+	if cycle != "" && !cyclePattern.MatchString(cycle) {
+		return nil, nil, ErrBreakerCorruptBaseline
+	}
 	if s.next.count == 0 {
 		return nil, nil, ErrEmptyCover
 	}
 	base := s.next.metadata(s.cfg.Key, at)
+	base.CycleID = cycle
 	if err := validateBreakerTime(base.RecordedAt); err != nil {
 		return nil, nil, err
 	}
@@ -271,7 +284,7 @@ func (s *FileBreaker) Frame(at time.Time) ([]byte, []byte, error) {
 }
 
 // Evaluate returns exact counts and ratios. Prefix slices stay on disk.
-func (s *FileBreaker) Evaluate(ctx context.Context, now time.Time) (BreakerDecision, error) {
+func (s *FileBreaker) Evaluate(ctx context.Context, now time.Time, cycle string) (BreakerDecision, error) {
 	if err := s.cfg.Validate(); err != nil {
 		return rejectBreaker(s.cfg.Key, err)
 	}
@@ -289,7 +302,7 @@ func (s *FileBreaker) Evaluate(ctx context.Context, now time.Time) (BreakerDecis
 		}
 	}
 	if s.next.count != 0 {
-		if _, _, err = s.Frame(now); err != nil {
+		if _, _, err = s.FrameWithCycle(now, cycle); err != nil {
 			return rejectBreaker(s.cfg.Key, err)
 		}
 	}

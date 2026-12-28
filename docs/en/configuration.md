@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "reference"
 template: "templates/reference.md"
@@ -248,7 +248,7 @@ See [baseline creation and recovery](circuit-breaker.md) and [decision logs and 
 | `--gobgp-exclude-file` | `""` | `gobgp-feed` | Mandatory protected CIDR file subtracted before emission. |
 | `--manifest-out` | `""` | `gobgp-feed` | Output path for RFC 8785 + HKDF-SHA-256 signed manifest. |
 | `--manifest-key-file` | `""` | sign / verify | Regular `0600` file with 64 hex chars (overrides `GEOROUTE_MANIFEST_KEY_HEX`). |
-| `--verify-manifest` / `--verify-feed` | `""` | offline verify | Authenticate feed JSON against manifest and exit. |
+| `--verify-manifest` / `--verify-feed` | `""` | offline verify | Authenticate the feed against manifest and exit. |
 | `--diff-prev` / `--diff-next` / `--max-drop-ratio` | `""` | offline diff | Emit exact canonical CIDR set diff JSON and enforce `num/den` drop cap. |
 | `--iosxe-prefix-list` / `--iosxe-route-map` | derived | `iosxe` | IOS XE `ip prefix-list` (`PL-GEOROUTE-<CC>-V4`) and `route-map` names. |
 | `--iosxe-replace-prefix-list` | `false` | `iosxe` | Prepend `no ip prefix-list <name>` for idempotent full replacement. |
@@ -260,6 +260,21 @@ See [baseline creation and recovery](circuit-breaker.md) and [decision logs and 
 | `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` (`apply`) | Router SSH endpoint and username. |
 | `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Mandatory `0600` private key and `known_hosts` verification file. |
 | `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | SSH session timeout and post-check `write memory` toggle. |
+
+### GoBGP Schema v2
+
+To publish, set `--target=gobgp-feed`, `--mode=render`, `--gobgp-local-pref` and `--gobgp-exclude-file`. Replace `--gobgp-community` and `--gobgp-next-hop` with the [Schema v2](specs/gobgp-feed-schema-v2.md) options.
+
+| Flag | Variable | Rule |
+|---|---|---|
+| `--gobgp-schema-version` | `GEOROUTE_GOBGP_SCHEMA_VERSION` | Default `1`, Schema v2 = `2` |
+| `--gobgp-format` | `GEOROUTE_GOBGP_FORMAT` | Default `json`, `ndjson` only for v2 |
+| `--gobgp-community-asn` | `GEOROUTE_GOBGP_COMMUNITY_ASN` | Required ASN `1..65534` |
+| `--gobgp-next-hop-v4` | `GEOROUTE_GOBGP_NEXT_HOP_V4` | Required for `ipv4` and `all` |
+| `--gobgp-next-hop-v6` | `GEOROUTE_GOBGP_NEXT_HOP_V6` | Required for `ipv6` and `all` |
+| `--gobgp-policy-next-hops` | `GEOROUTE_GOBGP_POLICY_NEXT_HOPS` | At most one address per policy and published family, for example `202=192.0.2.1,203=2001:db8::1` |
+
+RIPE assigns policy `201`. The `--gobgp-policy-filter` selection retains empty groups. With Schema v2 and a single source, `--gobgp-policy-filter` must include policy `201` when you use extras. Use [offline diff](manifest-and-diff.md) to compare two feeds.
 
 ### Signed GoBGP output
 

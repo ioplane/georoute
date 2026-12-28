@@ -1194,9 +1194,9 @@ func TestOfflineManifestDomain(t *testing.T) {
 		{TargetGoBGPFeed, "", "json", manifest.DomainGoBGPV1, firstFeed},
 		{TargetGoBGPFeed, "1", "", manifest.DomainGoBGPV1, firstFeed},
 		{TargetGoBGPFeed, "1", "json", manifest.DomainGoBGPV1, firstFeed},
-		{TargetGoBGPFeed, "2", "", manifest.DomainGoBGPV2JSON, firstFeed},
-		{TargetGoBGPFeed, "2", "json", manifest.DomainGoBGPV2JSON, firstFeed},
-		{TargetGoBGPFeed, "2", "ndjson", manifest.DomainGoBGPV2NDJSON, ndjsonFeed},
+		{TargetGoBGPFeed, "2", "", manifest.DomainGoBGPV2JSON, validV2(t, "json")},
+		{TargetGoBGPFeed, "2", "json", manifest.DomainGoBGPV2JSON, validV2(t, "json")},
+		{TargetGoBGPFeed, "2", "ndjson", manifest.DomainGoBGPV2NDJSON, validV2(t, "ndjson")},
 		{TargetOcserv, "", "", manifest.DomainOcservV1, ocservFeed},
 	} {
 		t.Run(tc.target+"/"+tc.schema+"/"+tc.format, func(t *testing.T) {
@@ -1205,7 +1205,7 @@ func TestOfflineManifestDomain(t *testing.T) {
 			if err := f.WriteSignedOutput(t.Context(), tc.feed); err != nil {
 				t.Fatal(err)
 			}
-			if err := f.verifyArtifact(tc.domain); err != nil {
+			if err := f.verifyArtifact(tc.domain, ""); err != nil {
 				t.Fatal(err)
 			}
 			if err := f.VerifySignedFeed(); err != nil {
@@ -1234,6 +1234,38 @@ func TestOfflineManifestDomain(t *testing.T) {
 				verifyPairCLI(t, f, 0)
 				verifyPairCLI(t, f, 0, "--target="+tc.target)
 			}
+		})
+	}
+}
+
+func TestOfflineV2Country(t *testing.T) {
+	for _, format := range []string{"json", formatNDJSON} {
+		t.Run(format, func(t *testing.T) {
+			f := signedPairFlags(t)
+			f.GoBGPSchemaVersion, f.GoBGPFormat = "2", format
+			const schema = "--gobgp-schema-version=2"
+			wire := "--gobgp-format=" + format
+			feed := validV2Country(t, format, "UZ")
+			if err := f.WriteSignedOutput(t.Context(), feed); err != nil {
+				t.Fatal(err)
+			}
+			verifyPairCLI(t, f, 0, schema, wire)
+			verifyPairCLI(t, f, 0, schema, wire, "--country=UZ")
+			verifyPairCLI(t, f, 1, schema, wire, "--country=KZ")
+			verifyPairCLI(t, f, 2, schema, wire, "--country=U1")
+			verifyPairCLI(t, f, 2, schema, wire, "--country=")
+			f.Country = "kz"
+			if err := f.VerifySignedFeed(); !errors.Is(err, gobgp.ErrFeed) {
+				t.Fatalf("country mismatch: %v", err)
+			}
+			if err := f.WriteSignedOutput(t.Context(), validV2Country(t, format, "KZ")); err != nil {
+				t.Fatal(err)
+			}
+			verifyPairCLI(t, f, 0, schema, wire)
+			verifyPairCLI(t, f, 1, schema, wire, "--country=UZ")
+			t.Setenv("GEOROUTE_COUNTRY", "UZ")
+			verifyPairCLI(t, f, 1, schema, wire)
+			verifyPairCLI(t, f, 0, schema, wire, "--country=kz")
 		})
 	}
 }
@@ -1323,13 +1355,14 @@ func TestOcservArtifactLimit(t *testing.T) {
 }
 
 func TestTargetOutputTrailingLF(t *testing.T) {
+	t.Setenv("SOURCE_DATE_EPOCH", "0")
 	for _, tc := range []struct {
 		target, schema, format string
 		candidate, want        string
 	}{
 		{TargetGoBGPFeed, "", "", firstFeed, "{\"prefix\":\"192.0.2.0/24\"}\n"},
-		{TargetGoBGPFeed, "2", "json", firstFeed + "\n", "{\"prefix\":\"192.0.2.0/24\"}\n"},
-		{TargetGoBGPFeed, "2", "ndjson", ndjsonFeed, ndjsonFeed},
+		{TargetGoBGPFeed, "2", "json", validV2(t, "json") + "\n", validV2(t, "json") + "\n"},
+		{TargetGoBGPFeed, "2", "ndjson", validV2(t, "ndjson"), validV2(t, "ndjson")},
 		{TargetOcserv, "", "", ocservFeed + "\n", ocservFeed + "\n"},
 	} {
 		t.Run(tc.target+"/"+tc.schema+"/"+tc.format, func(t *testing.T) {
@@ -1380,7 +1413,7 @@ func TestTargetOutputRejectsInvalidFraming(t *testing.T) {
 	}
 }
 
-func TestRejectOfflineOnlyRendering(t *testing.T) {
+func TestRejectIncompatibleFeedFlagsAndUnsupportedTarget(t *testing.T) {
 	t.Parallel()
 	f := testFeedFlags(t)
 	f.ApplyDefaults()
@@ -1403,7 +1436,7 @@ func TestRejectOfflineOnlyRendering(t *testing.T) {
 	}
 }
 
-func TestSingleSourceCoverSelection(t *testing.T) {
+func TestSingleSourceRejectsIncompatibleFlagsAndUnsupportedTarget(t *testing.T) {
 	t.Parallel()
 	f := testFeedFlags(t)
 	f.ApplyDefaults()
@@ -1414,7 +1447,7 @@ func TestSingleSourceCoverSelection(t *testing.T) {
 	f.Multi.GoBGPPolicyFilter = ""
 	f.GoBGPSchemaVersion = "2"
 	if err := Run(t.Context(), f, "test", discardLogger(), nil); !errors.Is(err, ErrInvalidStartup) {
-		t.Fatalf("unsupported schema: %v", err)
+		t.Fatalf("schema v2 with v1 community and next hop: %v", err)
 	}
 	f.GoBGPSchemaVersion = ""
 	f.Target = TargetOcserv

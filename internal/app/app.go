@@ -377,6 +377,7 @@ func runRIPE(ctx context.Context, f Flags, version string, logger *slog.Logger, 
 
 type sourceSnapshot struct {
 	policies  policyCovers
+	filtered  []netip.Prefix
 	blockedV4 []netip.Prefix
 	blockedV6 []netip.Prefix
 	v4        []netip.Prefix
@@ -406,6 +407,9 @@ func runSingleSource(
 		extrasV4, extrasV6 = appendCandidates(extrasV4, extrasV6, candidates)
 	}
 
+	if f.Target == TargetGoBGPFeed && f.GoBGPSchemaVersion == "2" {
+		snap.addV2Extras(extrasV4, extrasV6)
+	}
 	v4, v6, err := aggregateSource(f.Source, snap, extrasV4, extrasV6)
 	if err != nil {
 		return err
@@ -636,6 +640,9 @@ func renderTargetCandidate(f *Flags, covers *targetCovers) (string, error) {
 
 		return cover.RenderLines(covers.v4), nil
 	case TargetGoBGPFeed:
+		if f.GoBGPSchemaVersion == "2" {
+			return renderV2(f, covers)
+		}
 		ps := slices.Concat(covers.v4, covers.v6)
 		candidate, published, err := gobgp.RenderWithCover(f.GoBGPConfig(), ps)
 		if errors.Is(err, gobgp.ErrUnsupportedMode) {

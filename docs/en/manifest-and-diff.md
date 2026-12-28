@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "reference"
 template: "templates/reference.md"
@@ -20,8 +20,10 @@ The Mermaid diagram shows the signing path, the verification path and the drop g
 
 ```mermaid
 flowchart TD
-    Feed["GoBGP JSON feed"] --> JCS["RFC 8785 JCS bytes"]
+    Feed{"GoBGP feed format"} -->|"v1 / v2-json"| JCS["Single JSON payload in RFC 8785 JCS"]
+    Feed -->|"v2-ndjson"| Stream["Canonical NDJSON stream with every LF, including the final LF"]
     JCS --> Digest["SHA-256 digest"]
+    Stream --> Digest
     Key["32-byte master key (0600 file)"] --> HKDF["HKDF-SHA-256"]
     Salt["16-byte random salt"] --> HKDF
     HKDF --> MAC["HMAC-SHA-256 over the digest"]
@@ -29,13 +31,13 @@ flowchart TD
     MAC --> Manifest["Manifest: sha256, salt, hmacSha256"]
     Manifest --> Verify{"Does --verify-manifest pass?"}
     Verify -->|"No"| Stop["Exit 1: stop the import"]
-    Verify -->|"Yes"| Diff["Compare CIDR files: --diff-prev and --diff-next"]
+    Verify -->|"Yes"| Diff["Compare snapshots: --diff-prev and --diff-next"]
     Diff --> Drop{"Is drop_ratio above --max-drop-ratio?"}
     Drop -->|"Yes"| Stop
     Drop -->|"No"| Import["Import the feed"]
 ```
 
-`--verify-manifest` and `--diff-prev` are separate commands. `--diff-prev` and `--diff-next` read CIDR lists, not JSON feeds.
+Verify each feed first. The comparison command does not authenticate manifests.
 
 ## Flags
 
@@ -45,7 +47,7 @@ flowchart TD
 | `--manifest-key-file` | Regular `0600` file | 64 hexadecimal characters and an optional LF | Supplies the master key |
 | `--verify-manifest` | Regular file | 4 KiB | Selects the manifest to verify |
 | `--verify-feed` | Regular file | 32 MiB | Selects the feed to authenticate |
-| `--diff-prev`, `--diff-next` | Regular CIDR files | 1 MiB each | Select the previous and next snapshots |
+| `--diff-prev`, `--diff-next` | CIDR or Schema v2 | 1 MiB per list, 32 MiB per feed | Select the previous and next snapshots |
 | `--max-drop-ratio` | Fraction `num/den` | At most `1/1` | Sets the largest allowed share of removed addresses |
 
 ## Sign a GoBGP feed
@@ -153,11 +155,11 @@ The manifest is one RFC 8785 JSON object with exactly three fields:
 
 | Field | Content |
 |---|---|
-| `sha256` | SHA-256 digest of the [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) JSON Canonicalization Scheme (JCS) form of the feed |
+| `sha256` | SHA-256 digest of the [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) JSON Canonicalization Scheme (JCS) form of the feed (JSON) or the whole stream with LFs (NDJSON) |
 | `salt` | 16 bytes from a cryptographically secure random generator, encoded as 32 lowercase hexadecimal characters |
 | `hmacSha256` | HMAC-SHA-256 of the 32-byte digest under a key unique to this manifest |
 
-GeoRoute derives the manifest key with [HKDF-SHA-256](https://www.rfc-editor.org/rfc/rfc5869) and `info = "georoute-gobgp-manifest-v1"`.
+For Schema v1, GeoRoute derives the manifest key with [HKDF-SHA-256](https://www.rfc-editor.org/rfc/rfc5869) and `info = "georoute-gobgp-manifest-v1"`.
 
 GeoRoute rejects floating-point numbers, exponent notation, duplicate keys, invalid UTF-8 and integers outside `[-(2^53 - 1), 2^53 - 1]`.
 
@@ -171,6 +173,16 @@ sudo georoute \
 ```
 
 Verification accepts regular files up to 32 MiB for `--verify-feed` and 4 KiB for `--verify-manifest`. The command exits with code `0` only if the envelope and payload pass constant-time MAC verification. Any other result gives exit code `1`.
+
+## GoBGP Schema v2
+
+For verification, set `--gobgp-schema-version=2` and the publisher format. JSON uses `georoute-gobgp-manifest-v2-json` and NDJSON uses `georoute-gobgp-manifest-v2-ndjson`. After MAC verification, GeoRoute checks the structure, covers, counts and digests against the [specification](specs/gobgp-feed-schema-v2.md).
+
+```bash
+georoute --diff-prev=previous.json --diff-next=current.ndjson
+```
+
+Compare two v2 feeds in either format. The decimal string `policy_churn` counts addresses that changed policy. Moving `192.0.2.0/24` from `201` to `202` gives `"256"` with unchanged coverage. Two CIDR lists omit this field. A list paired with a feed fails validation.
 
 ## Compare CIDR snapshots and enforce a drop ceiling
 

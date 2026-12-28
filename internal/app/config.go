@@ -37,7 +37,7 @@ const (
 	TargetFRR = "frr"
 	// TargetFile renders canonical newline-delimited IPv4 CIDRs.
 	TargetFile = "file"
-	// TargetGoBGPFeed renders a schema-1 GoBGP JSON prefix feed.
+	// TargetGoBGPFeed renders a versioned GoBGP prefix feed.
 	TargetGoBGPFeed = "gobgp-feed"
 	// TargetOcserv selects offline verification of ocserv route lists.
 	TargetOcserv = "ocserv"
@@ -187,6 +187,10 @@ type Flags struct {
 	TargetOutput            string
 	GoBGPSchemaVersion      string
 	GoBGPFormat             string
+	GoBGPCommunityASN       string
+	GoBGPNextHopV4          string
+	GoBGPNextHopV6          string
+	GoBGPPolicyNextHops     string
 	GoBGPCommunity          string
 	GoBGPLocalPref          string
 	GoBGPNextHop            string
@@ -398,8 +402,12 @@ func RegisterFeedFlags(fs *flag.FlagSet, f *Flags) {
 	}
 	bindMode("mode", "target mode: render|apply (default apply)", &mode, &alias)
 	bindMode("target-mode", "alias for --mode", &alias, &mode)
-	fs.StringVar(&f.GoBGPSchemaVersion, "gobgp-schema-version", "", "GoBGP schema: 1 (default) or 2 (verify only)")
-	fs.StringVar(&f.GoBGPFormat, "gobgp-format", "", "GoBGP format: json (default) or ndjson (verify schema 2 only)")
+	fs.StringVar(&f.GoBGPSchemaVersion, "gobgp-schema-version", "", "GoBGP schema: 1 (default) or 2")
+	fs.StringVar(&f.GoBGPFormat, "gobgp-format", "", "GoBGP format: json (default) or ndjson (schema 2 only)")
+	fs.StringVar(&f.GoBGPCommunityASN, "gobgp-community-asn", "", "schema 2 community ASN (1..65534)")
+	fs.StringVar(&f.GoBGPNextHopV4, "gobgp-next-hop-v4", "", "schema 2 IPv4 next hop")
+	fs.StringVar(&f.GoBGPNextHopV6, "gobgp-next-hop-v6", "", "schema 2 IPv6 next hop")
+	fs.StringVar(&f.GoBGPPolicyNextHops, "gobgp-policy-next-hops", "", "schema 2 comma-separated policy=address overrides")
 	fs.StringVar(&f.GoBGPCommunity, "gobgp-community", "", "comma-separated standard BGP communities")
 	fs.StringVar(&f.GoBGPLocalPref, "gobgp-local-pref", "", "decimal uint32 local preference")
 	fs.StringVar(&f.GoBGPNextHop, "gobgp-next-hop", "", "IPv4 or IPv6 next hop")
@@ -606,6 +614,8 @@ func (f *Flags) FRRConfig() frr.Config {
 // GoBGPConfig builds the vertical-slice gobgp.Config from Flags.
 func (f *Flags) GoBGPConfig() gobgp.Config {
 	return gobgp.Config{
+		CommunityASN: f.GoBGPCommunityASN, NextHopV4: f.GoBGPNextHopV4,
+		NextHopV6: f.GoBGPNextHopV6, PolicyNextHops: f.GoBGPPolicyNextHops,
 		Country:     f.Country,
 		TargetMode:  f.TargetMode,
 		Community:   f.GoBGPCommunity,
@@ -763,7 +773,12 @@ func validateExplicitArtifactFlags(fs *flag.FlagSet) error {
 	var err error
 	fs.Visit(func(opt *flag.Flag) {
 		switch opt.Name {
-		case "target", "gobgp-schema-version", "gobgp-format":
+		case "gobgp-community", "gobgp-next-hop":
+			if version := fs.Lookup("gobgp-schema-version"); version != nil && version.Value.String() == "2" {
+				err = fmt.Errorf("%w: --%s requires schema 1", ErrInvalidStartup, opt.Name)
+			}
+		case "target", "gobgp-schema-version", "gobgp-format", "gobgp-community-asn",
+			"gobgp-next-hop-v4", "gobgp-next-hop-v6", "gobgp-policy-next-hops":
 			if opt.Value.String() == "" {
 				err = fmt.Errorf("%w: empty --%s", ErrInvalidStartup, opt.Name)
 			}
@@ -796,13 +811,21 @@ func validateStartup(f *Flags, fs *flag.FlagSet) error {
 }
 
 func (f *Flags) validateCoverSelection() error {
-	if (f.GoBGPSchemaVersion != "" || f.GoBGPFormat != "") && !f.isGoBGPV1() {
-		return fmt.Errorf("%w: live generation supports only GoBGP schema 1 JSON", ErrInvalidStartup)
+	if err := f.validateSchemaFlags(); err != nil {
+		return err
+	}
+	if (f.GoBGPSchemaVersion != "" || f.GoBGPFormat != "") && f.Target != TargetGoBGPFeed {
+		return fmt.Errorf("%w: expected --target=gobgp-feed", ErrInvalidStartup)
+	}
+	if f.GoBGPSchemaVersion == "2" {
+		if err := f.validateV2PolicyFilter(); err != nil {
+			return err
+		}
 	}
 	if IsMultiSourceMode(*f) {
 		return nil
 	}
-	if f.Source != SourceIPIntel && f.Multi.GoBGPPolicyFilter != "" {
+	if f.GoBGPSchemaVersion != "2" && f.Source != SourceIPIntel && f.Multi.GoBGPPolicyFilter != "" {
 		return fmt.Errorf("%w: --gobgp-policy-filter requires multi-source or ipintel", ErrInvalidStartup)
 	}
 
@@ -917,6 +940,13 @@ func validateEffectiveTargetFlags(f Flags) error {
 	case TargetFile:
 		return validateFileTargetMode(f.TargetMode)
 	case TargetGoBGPFeed:
+		if f.GoBGPSchemaVersion == "2" {
+			_, _, err := gobgp.ValidateV2(f.GoBGPConfig())
+			if err != nil {
+				return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
+			}
+			return nil
+		}
 		_, err := gobgp.Validate(f.GoBGPConfig())
 		if errors.Is(err, gobgp.ErrUnsupportedMode) {
 			return fmt.Errorf("%w: %w", ErrUnsupportedTargetMode, err)

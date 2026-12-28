@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -62,11 +63,17 @@ type baselineUpdate struct {
 }
 
 type baselineBatch struct {
-	state    *atomic.Pointer[breakerDir]
-	pinned   *breakerDir
-	dir      *fsio.PrivateDir
-	stateDir string
-	updates  []baselineUpdate
+	recordedAt time.Time
+	cycle      string
+	state      *atomic.Pointer[breakerDir]
+	pinned     *breakerDir
+	dir        *fsio.PrivateDir
+	stateDir   string
+	updates    []baselineUpdate
+}
+
+func (b *baselineBatch) startCycle() {
+	b.recordedAt, b.cycle = time.Now(), rand.Text()
 }
 
 func (b *baselineBatch) close() {
@@ -115,14 +122,21 @@ func evaluateCovers(
 	m *telemetry.Metrics,
 	covers targetCovers,
 ) (baselineBatch, error) {
+	churn := newPolicyComparison(f, covers)
 	if !f.Breaker.Enabled {
+		if churn != nil {
+			logger.Info("policy_churn omitted", slog.String("reason", "circuit breaker disabled"))
+		}
 		return baselineBatch{}, nil
 	}
 	batch, err := openBaselineBatch(f)
 	if err != nil {
 		return baselineBatch{}, err
 	}
-	batch.updates, err = batch.evaluateKeys(f.breakerThresholds(), covers.breakerSlices(f.Target), logger, m)
+	batch.updates, err = batch.evaluateKeys(f.breakerThresholds(), covers.breakerSlices(f.Target), logger, m, churn)
+	if churn != nil {
+		churn.log(logger)
+	}
 	if err == nil {
 		err = batch.dir.Check()
 	}
@@ -152,6 +166,7 @@ func (b *baselineBatch) evaluateKeys(
 	keys []breakerSlice,
 	logger *slog.Logger,
 	m *telemetry.Metrics,
+	churn *policyComparison,
 ) ([]baselineUpdate, error) {
 	now := time.Now()
 	updates := make([]baselineUpdate, 0, len(keys))
@@ -164,6 +179,9 @@ func (b *baselineBatch) evaluateKeys(
 		}
 		path := filepath.Join(b.pinned.canonical, name)
 		prev, readErr := readBaseline(b.dir, name, cfg.Key)
+		if churn != nil {
+			churn.observe(key, prev, readErr)
+		}
 		if errors.Is(readErr, os.ErrNotExist) && len(key.prefixes) == 0 {
 			continue
 		}
@@ -243,13 +261,16 @@ func persistBaselines(ctx context.Context, batch baselineBatch, syncParent func(
 	if len(batch.updates) == 0 {
 		return nil
 	}
+	// Streamed baselines already fixed both fields for the pre-publication size check.
+	if batch.cycle == "" {
+		batch.startCycle()
+	}
 	expected := batch.pinned.expected()
-	now := time.Now()
 	for _, update := range batch.updates {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("target committed, before baseline write: %w", err)
 		}
-		if err := batch.write(ctx, update, now, &expected, syncParent); err != nil {
+		if err := batch.write(ctx, update, &expected, syncParent); err != nil {
 			return fmt.Errorf("target committed, write baseline %s: %w", update.path, err)
 		}
 	}
@@ -286,11 +307,10 @@ func (b *baselineBatch) pin(next *breakerDir) error {
 func (b *baselineBatch) write(
 	ctx context.Context,
 	u baselineUpdate,
-	now time.Time,
 	expected *artifactPath,
 	syncParent func(*os.Root) error,
 ) error {
-	write, err := u.writer(ctx, now)
+	write, err := u.writer(ctx, b.recordedAt, b.cycle)
 	if err != nil {
 		return err
 	}
@@ -315,11 +335,11 @@ func (b *baselineBatch) write(
 	return verifyPersistedDir(expected, b.stateDir)
 }
 
-func (u *baselineUpdate) writer(ctx context.Context, now time.Time) (func(io.Writer) error, error) {
+func (u *baselineUpdate) writer(ctx context.Context, now time.Time, cycle string) (func(io.Writer) error, error) {
 	if u.stream != nil {
-		return func(dst io.Writer) error { return u.stream.write(ctx, dst, now) }, nil
+		return func(dst io.Writer) error { return u.stream.write(ctx, dst, now, cycle) }, nil
 	}
-	base, err := cover.NewBreakerBaseline(u.key, u.prefixes, now)
+	base, err := cover.NewBreakerBaselineWithCycle(u.key, u.prefixes, now, cycle)
 	if err != nil {
 		return nil, fmt.Errorf("build baseline: %w", err)
 	}

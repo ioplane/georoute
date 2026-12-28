@@ -61,6 +61,7 @@ var (
 	// ErrBreakerFamilyMismatch reports a prefix or baseline of the wrong address family.
 	ErrBreakerFamilyMismatch = errors.New("circuit breaker address family mismatch")
 
+	cyclePattern           = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	breakerCountryPattern  = regexp.MustCompile(`^[A-Z]{2}$`)
 	breakerInstancePattern = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 )
@@ -237,12 +238,14 @@ type BreakerBaseline struct {
 	RecordedAt    time.Time
 	AddrCount     *big.Int
 	Key           BreakerKey
+	CycleID       string `json:"cycle_id,omitempty"`
 	CoverSHA256   string
 	Prefixes      []netip.Prefix
 	SchemaVersion int
 }
 
 type breakerBaselineWire struct {
+	CycleID       string         `json:"cycle_id,omitempty"`
 	Country       string         `json:"country"`
 	Target        string         `json:"target"`
 	Instance      string         `json:"instance"`
@@ -258,6 +261,13 @@ type breakerBaselineWire struct {
 // NewBreakerBaseline builds a baseline from a committed cover. It aggregates prefixes,
 // truncates recordedAt to whole UTC seconds, and rejects an empty cover.
 func NewBreakerBaseline(key BreakerKey, prefixes []netip.Prefix, recordedAt time.Time) (*BreakerBaseline, error) {
+	return NewBreakerBaselineWithCycle(key, prefixes, recordedAt, "")
+}
+
+// NewBreakerBaselineWithCycle binds a committed cover to its publication cycle.
+func NewBreakerBaselineWithCycle(
+	key BreakerKey, prefixes []netip.Prefix, recordedAt time.Time, cycle string,
+) (*BreakerBaseline, error) {
 	if err := key.Validate(); err != nil {
 		return nil, err
 	}
@@ -269,6 +279,7 @@ func NewBreakerBaseline(key BreakerKey, prefixes []netip.Prefix, recordedAt time
 		return nil, ErrEmptyCover
 	}
 	b := &BreakerBaseline{
+		CycleID:       cycle,
 		RecordedAt:    recordedAt.UTC().Truncate(time.Second),
 		AddrCount:     addressCount(minimal),
 		Key:           key,
@@ -288,6 +299,9 @@ func NewBreakerBaseline(key BreakerKey, prefixes []netip.Prefix, recordedAt time
 
 // Validate checks the schema, key, timestamp, minimal cover, address count, and digest.
 func (b *BreakerBaseline) Validate() error {
+	if b.CycleID != "" && !cyclePattern.MatchString(b.CycleID) {
+		return fmt.Errorf("%w: cycle_id", ErrBreakerCorruptBaseline)
+	}
 	if b.SchemaVersion != BreakerBaselineSchemaVersion {
 		return fmt.Errorf("%w: schema_version %d", ErrBreakerCorruptBaseline, b.SchemaVersion)
 	}
@@ -328,6 +342,7 @@ func (b *BreakerBaseline) encode() ([]byte, error) {
 
 func (b *BreakerBaseline) encodeBounded(maxBytes int) ([]byte, error) {
 	raw, err := json.Marshal(breakerBaselineWire{
+		CycleID:       b.CycleID,
 		Country:       b.Key.Country,
 		Target:        b.Key.Target,
 		Instance:      b.Key.Instance,
@@ -369,6 +384,7 @@ func ParseBaseline(raw []byte, expectedKey BreakerKey) (*BreakerBaseline, error)
 		return nil, fmt.Errorf("%w: recorded_at: %w", ErrBreakerCorruptBaseline, err)
 	}
 	b := &BreakerBaseline{
+		CycleID:    wire.CycleID,
 		RecordedAt: recordedAt.UTC(),
 		AddrCount:  addressCount(wire.Prefixes),
 		Key: BreakerKey{

@@ -1,7 +1,7 @@
 ---
 owner: "@dantte-lp"
 last_reviewed: "2026-12-28"
-status: "proposed"
+status: "accepted"
 date: "2026-12-28"
 doc_type: "adr"
 template: "../templates/adr.md"
@@ -11,7 +11,7 @@ template: "../templates/adr.md"
 
 This record is for maintainers and contributors who change `internal/gobgp`, `internal/manifest` or the `gobgp-feed` target. It records the decision to add a second feed schema with separate policy groups. After reading it, you can implement the schema and check each invariant.
 
-- **Status:** Proposed
+- **Status:** Accepted
 - **Date:** 2026-12-28
 
 The [Schema v2 specification](../specs/gobgp-feed-schema-v2.md) defines every field, flag and validation rule. This record gives the reasons.
@@ -35,8 +35,7 @@ stateDiagram-v2
 - Schema v1 has one `communities` list and one `next_hop` for all prefixes. See `Feed` in [gobgp.go](../../../internal/gobgp/gobgp.go).
 - A consumer of Schema v1 cannot tell an access prefix from a cloud or CDN prefix.
 - One `next_hop` address cannot serve both address families of a dual-stack feed.
-- [multisource.go](../../../internal/app/multisource.go) collects policy groups at lines 308-325 only if the circuit breaker is enabled.
-- [app.go](../../../internal/app/app.go) joins IPv4 and IPv6 covers at lines 618-632 and passes no policy to the renderer.
+- For Schema v2, GeoRoute retains policy groups regardless of the circuit breaker setting.
 - `cover.Diff` compares address sets. A prefix that moves from `201` to `202` gives a zero difference for the total country cover.
 - Existing consumers parse Schema v1 and verify its manifest. Their input must not change.
 
@@ -148,7 +147,7 @@ The two subtraction counts come from different stages:
 - `counts.blocked` is the number of prefixes in the minimal cover of `S ∩ block`. The merge stage must keep this cover before the final subtraction.
 - `counts.excluded` is the number of prefixes in the minimal cover of `(S ∩ exclude) \ block` during the final subtraction.
 - The second formula removes `block` first. Therefore, the two counts never include the same address.
-- [merge.go](../../../internal/provenance/merge.go) emits only the policies `201`, `202` and `203` at lines 243-252. Issue #24 must expose the `block` cover.
+- The merge returns a separate `block` cover for each family.
 
 | Invariant | Formula |
 |---|---|
@@ -176,7 +175,7 @@ Churn reporting and circuit breaker blocking are separate functions. For Schema 
 - A previous circuit-breaker snapshot is consistent for `policy_churn` only if the loaded per-policy baselines are pairwise disjoint (`B_i ∩ B_j = ∅` for `i ≠ j`) and match a single published cycle. If sequential writes were interrupted or an empty-group `--circuit-breaker-override` retained a prior non-empty baseline, GeoRoute omits `policy_churn` instead of reporting false migration.
 - An absent value means that no trusted single-cycle previous cover exists. GeoRoute must not report `0` in this case.
 - GeoRoute writes `policy_churn` as a decimal string to the structured log and to the offline comparison JSON. It is never a feed field.
-- `--diff-prev` and `--diff-next` currently read only CIDR lists. Issue #24 must add Schema v2 feed input.
+- `--diff-prev` and `--diff-next` accept two Schema v2 feeds or two CIDR lists.
 
 ### 5. Separate the signature domains
 
@@ -193,7 +192,7 @@ Schema v2 keeps the RFC 8785 JSON Canonicalization Scheme (JCS), HKDF-SHA-256, H
 - JSON integers stay in the safe range `[-2^53+1, 2^53-1]`.
 - The verifier keeps the double read of the manifest.
 
-The publisher keeps the publication sequence of `commitPair` in [artifacts.go](../../../internal/app/artifacts.go), lines 896-937. No single operation replaces both files:
+The publisher keeps the publication sequence of `commitPair` in [artifacts.go](../../../internal/app/artifacts.go). No single operation replaces both files:
 
 1. The publisher keeps hard-link snapshots of both previous files.
 2. An atomic `rename` replaces the feed.
@@ -271,7 +270,6 @@ sat
 - The first three queries negate an invariant. The result `unsat` means that no counterexample exists.
 - The fourth query asks for a policy migration that keeps the address published. The result `sat` means that a total cover comparison is not sufficient.
 - Z3 5.5.0 verified the model with the output `unsat`, `unsat`, `unsat`, `sat`.
-- This record stays `proposed` until issue #24 delivers the Go implementation and its known-answer tests.
 - The model covers the decision rule and not the Go code. The implementation needs its own boundary oracle and tests.
 
 ## Consequences
@@ -300,10 +298,10 @@ sat
 - [gobgp.go](../../../internal/gobgp/gobgp.go) defines the Schema v1 fields and the next-hop checks.
 - [classify.go](../../../internal/provenance/classify.go) defines `PolicyForProvider`.
 - [merge.go](../../../internal/provenance/merge.go) resolves `block` and verifies the policy covers.
-- [app.go](../../../internal/app/app.go) and [multisource.go](../../../internal/app/multisource.go) tie policy groups to the circuit breaker flag.
+- [multisource.go](../../../internal/app/multisource.go) retains policy groups for GoBGP whether `--circuit-breaker` is enabled or disabled.
 - [diff.go](../../../internal/cover/diff.go) compares address sets without policies.
 - [manifest.go](../../../internal/manifest/manifest.go) implements JCS, HKDF, HMAC and the double read.
 - [artifacts.go](../../../internal/app/artifacts.go) implements the pair publication, the rollback and the offline comparison.
-- [circuit_breaker.go](../../../internal/app/circuit_breaker.go) skips the baselines at line 118 if the circuit breaker is disabled.
+- [circuit_breaker.go](../../../internal/app/circuit_breaker.go) skips the baselines in `evaluateCovers` if the circuit breaker is disabled.
 - [Invariant model](#invariant-model) contains the solver input and the Z3 5.5.0 output.
 - [Circuit breaker contract](../circuit-breaker.md) defines the policy keys and the baselines.

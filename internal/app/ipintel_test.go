@@ -653,7 +653,7 @@ func TestIPIntelFormatErrorsDiscardPartialResults(t *testing.T) {
 		snap, splitErr := splitIPIntelRecords([]provenance.Observation{
 			{Prefix: valid.Prefix, Policy: provenance.Policy201},
 			tc.bad,
-		}, nil, map[provenance.Policy]bool{provenance.Policy201: true}, true)
+		}, nil, map[provenance.Policy]bool{provenance.Policy201: true}, &Flags{Target: TargetGoBGPFeed})
 		if !errors.Is(splitErr, tc.want) || snap.v4 != nil || snap.v6 != nil ||
 			snap.blocksV4 != nil || snap.blocksV6 != nil {
 			t.Fatalf("invalid observation returned %+v, %v", snap, splitErr)
@@ -676,7 +676,7 @@ func TestIPIntelIndependentPolicyCovers(t *testing.T) {
 		}
 	}
 	for _, blocks := range [][]netip.Prefix{nil, feedPrefixes(t, "192.0.2.0/27 2001:db8::/51")} {
-		snap, err := splitIPIntelRecords(records, blocks, nil, needsPolicyCovers(&f))
+		snap, err := splitIPIntelRecords(records, blocks, nil, &f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -753,7 +753,7 @@ func TestIPIntelFilterByAPIPolicy(t *testing.T) {
 	f := Flags{Target: TargetFile, Source: SourceIPIntel}
 	for _, enabled := range []bool{true, false} {
 		f.Breaker.Enabled = enabled
-		snap, err := splitIPIntelRecords(records, nil, filter, needsPolicyCovers(&f))
+		snap, err := splitIPIntelRecords(records, nil, filter, &f)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -786,7 +786,7 @@ func TestIPIntelBlockedPolicyCovers(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		snap, err := splitIPIntelRecords(records, blocks, filter, needsPolicyCovers(&f))
+		snap, err := splitIPIntelRecords(records, blocks, filter, &f)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -1,4 +1,4 @@
-// Package gobgp renders and self-verifies schema-1 JSON prefix feeds for GoBGP
+// Package gobgp renders and self-verifies versioned prefix feeds for GoBGP
 // controllers with protected-prefix subtraction and reproducible timestamps.
 package gobgp
 
@@ -46,13 +46,14 @@ var (
 
 // Config holds GoBGP JSON feed rendering parameters.
 type Config struct {
-	Country     string
-	TargetMode  string
-	Community   string
-	LocalPref   string
-	NextHop     string
-	Family      string
-	ExcludeFile string
+	CommunityASN, NextHopV4, NextHopV6, PolicyNextHops string
+	Country                                            string
+	TargetMode                                         string
+	Community                                          string
+	LocalPref                                          string
+	NextHop                                            string
+	Family                                             string
+	ExcludeFile                                        string
 }
 
 // Counts holds per-family prefix totals inside a schema-1 GoBGP JSON feed.

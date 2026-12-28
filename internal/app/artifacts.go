@@ -17,7 +17,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/ioplane/georoute/internal/cover"
-	"github.com/ioplane/georoute/internal/extras"
 	"github.com/ioplane/georoute/internal/frr"
 	"github.com/ioplane/georoute/internal/fsio"
 	"github.com/ioplane/georoute/internal/gobgp"
@@ -43,13 +42,14 @@ func (f *ArtifactFlags) RegisterArtifacts(fs *flag.FlagSet) {
 	fs.StringVar(&f.KeyFile, "manifest-key-file", "", "0600 hex key file")
 	fs.StringVar(&f.VerifyManifest, "verify-manifest", "", "manifest to verify")
 	fs.StringVar(&f.VerifyFeed, "verify-feed", "", "GoBGP feed or ocserv profile to authenticate")
-	fs.StringVar(&f.DiffPrev, "diff-prev", "", "previous CIDR list")
-	fs.StringVar(&f.DiffNext, "diff-next", "", "next CIDR list")
+	fs.StringVar(&f.DiffPrev, "diff-prev", "", "previous CIDR list or GoBGP v2 feed")
+	fs.StringVar(&f.DiffNext, "diff-next", "", "next CIDR list or GoBGP v2 feed")
 	fs.StringVar(&f.MaxDrop, "max-drop-ratio", "", "maximum removed address fraction (num/den)")
 }
 
 // HandleArtifacts processes positional argument rejection and offline --verify-* / --diff-* commands.
 func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, int) {
+	var countrySet bool
 	err := validateExplicitArtifactFlags(fs)
 	if err == nil && fs.NArg() > 0 {
 		err = fmt.Errorf("%w: unexpected positional arguments: %v", gobgp.ErrFeed, fs.Args())
@@ -64,6 +64,8 @@ func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, in
 			return
 		}
 		switch opt.Name {
+		case "country":
+			countrySet = true
 		case "gobgp-schema-version", "gobgp-format":
 			if f.Target == TargetOcserv {
 				err = fmt.Errorf("%w: --%s is incompatible with --target=ocserv", ErrInvalidStartup, opt.Name)
@@ -76,7 +78,7 @@ func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, in
 		}
 	})
 	if err == nil {
-		handled, runErr := f.ProcessArtifacts(ctx)
+		handled, runErr := f.processCLIArtifacts(ctx, countrySet)
 		if runErr == nil {
 			return handled, 0
 		}
@@ -91,8 +93,25 @@ func (f *Flags) HandleArtifacts(ctx context.Context, fs *flag.FlagSet) (bool, in
 	return true, 1
 }
 
+func (f *Flags) processCLIArtifacts(ctx context.Context, countrySet bool) (bool, error) {
+	if f.VerifyFeed == "" || f.GoBGPSchemaVersion != "2" {
+		return f.ProcessArtifacts(ctx)
+	}
+	// The publisher's default country is not an offline verification constraint.
+	config := *f
+	if !countrySet {
+		config.Country = ""
+	} else if config.Country == "" {
+		return true, fmt.Errorf("%w: empty --country", ErrInvalidStartup)
+	}
+	return config.ProcessArtifacts(ctx)
+}
+
 // ProcessArtifacts dispatches offline CIDR diffing, signed manifest verification, or manifest path validation.
 func (f *Flags) ProcessArtifacts(ctx context.Context) (bool, error) {
+	if err := f.validateSchemaFlags(); err != nil {
+		return true, err
+	}
 	diff := f.DiffPrev != "" || f.DiffNext != "" || f.MaxDrop != ""
 	verify := f.VerifyManifest != "" || f.VerifyFeed != ""
 	switch {
@@ -109,7 +128,7 @@ func (f *Flags) ProcessArtifacts(ctx context.Context) (bool, error) {
 
 func (f *Flags) executeDiffArtifacts(ctx context.Context, verify bool) error {
 	if verify || f.ManifestOut != "" || f.KeyFile != "" || f.DiffPrev == "" || f.DiffNext == "" {
-		return fmt.Errorf("%w: expected only a pair of CIDR files and optional limit", gobgp.ErrFeed)
+		return fmt.Errorf("%w: expected two snapshots and an optional limit", gobgp.ErrFeed)
 	}
 
 	return f.runDiff(ctx)
@@ -129,7 +148,7 @@ func (f *Flags) manifestDomain() (manifest.Domain, error) {
 		switch f.GoBGPFormat {
 		case "", "json":
 			return manifest.DomainGoBGPV2JSON, nil
-		case "ndjson":
+		case formatNDJSON:
 			return manifest.DomainGoBGPV2NDJSON, nil
 		}
 	case f.Target == TargetOcserv && f.GoBGPFormat == "" && f.GoBGPSchemaVersion == "":
@@ -159,7 +178,12 @@ func (f *Flags) VerifySignedFeed() error {
 		return err
 	}
 
-	return f.verifyArtifact(domain)
+	if config.GoBGPSchemaVersion == "2" && config.Country != "" {
+		if err = ValidateCountry(config.Country); err != nil {
+			return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
+		}
+	}
+	return f.verifyArtifact(domain, strings.ToUpper(config.Country))
 }
 
 func (f *Flags) validateManifestOutputFlags() (bool, error) {
@@ -702,7 +726,7 @@ func (f *ArtifactFlags) LoadKey() (*manifest.Key, error) {
 
 // VerifySignedFeed authenticates VerifyFeed against VerifyManifest using LoadKey.
 func (f *ArtifactFlags) VerifySignedFeed() error {
-	return f.verifyArtifact(manifest.DomainGoBGPV1)
+	return f.verifyArtifact(manifest.DomainGoBGPV1, "")
 }
 
 func maxArtifactBytes(domain manifest.Domain) int64 {
@@ -713,7 +737,7 @@ func maxArtifactBytes(domain manifest.Domain) int64 {
 	return ripe.MaxBodyBytes
 }
 
-func (f *ArtifactFlags) verifyArtifact(domain manifest.Domain) error {
+func (f *ArtifactFlags) verifyArtifact(domain manifest.Domain, country string) error {
 	k, err := f.LoadKey()
 	if err != nil {
 		return err
@@ -721,11 +745,31 @@ func (f *ArtifactFlags) verifyArtifact(domain manifest.Domain) error {
 	defer k.Zero()
 
 	readManifest := artifactReader(f.VerifyManifest, maxManifestFileBytes)
-	readFeed := artifactReader(f.VerifyFeed, maxArtifactBytes(domain))
-	if err := k.VerifyPairForDomain(domain, readManifest, readFeed); err != nil {
+	var feed []byte
+	readFeed := func() ([]byte, error) {
+		var readErr error
+		feed, readErr = artifactReader(f.VerifyFeed, maxArtifactBytes(domain))()
+		return feed, readErr
+	}
+	if err = k.VerifyPairForDomain(domain, readManifest, readFeed); err != nil {
 		return fmt.Errorf("verify signed feed: %w", err)
 	}
 
+	var parsed *gobgp.FeedV2
+	switch domain {
+	case manifest.DomainGoBGPV2JSON:
+		parsed, err = gobgp.ParseFeedV2JSON(feed)
+	case manifest.DomainGoBGPV2NDJSON:
+		parsed, err = gobgp.ParseFeedV2NDJSON(feed)
+	default:
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("verify feed content: %w", err)
+	}
+	if country != "" && parsed.Country != country {
+		return fmt.Errorf("%w: feed country %q, expected %q", gobgp.ErrFeed, parsed.Country, country)
+	}
 	return nil
 }
 
@@ -1050,17 +1094,23 @@ func (f *Flags) runDiff(ctx context.Context) error {
 			return fmt.Errorf("%w: invalid drop limit", gobgp.ErrFeed)
 		}
 	}
-	prev, err := extras.ReadCanonicalCIDRs(f.DiffPrev)
+	prev, err := readDiff(f.DiffPrev)
 	if err != nil {
 		return fmt.Errorf("read diff-prev: %w", err)
 	}
-	next, err := extras.ReadCanonicalCIDRs(f.DiffNext)
+	next, err := readDiff(f.DiffNext)
 	if err != nil {
 		return fmt.Errorf("read diff-next: %w", err)
 	}
-	d, err := cover.Diff(prev, next)
+	if (prev.groups == nil) != (next.groups == nil) {
+		return fmt.Errorf("%w: mixed diff inputs", gobgp.ErrFeed)
+	}
+	d, err := cover.Diff(prev.prefixes, next.prefixes)
 	if err != nil {
 		return fmt.Errorf("diff covers: %w", err)
+	}
+	if prev.groups != nil {
+		d.PolicyChurn = gobgp.PolicyChurn(prev.groups, next.groups)
 	}
 	data, err := d.CanonicalJSON()
 	if err != nil {

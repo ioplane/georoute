@@ -10,8 +10,6 @@ template: "../templates/reference.md"
 
 This reference is for developers who write or read GoBGP feeds and for operators who configure them. It defines every field, flag and validation rule of Schema v2 in JSON and NDJSON. Use it to implement a publisher or a consumer that accepts the same feeds.
 
-> **Availability:** This contract precedes its implementation. A `georoute` binary without `--gobgp-schema-version` rejects the Schema v2 commands in this document. Check `georoute --help` before you use them.
-
 [ADR-0004](../adr/0004-gobgp-feed-schema-v2-multi-policy.md) gives the reasons for this contract. The words `must`, `must not` and `can` are normative.
 
 ## Feed structure
@@ -149,8 +147,6 @@ The top-level object and the policy group override have different key rules:
 2. The final subtraction of `--gobgp-exclude-file` gives the minimal cover of `(S ∩ exclude) \ block`. This cover gives `counts.excluded`.
 
 The second formula removes `block` first. Therefore, the two counts never include the same address. They are informational because the feed does not contain `S`. A consumer cannot recalculate them.
-
-> **Implementation status:** [merge.go](../../../internal/provenance/merge.go) emits only the policies `201`, `202` and `203` at lines 243-252. Issue #24 must expose the `block` cover from the merge stage.
 
 ### Digests
 
@@ -326,8 +322,6 @@ Churn reporting and [circuit breaker](../circuit-breaker.md) blocking are separa
 
 The offline comparison uses `--diff-prev` and `--diff-next`.
 
-> **Implementation status:** `--diff-prev` and `--diff-next` currently read only CIDR lists. Issue #24 must add Schema v2 feed input.
-
 ## Consumer verification
 
 The consumer must take the expected schema version and format from its own configuration. It must not select them from the feed content.
@@ -370,6 +364,9 @@ The consumer verifies a pair in these steps:
 9. Compare `country` with the configured country.
 10. If `generated_at_utc` is older than the configured limit or older than the last applied feed, discard the feed.
 11. Apply all policy groups as one update.
+
+`georoute --verify-manifest --verify-feed` performs steps 1–8. It performs step 9 only if you explicitly set `--country` or `GEOROUTE_COUNTRY`.
+The consuming BGP agent checks the age and monotonicity of `generated_at_utc` (step 10) and applies the routes (step 11).
 
 If a check fails, the consumer must keep its current routes and retry in the next poll cycle. This rule covers a mismatched pair from an incomplete [pair publication](#pair-publication):
 
@@ -522,7 +519,7 @@ This stream contains the same data. Each line is one record in JCS key order.
 
 5. Compare the union of the Schema v2 groups with the Schema v1 prefixes from the same input data. Compare address sets, because the CIDR partition can differ.
 
-   Expected result: both address sets are equal if both publishers use the same policy filter and exclusions.
+   Expected result: both address sets match for identical inputs, policy filters and exclusions. They can differ when single-source IPIntel uses `--gobgp-policy-filter` and prefixes from extras or `bgp.tools` overlap an excluded IPIntel policy. Schema v1 keeps the legacy direct filter. Schema v2 prevents reassignment of those filtered addresses to policy `201`.
 
 6. Configure the consumer for version `2`, the selected format and the new paths.
 7. Check the routes and communities of each policy group in GoBGP.

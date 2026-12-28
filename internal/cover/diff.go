@@ -11,6 +11,7 @@ import (
 
 // Changes describes exact address-set membership changes independent of CIDR partitioning.
 type Changes struct {
+	PolicyChurn      *big.Int
 	UnchangedCount   *big.Int
 	PrevAddrCount    *big.Int
 	NextAddrCount    *big.Int
@@ -84,7 +85,7 @@ func finishChanges(d Changes) (Changes, error) {
 
 // CanonicalJSON renders Changes as RFC 8785 JCS canonical JSON.
 func (d Changes) CanonicalJSON() ([]byte, error) {
-	raw, err := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"added":              d.Added,
 		"removed":            d.Removed,
 		"unchanged_count":    d.UnchangedCount.String(),
@@ -93,7 +94,11 @@ func (d Changes) CanonicalJSON() ([]byte, error) {
 		"added_addr_count":   d.AddedAddrCount.String(),
 		"removed_addr_count": d.RemovedAddrCount.String(),
 		"drop_ratio":         d.DropRatio.String(),
-	})
+	}
+	if d.PolicyChurn != nil {
+		fields["policy_churn"] = d.PolicyChurn.String()
+	}
+	raw, err := json.Marshal(fields)
 	if err != nil {
 		return nil, fmt.Errorf("encode changes: %w", err)
 	}

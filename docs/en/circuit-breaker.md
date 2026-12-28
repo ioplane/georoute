@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "architecture"
 template: "templates/architecture.md"
@@ -170,6 +170,7 @@ A baseline file is one RFC 8785 (JCS) JSON object without a trailing newline:
 | `schema_version` | Integer `1` |
 | `country`, `target`, `instance`, `family`, `policy` | The five key components |
 | `recorded_at` | Commit time in RFC 3339 format, UTC, whole seconds |
+| `cycle_id` | Random identifier shared by all writes in one cycle. Legacy files omit it |
 | `prefixes` | Non-empty sorted minimal CIDR cover of one family |
 | `addr_count` | Number of covered addresses as a decimal string |
 | `cover_sha256` | SHA-256 digest of the prefixes, one per line, joined with LF and without a trailing LF |
@@ -177,6 +178,10 @@ A baseline file is one RFC 8785 (JCS) JSON object without a trailing newline:
 The parser recomputes the count and the digest, checks the minimal cover, and compares the key with the expected key. It accepts only the exact canonical bytes and at most 32 MiB. Unknown fields, duplicate names, and extra whitespace are rejected.
 
 `cover_sha256` detects accidental damage. It is not a signature: a user with write access to the directory can create a valid baseline. Keep the directory at mode `0700` and the files at mode `0600`, owned by the service user.
+
+### GoBGP Schema v2
+
+Each publication gets a fresh `cycle_id` even when `recorded_at` matches. For [Schema v2](specs/gobgp-feed-schema-v2.md), the log field `policy_churn` counts addresses that changed policy as a decimal string. GeoRoute requires complete, disjoint covers from one cycle. If the check fails, on cold start or with the breaker disabled, the log gives the reason for omitting the field. Publishing an empty group with `--circuit-breaker-override` can leave an earlier baseline in place. Per-policy thresholds operate independently of this count.
 
 ## Persistence protocol
 

@@ -211,10 +211,10 @@ func (keys fileKeys) evaluate(ctx context.Context, c *multiCycle, batch *baselin
 	if err := batch.refreshSeed(&c.flags); err != nil {
 		return err
 	}
-	now := time.Now()
+	batch.startCycle()
 	for _, pol := range filePolicies() {
 		k := keys[pol]
-		d, err := k.evaluate(ctx, now)
+		d, err := k.evaluate(ctx, batch.recordedAt, batch.cycle)
 		if err == nil && d.ColdStart && d.Changes.NextAddrCount.Sign() == 0 {
 			continue
 		}
@@ -237,11 +237,11 @@ func (keys fileKeys) evaluate(ctx context.Context, c *multiCycle, batch *baselin
 	return errors.Join(blocked, batch.dir.Check())
 }
 
-func (k *fileKey) evaluate(ctx context.Context, now time.Time) (cover.BreakerDecision, error) {
+func (k *fileKey) evaluate(ctx context.Context, now time.Time, cycle string) (cover.BreakerDecision, error) {
 	if k.readErr != nil {
 		return cover.BreakerDecision{Key: k.key, TripReason: cover.BreakerReasonForError(k.readErr)}, k.readErr
 	}
-	d, err := k.guard.Evaluate(ctx, now)
+	d, err := k.guard.Evaluate(ctx, now, cycle)
 	if err != nil {
 		return d, fmt.Errorf("evaluate file baseline: %w", err)
 	}
@@ -249,8 +249,8 @@ func (k *fileKey) evaluate(ctx context.Context, now time.Time) (cover.BreakerDec
 	return d, nil
 }
 
-func (k *fileKey) write(ctx context.Context, file io.Writer, now time.Time) error {
-	head, tail, err := k.guard.Frame(now)
+func (k *fileKey) write(ctx context.Context, file io.Writer, now time.Time, cycle string) error {
+	head, tail, err := k.guard.FrameWithCycle(now, cycle)
 	if err != nil {
 		return fmt.Errorf("encode baseline metadata: %w", err)
 	}

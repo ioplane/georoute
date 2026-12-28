@@ -825,3 +825,31 @@ func countHosts(include, exclude []netip.Prefix, ipv6 bool) int64 {
 
 	return count
 }
+
+func TestBreakerCycleID(t *testing.T) {
+	t.Parallel()
+	key := breakerTestKey(FamilyIPv4, BreakerPolicy201)
+	ps := breakerTestPrefixes("192.0.2.0/24")
+	for _, cycle := range []string{"", "aB09_-"} {
+		b, err := NewBreakerBaselineWithCycle(key, ps, breakerTestNow(), cycle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := b.MarshalCanonical()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(raw), "cycle_id") != (cycle != "") {
+			t.Fatal(string(raw))
+		}
+		decoded, err := ParseBaseline(raw, key)
+		if err != nil || decoded.CycleID != cycle {
+			t.Fatalf("cycle %q: %v", cycle, err)
+		}
+	}
+	for _, bad := range []string{"a/b", " ", strings.Repeat("a", 65)} {
+		if _, err := NewBreakerBaselineWithCycle(key, ps, breakerTestNow(), bad); !errors.Is(err, ErrBreakerCorruptBaseline) {
+			t.Fatalf("cycle %q: %v", bad, err)
+		}
+	}
+}

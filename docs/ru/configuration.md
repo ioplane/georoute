@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "reference"
 template: "templates/reference.md"
@@ -250,7 +250,7 @@ GeoRoute заменяет `localhost` на `127.0.0.1` без DNS.
 | `--gobgp-exclude-file` | `""` | `gobgp-feed` | Обязательный список защищённых CIDR для вычитания. |
 | `--manifest-out` | `""` | `gobgp-feed` | Путь записи подписанного манифеста RFC 8785 + HKDF-SHA-256. |
 | `--manifest-key-file` | `""` | подпись / проверка | Файл `0600` с 64 hex-символами ключа (приоритетнее `GEOROUTE_MANIFEST_KEY_HEX`). |
-| `--verify-manifest` / `--verify-feed` | `""` | офлайн-проверка | Проверить подлинность JSON-фида по манифесту и завершиться. |
+| `--verify-manifest` / `--verify-feed` | `""` | офлайн-проверка | Проверить подлинность фида по манифесту и завершиться. |
 | `--diff-prev` / `--diff-next` / `--max-drop-ratio` | `""` | офлайн-сравнение | Вывести канонический JSON разности CIDR и проверить порог потерь `num/den`. |
 | `--iosxe-prefix-list` / `--iosxe-route-map` | производные | `iosxe` | Имена объектов `ip prefix-list` и `route-map` IOS XE. |
 | `--iosxe-replace-prefix-list` | `false` | `iosxe` | Добавлять `no ip prefix-list <name>` перед списком префиксов. |
@@ -262,6 +262,21 @@ GeoRoute заменяет `localhost` на `127.0.0.1` без DNS.
 | `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` (`apply`) | Адрес, порт и пользователь SSH маршрутизатора IOS XE. |
 | `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Обязательный ключ `0600` и файл `known_hosts` для проверки ключа узла. |
 | `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | Таймаут SSH-сессии и сохранение `write memory` после пост-проверки. |
+
+### GoBGP Schema v2
+
+Для публикации задайте `--target=gobgp-feed`, `--mode=render`, `--gobgp-local-pref` и `--gobgp-exclude-file`. Вместо `--gobgp-community` и `--gobgp-next-hop` используйте параметры [Schema v2](specs/gobgp-feed-schema-v2.md).
+
+| Флаг | Переменная | Правило |
+|---|---|---|
+| `--gobgp-schema-version` | `GEOROUTE_GOBGP_SCHEMA_VERSION` | По умолчанию `1`, Schema v2 = `2` |
+| `--gobgp-format` | `GEOROUTE_GOBGP_FORMAT` | По умолчанию `json`, `ndjson` только для v2 |
+| `--gobgp-community-asn` | `GEOROUTE_GOBGP_COMMUNITY_ASN` | Обязательный ASN `1..65534` |
+| `--gobgp-next-hop-v4` | `GEOROUTE_GOBGP_NEXT_HOP_V4` | Обязателен для `ipv4` и `all` |
+| `--gobgp-next-hop-v6` | `GEOROUTE_GOBGP_NEXT_HOP_V6` | Обязателен для `ipv6` и `all` |
+| `--gobgp-policy-next-hops` | `GEOROUTE_GOBGP_POLICY_NEXT_HOPS` | По одному адресу на политику и публикуемое семейство, например `202=192.0.2.1,203=2001:db8::1` |
+
+RIPE назначает политику `201`. Фильтр `--gobgp-policy-filter` сохраняет выбранные пустые группы. При использовании Schema v2 с одним источником и дополнительными префиксами (extras) фильтр `--gobgp-policy-filter` должен включать политику `201`. Для сравнения двух фидов используйте [офлайн-сравнение](manifest-and-diff.md).
 
 ### Публикация подписанного фида GoBGP
 

@@ -49,7 +49,7 @@ func checkFileBreaker(t *testing.T, key BreakerKey, old, next []netip.Prefix) {
 			t.Fatal(err)
 		}
 	}
-	d, evalErr := s.Evaluate(t.Context(), breakerTestNow())
+	d, evalErr := s.Evaluate(t.Context(), breakerTestNow(), "")
 	if evalErr != nil || d.Allowed != want.Allowed || d.TripReason != want.TripReason ||
 		d.Changes.DropRatio.Cmp(want.Changes.DropRatio) != 0 || d.ChurnRatio.Cmp(want.ChurnRatio) != 0 {
 		t.Fatalf("stream %+v, batch %+v, error %v", d, want, evalErr)
@@ -65,6 +65,30 @@ func checkFileBreaker(t *testing.T, key BreakerKey, old, next []netip.Prefix) {
 	got, parseErr := ParseBaseline(data, key)
 	if parseErr != nil || RenderLines(got.Prefixes) != RenderLines(next) {
 		t.Fatalf("invalid streamed baseline %s: %v", data, parseErr)
+	}
+}
+
+func TestFileBreakerCycleSizeBeforePublish(t *testing.T) {
+	t.Parallel()
+	key := breakerTestKey(FamilyIPv4, BreakerPolicyAggregate)
+	key.Target = BreakerTargetFile
+	s := NewFileBreaker(breakerTestLimits(key), nil)
+	if err := s.Add(netip.MustParsePrefix("192.0.2.0/24"), io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	now := breakerTestNow()
+	head, tail, err := s.Frame(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a staged body that exactly fits the legacy frame.
+	s.next.size = MaxBreakerBaselineBytes - len(head) - len(tail)
+	if _, _, err = s.Frame(now); err != nil {
+		t.Fatal(err)
+	}
+	d, err := s.Evaluate(t.Context(), now, "cycle-1")
+	if !errors.Is(err, ErrBreakerCorruptBaseline) || d.Allowed || d.TripReason != ReasonCorruptBaseline {
+		t.Fatalf("oversized baseline: %+v, %v", d, err)
 	}
 }
 
@@ -88,7 +112,7 @@ func TestFileBreakerRejectsDamagedBaseline(t *testing.T) {
 		if err = s.Add(netip.MustParsePrefix("192.0.2.0/24"), io.Discard); err != nil {
 			t.Fatal(err)
 		}
-		d, evalErr := s.Evaluate(t.Context(), breakerTestNow())
+		d, evalErr := s.Evaluate(t.Context(), breakerTestNow(), "")
 		if !errors.Is(evalErr, ErrBreakerCorruptBaseline) || d.Allowed || d.TripReason != ReasonCorruptBaseline {
 			t.Fatalf("accepted %q: %+v, %v", bad, d, evalErr)
 		}

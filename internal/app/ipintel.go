@@ -61,14 +61,14 @@ func fetchIPIntel(ctx context.Context, f Flags) (sourceSnapshot, error) {
 		return sourceSnapshot{}, err
 	}
 
-	return splitIPIntelRecords(snap.Observations, blocks, filter, needsPolicyCovers(&f))
+	return splitIPIntelRecords(snap.Observations, blocks, filter, &f)
 }
 
 func splitIPIntelRecords(
 	records []provenance.Observation,
 	blocks []netip.Prefix,
 	policyFilter map[provenance.Policy]bool,
-	keepPolicies bool,
+	f *Flags,
 ) (sourceSnapshot, error) {
 	policies := make(policyCovers)
 	for _, rec := range records {
@@ -91,23 +91,49 @@ func splitIPIntelRecords(
 	}
 	var snap sourceSnapshot
 	snap.blocksV4, snap.blocksV6 = appendCandidates(nil, nil, blocks)
-	cuts := snap.ipIntelCuts(policies)
-	for _, policy := range routablePolicies() {
-		if len(policyFilter) > 0 && !policyFilter[policy] {
-			delete(policies, policy)
-			continue
-		}
-		// SubtractAndVerifyFamily must see the selected aggregate before blocks can hide a /0.
-		snap.v4, snap.v6 = appendCandidates(snap.v4, snap.v6, policies[policy])
-		if keepPolicies && len(policies[policy]) > 0 {
-			policies[policy] = cover.Difference(cover.Aggregate(policies[policy]), cuts)
-		}
-	}
-	if keepPolicies {
-		snap.policies = policies
+	if err := snap.selectIPIntelPolicies(f, policies, policyFilter); err != nil {
+		return sourceSnapshot{}, err
 	}
 
 	return snap, nil
+}
+
+func (s *sourceSnapshot) selectIPIntelPolicies(
+	f *Flags,
+	policies policyCovers,
+	filter map[provenance.Policy]bool,
+) error {
+	cuts := s.ipIntelCuts(policies)
+	verify := f.Target == TargetGoBGPFeed && f.GoBGPSchemaVersion == "2"
+	if needsPolicyCovers(f) {
+		s.policies = make(policyCovers)
+	}
+	var seen []netip.Prefix
+	for _, policy := range routablePolicies() {
+		raw := policies[policy]
+		selected := len(filter) == 0 || filter[policy]
+		if selected {
+			// SubtractAndVerifyFamily must see the selected aggregate before blocks can hide a /0.
+			s.v4, s.v6 = appendCandidates(s.v4, s.v6, raw)
+		}
+		if s.policies == nil || len(raw) == 0 || (!selected && !verify) {
+			continue
+		}
+		ps := cover.Difference(cover.Aggregate(raw), cuts)
+		if verify && len(ps) > 0 {
+			if err := cover.VerifyMinimalCover(ps, seen); err != nil {
+				return fmt.Errorf("ipintel policy %s: %w", policy, err)
+			}
+			seen = append(seen, ps...)
+		}
+		if selected {
+			s.policies[policy] = ps
+		} else {
+			s.filtered = append(s.filtered, ps...)
+		}
+	}
+
+	return nil
 }
 
 func (s *sourceSnapshot) ipIntelCuts(policies policyCovers) []netip.Prefix {
@@ -156,11 +182,13 @@ func buildIPIntelAggregates(
 		return nil, nil, fmt.Errorf("validate extras v6: %w", err)
 	}
 
-	v4Agg, err := cover.SubtractAndVerifyFamily(append(slices.Clone(snap.v4), extrasV4...), snap.blocksV4)
+	// Filtered policies also exclude extras, but do not count as blocked addresses.
+	cutsV4, cutsV6 := appendCandidates(snap.blocksV4, snap.blocksV6, snap.filtered)
+	v4Agg, err := cover.SubtractAndVerifyFamily(append(slices.Clone(snap.v4), extrasV4...), cutsV4)
 	if err != nil {
 		return nil, nil, fmt.Errorf("subtract v4: %w", err)
 	}
-	v6Agg, err := cover.SubtractAndVerifyFamily(append(slices.Clone(snap.v6), extrasV6...), snap.blocksV6)
+	v6Agg, err := cover.SubtractAndVerifyFamily(append(slices.Clone(snap.v6), extrasV6...), cutsV6)
 	if err != nil {
 		return nil, nil, fmt.Errorf("subtract v6: %w", err)
 	}

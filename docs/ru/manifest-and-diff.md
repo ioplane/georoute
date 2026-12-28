@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "reference"
 template: "templates/reference.md"
@@ -20,8 +20,10 @@ SVG показывает средства целостности в зоне 2: 
 
 ```mermaid
 flowchart TD
-    Feed["Фид GoBGP в JSON"] --> JCS["Байты RFC 8785 JCS"]
+    Feed{"Формат фида GoBGP"} -->|"v1 / v2-json"| JCS["Один JSON-документ в форме RFC 8785 JCS"]
+    Feed -->|"v2-ndjson"| Stream["Канонический поток NDJSON со всеми LF, включая последний LF"]
     JCS --> Digest["Хеш SHA-256"]
+    Stream --> Digest
     Key["Главный ключ 32 байта (файл 0600)"] --> HKDF["HKDF-SHA-256"]
     Salt["Случайная соль 16 байт"] --> HKDF
     HKDF --> MAC["HMAC-SHA-256 от хеша"]
@@ -29,13 +31,13 @@ flowchart TD
     MAC --> Manifest["Манифест: sha256, salt, hmacSha256"]
     Manifest --> Verify{"--verify-manifest проходит?"}
     Verify -->|"Нет"| Stop["Код 1: остановить импорт"]
-    Verify -->|"Да"| Diff["Сравнить файлы CIDR: --diff-prev и --diff-next"]
+    Verify -->|"Да"| Diff["Сравнить снимки: --diff-prev и --diff-next"]
     Diff --> Drop{"drop_ratio выше --max-drop-ratio?"}
     Drop -->|"Да"| Stop
     Drop -->|"Нет"| Import["Импортировать фид"]
 ```
 
-`--verify-manifest` и `--diff-prev` — отдельные команды. `--diff-prev` и `--diff-next` читают списки CIDR, а не фиды JSON.
+Сначала проверьте подпись каждого фида. Команда сравнения не проверяет манифесты.
 
 ## Флаги
 
@@ -45,7 +47,7 @@ flowchart TD
 | `--manifest-key-file` | Обычный файл `0600` | 64 шестнадцатеричных символа и необязательный LF | Задаёт главный ключ |
 | `--verify-manifest` | Обычный файл | 4 КиБ | Выбирает манифест для проверки |
 | `--verify-feed` | Обычный файл | 32 МиБ | Выбирает фид для проверки подлинности |
-| `--diff-prev`, `--diff-next` | Обычные файлы CIDR | 1 МиБ каждый | Выбирают предыдущий и следующий снимки |
+| `--diff-prev`, `--diff-next` | CIDR или Schema v2 | 1 МиБ на список, 32 МиБ на фид | Выбирают предыдущий и следующий снимки |
 | `--max-drop-ratio` | Дробь `num/den` | Не больше `1/1` | Задаёт наибольшую допустимую долю удалённых адресов |
 
 ## Подпись фида GoBGP
@@ -153,11 +155,11 @@ flowchart TD
 
 | Поле | Содержимое |
 |---|---|
-| `sha256` | Хеш SHA-256 фида в форме JSON Canonicalization Scheme (JCS) по [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) |
+| `sha256` | Хеш SHA-256 фида в форме JSON Canonicalization Scheme (JCS) по [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) (JSON) или всего потока с LF (NDJSON) |
 | `salt` | 16 байт криптостойкого генератора в виде 32 шестнадцатеричных символов нижнего регистра |
 | `hmacSha256` | HMAC-SHA-256 от 32 байт хеша на ключе, уникальном для этого манифеста |
 
-GeoRoute выводит ключ манифеста через [HKDF-SHA-256](https://www.rfc-editor.org/rfc/rfc5869) с `info = "georoute-gobgp-manifest-v1"`.
+Для Schema v1 GeoRoute выводит ключ манифеста через [HKDF-SHA-256](https://www.rfc-editor.org/rfc/rfc5869) с `info = "georoute-gobgp-manifest-v1"`.
 
 GeoRoute отклоняет дробные числа, экспоненциальную запись, повторяющиеся ключи, некорректный UTF-8 и целые вне `[-(2^53 - 1), 2^53 - 1]`.
 
@@ -171,6 +173,16 @@ sudo georoute \
 ```
 
 Проверка принимает обычные файлы до 32 МиБ для `--verify-feed` и до 4 КиБ для `--verify-manifest`. Команда возвращает код `0`, только если манифест и фид прошли сверку MAC за постоянное время. Любой другой результат даёт код `1`.
+
+## GoBGP Schema v2
+
+При проверке задайте `--gobgp-schema-version=2` и формат издателя. JSON использует домен `georoute-gobgp-manifest-v2-json`, NDJSON использует `georoute-gobgp-manifest-v2-ndjson`. После сверки MAC GeoRoute проверяет структуру, покрытия, счётчики и дайджесты по [спецификации](specs/gobgp-feed-schema-v2.md).
+
+```bash
+georoute --diff-prev=previous.json --diff-next=current.ndjson
+```
+
+Сравните два фида v2 в любом сочетании форматов. Поле `policy_churn` содержит число адресов, сменивших политику, в виде десятичной строки. Перенос `192.0.2.0/24` из `201` в `202` даёт `"256"` при неизменном покрытии. Два списка CIDR дают результат без этого поля. Сочетание списка и фида вызывает ошибку.
 
 ## Сравнение снимков CIDR и предел потерь
 
