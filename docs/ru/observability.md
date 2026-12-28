@@ -12,7 +12,7 @@ template: "templates/reference.md"
 
 ## Поток сигналов
 
-HTTP доступен только в режиме демона. Для него нужны `--http-addr` и положительный `--refresh-interval`. Журнал записывается в stderr во всех режимах.
+Входящий сервер HTTP доступен только в режиме демона. Для него нужны `--http-addr` и положительный `--refresh-interval`. Журнал записывается в stderr во всех режимах.
 
 ```mermaid
 sequenceDiagram
@@ -21,7 +21,10 @@ sequenceDiagram
     participant H as Сервер HTTP
     participant P as Prometheus или проба
     participant L as slog в stderr
+    participant O as OTLP
     C->>L: Записать события с run_id, trace_id, span_id, country
+    C-->>O: Спаны и метрики
+    L-->>O: Записи после удаления секретов
     alt Цикл успешен
         C->>M: Атомарно заменить отметку времени
         C->>H: Установить состояние успешного цикла
@@ -40,6 +43,74 @@ sequenceDiagram
     P->>H: GET /metrics
     H-->>P: Текст Prometheus или OpenMetrics с exemplars
 ```
+
+## Экспорт OpenTelemetry
+
+Без `--otlp-endpoint` процесс не создаёт провайдеры, очереди и соединения OTLP.
+В разовом режиме и в демоне OTLP/gRPC и OTLP/HTTP передают трассировки, метрики и журналы в формате Protobuf с gzip.
+Для gRPC задайте только схему и узел с необязательным портом. Для HTTP процесс добавляет к пути `/v1/traces`, `/v1/metrics` и `/v1/logs`. Перенаправления отключены.
+
+Спан `georoute.cycle` связывает `georoute.fetch` и `georoute.target`.
+Журналы содержат `run_id` и идентификаторы W3C `trace_id` и `span_id`. OTLP передаёт те же идентификаторы в полях протокола.
+Exemplar OpenMetrics содержит `trace_id` и `span_id`. Экспорт метрик сохраняет имена и метки Prometheus.
+Ресурс содержит `service.name` и версию сборки `service.version`, если она известна.
+
+Используйте TLS 1.3. Чтобы ограничить доверие, укажите пакет CA в PEM. Для mTLS задайте сертификат и ключ вместе.
+Ключ и файл заголовков должны принадлежать пользователю процесса и иметь режим 0600. Символические ссылки запрещены.
+Запишите по одной паре `key=value` на строку. Пустые строки и комментарии с `#` пропускаются.
+Обработчик удаляет токены авторизации, закрытые ключи PEM и значения секретных атрибутов до экспорта.
+При `http://` нужен `--otlp-insecure`. Заголовки тогда идут открытым текстом. См. [параметры](configuration.md).
+
+```bash
+georoute --country=DE --dry-run --otlp-endpoint=https://192.0.2.10:4317 --otlp-ca-file=/etc/georoute/ca.pem --otlp-headers-file=/etc/georoute/headers
+georoute --country=DE --dry-run --otlp-protocol=http --otlp-endpoint=https://192.0.2.10:4318/ingest --otlp-ca-file=/etc/georoute/ca.pem
+```
+
+Очереди спанов и журнала вмещают по 256 записей по умолчанию. При переполнении процесс теряет записи без ожидания.
+Пакет содержит до 64 записей. Интервал отправки не превышает 2 с. Период сбора метрик по умолчанию составляет 30 с.
+Ошибка конфигурации даёт код 2. Недоступность коллектора не меняет результат маршрутизации.
+При завершении процесс ждёт не более 5 с или заданного тайм-аута экспорта, если он меньше, и предупреждает о сбое.
+
+## Проверка ресурсов (cgroup v2)
+
+Linux arm64, отдельный контейнер Docker на строку, `--memory=256m --cpus=0.5`.
+Для каждого запуска используйте файл с одной строкой `192.0.2.0/24,DE,,,`, `--country=DE --sources=geofeed --geofeed-sources=/tmp/feed.csv --target=file --mode=render --target-output=/tmp/routes --refresh-interval=200ms --http-addr=localhost:9090`.
+Для повторной проверки добавьте ко всем запускам `--lock-file=/tmp/lock --last-success-file=/tmp/success --sources-cache-dir=/tmp/cache`.
+Запустите коллектор в отдельном контейнере. Для GeoRoute задайте `--network=container:<collector>`, чтобы оба процесса использовали общий loopback. Оставьте порт 4399 закрытым.
+
+| Режим | Дополнительные параметры CLI |
+|---|---|
+| Выключен | Без параметров OTLP |
+| gRPC доступен | `--otlp-protocol=grpc --otlp-endpoint=http://localhost:4317 --otlp-insecure --otlp-timeout=500ms --otlp-metric-interval=1s` |
+| HTTP доступен | `--otlp-protocol=http --otlp-endpoint=http://localhost:4318 --otlp-insecure --otlp-timeout=500ms --otlp-metric-interval=1s` |
+| gRPC отказ | `--otlp-protocol=grpc --otlp-endpoint=http://localhost:4399 --otlp-insecure --otlp-timeout=500ms --otlp-metric-interval=1s` |
+| HTTP отказ | `--otlp-protocol=http --otlp-endpoint=http://localhost:4399 --otlp-insecure --otlp-timeout=500ms --otlp-metric-interval=1s` |
+
+Перед каждым запуском обнулите счётчики тестового коллектора. Для двух доступных адресов декодируйте сообщения Protobuf после распаковки gzip. Для HTTP проверяйте `/v1/traces`, `/v1/metrics` и `/v1/logs` отдельно. Для gRPC проверяйте вызовы `Export` сервисов `TraceService`, `MetricsService` и `LogsService`. После остановки GeoRoute каждый запуск должен дать хотя бы один спан, одну метрику и одну запись журнала.
+
+| Режим | memory.peak, байт | VmHWM, КиБ | usage_usec | Время, мкс | CPU | Медиана, мс | p95, мс | Циклы |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Выключен  | 40235008 | 27840 | 565961 | 3829344 | 14.780% | 5.735544 | 7.886490 | 20/20 |
+| gRPC доступен | 24113152 | 31600 | 689305 | 3819979 | 18.045% | 6.326275 | 8.123407 | 20/20 |
+| HTTP доступен | 26529792 | 34368 | 604436 | 3832297 | 15.772% | 6.331754 | 7.809448 | 20/20 |
+| gRPC отказ | 21577728 | 31080 | 574952 | 3830368 | 15.010% | 6.518755 | 7.280154 | 20/20 |
+| HTTP отказ | 25694208 | 32864 | 621858 | 3838886 | 16.199% | 6.142775 | 9.264662 | 20/20 |
+
+Опрашивайте `/metrics` каждые 15 мс. При каждом приросте счётчика на единицу проверьте маршрут и запишите разность значений `georoute_run_duration_seconds_sum`.
+Медиана усредняет 10-е и 11-е значения упорядоченной выборки, p95 берёт 19-е.
+Считайте `VmHWM` из `/proc/<pid>/status` перед SIGTERM. Все пять процессов завершились с кодом 0. Тесты с goleak проверяют утечки отдельно.
+Счётчики `/sys/fs/cgroup/memory.peak` и `cpu.stat` включают измеритель. Коллектор работает в отдельном контейнере.
+CPU равен приросту `usage_usec`, делённому на время от запуска до выхода. Среднее ниже `CPUQuota=50%`.
+Пик памяти ниже `MemoryHigh=128M` и `MemoryMax=256M`. Порог 128M служит ориентиром. Замер не охватывает полные таблицы маршрутов и применение FRR.
+
+Размеры файлов Linux в байтах до и после изменения относительно `088c56bfbc2fb923508d12b4f98fb6cae747f0f5`, `CGO_ENABLED=0`, `go build -trimpath -buildvcs=false -ldflags="-s -w -buildid="`.
+
+| Файл | До | После | Разница |
+|---|---:|---:|---:|
+| georoute amd64 | 18686076 | 23277692 | +4591616 |
+| georoute arm64 | 17301628 | 21561468 | +4259840 |
+| grctl amd64 | 15474812 | 15474812 | 0 |
+| grctl arm64 | 14418044 | 14418044 | 0 |
 
 ## Адреса HTTP
 
@@ -81,7 +152,7 @@ sequenceDiagram
 Заголовок `Accept` задаёт формат ответа `/metrics`. Обычные клиенты получают `text/plain; version=0.0.4` без exemplars.
 Клиенты OpenMetrics получают `application/openmetrics-text; version=1.0.0; charset=utf-8`. Ответ завершается строкой `# EOF`.
 
-GeoRoute добавляет exemplar с `trace_id` к счётчикам и бакетам гистограмм длительности циклов, загрузок, обновлений nft и перезагрузок FRR.
+GeoRoute добавляет exemplar с `trace_id` и `span_id` к счётчикам и бакетам гистограмм длительности циклов, загрузок, обновлений nft и перезагрузок FRR.
 Exemplar связывает измерение с журналом цикла без дополнительной метки временного ряда.
 Если идентификатор трассировки отсутствует или некорректен, GeoRoute записывает измерение без exemplar.
 
@@ -162,7 +233,7 @@ georoute_prefixes{country="ru",family="v4",source="merged"} 8626
 georoute_runs_total{country="ru",result="success"} 1
 ```
 
-Запросите OpenMetrics 1.0. Найдите запись журнала по `trace_id` из exemplar.
+Запросите OpenMetrics 1.0. Найдите запись журнала и спан OTLP по `trace_id` и `span_id` из exemplar.
 
 ```bash
 curl -H 'Accept: application/openmetrics-text; version=1.0.0' http://192.0.2.1:9090/metrics
@@ -171,8 +242,8 @@ curl -H 'Accept: application/openmetrics-text; version=1.0.0' http://192.0.2.1:9
 Ожидаемый фрагмент ответа при сбое цикла, включая последнюю строку.
 
 ```text
-georoute_run_duration_seconds_bucket{country="ru",result="error",le="0.5"} 1 # {trace_id="0123456789abcdef0123456789abcdef"} 0.42 1798372800.0
-georoute_runs_total{country="ru",result="error"} 1.0 # {trace_id="0123456789abcdef0123456789abcdef"} 1.0 1798372800.0
+georoute_run_duration_seconds_bucket{country="ru",result="error",le="0.5"} 1 # {trace_id="0123456789abcdef0123456789abcdef",span_id="0123456789abcdef"} 0.42 1798372800.0
+georoute_runs_total{country="ru",result="error"} 1.0 # {trace_id="0123456789abcdef0123456789abcdef",span_id="0123456789abcdef"} 1.0 1798372800.0
 # EOF
 ```
 

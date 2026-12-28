@@ -119,7 +119,7 @@ func (r Retry) Do(ctx context.Context, request func() error) error {
 		if !fitsBudget(ctx, now, delay) {
 			return err
 		}
-		slog.InfoContext(ctx, "fetch retry", slog.Int("attempt", attempt+1), slog.Duration("backoff", delay))
+		Logger(ctx).InfoContext(ctx, "fetch retry", slog.Int("attempt", attempt+1), slog.Duration("backoff", delay))
 		if waitErr := r.wait(ctx, delay); waitErr != nil {
 			return fmt.Errorf("retry wait: %w", waitErr)
 		}
@@ -189,4 +189,19 @@ func retryAfter(header string, now time.Time) time.Duration {
 	}
 
 	return max(0, date.Sub(now))
+}
+
+type loggerKey struct{}
+
+// WithLogger scopes source diagnostics to the calling runtime.
+func WithLogger(ctx context.Context, logger *slog.Logger) context.Context {
+	return context.WithValue(ctx, loggerKey{}, logger)
+}
+
+// Logger returns the runtime logger or the default for standalone callers.
+func Logger(ctx context.Context) *slog.Logger {
+	if logger, ok := ctx.Value(loggerKey{}).(*slog.Logger); ok {
+		return logger
+	}
+	return slog.Default()
 }

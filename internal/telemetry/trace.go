@@ -79,12 +79,29 @@ func withID(ctx context.Context, key correlationKey, id string, valid bool) cont
 // ContextWithTrace attaches a consistent W3C trace and span pair atomically.
 // If either identifier is invalid, the existing context pair stays unchanged.
 func ContextWithTrace(ctx context.Context, traceID, spanID string) context.Context {
+	return ContextWithTraceFlags(ctx, traceID, spanID, true)
+}
+
+type sampledKey struct{}
+
+// TraceSampledFromContext reports the parent sampling decision and its presence.
+func TraceSampledFromContext(ctx context.Context) (bool, bool) {
+	if ctx == nil {
+		return false, false
+	}
+	sampled, ok := ctx.Value(sampledKey{}).(bool)
+	return sampled, ok
+}
+
+// ContextWithTraceFlags attaches a validated pair and its W3C sampling bit.
+func ContextWithTraceFlags(ctx context.Context, traceID, spanID string, sampled bool) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if !ValidTraceID(traceID) || !ValidSpanID(spanID) {
 		return ctx
 	}
+	ctx = context.WithValue(ctx, sampledKey{}, sampled)
 	ctx = context.WithValue(ctx, correlationKey(logAttrTraceID), traceID)
 
 	return context.WithValue(ctx, correlationKey(logAttrSpanID), spanID)

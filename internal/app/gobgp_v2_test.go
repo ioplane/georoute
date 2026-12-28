@@ -480,7 +480,7 @@ func TestChurnOmission(t *testing.T) {
 		t.Fatal(logs.String())
 	}
 	f.Breaker.Enabled = false
-	if _, err := evaluateCovers(&f, logger, nil, c); err != nil || !strings.Contains(logs.String(), "disabled") {
+	if _, err := evaluateCovers(t.Context(), &f, logger, nil, c); err != nil || !strings.Contains(logs.String(), "disabled") {
 		t.Fatal(err)
 	}
 }

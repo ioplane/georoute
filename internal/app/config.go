@@ -155,6 +155,8 @@ type BreakerFlags struct {
 type Flags struct {
 	ArtifactFlags
 
+	otlp *telemetry.OTLP
+
 	Control ControlFlags
 	control *daemonControl
 
@@ -228,6 +230,7 @@ type Flags struct {
 	IOSXEVRFLeakRouteMap    string
 	Breaker                 BreakerFlags
 	Multi                   MultiSourceFlags
+	OTLP                    telemetry.OTLPConfig
 	RunTimeout              time.Duration
 	CacheMaxAge             time.Duration
 	CacheRefreshTTL         time.Duration
@@ -266,6 +269,7 @@ type Flags struct {
 //nolint:funlen // Declarative CLI flag registration table preserving 1:1 public contract.
 func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
 	flags.Control.register(fs)
+	registerOTLP(fs, &flags.OTLP)
 	fs.BoolVar(showVersion, "version", false, "print version and exit")
 	fs.StringVar(&flags.FRRConf, "frr-conf", frr.DefaultConfPath, "path to FRR config")
 	fs.StringVar(&flags.FRRReloadMode, "frr-reload-mode", frr.DefaultReloadMode,
@@ -859,6 +863,11 @@ func validateExplicitArtifactFlags(fs *flag.FlagSet) error {
 			err = fmt.Errorf("%w: empty --%s", ErrInvalidStartup, opt.Name)
 		}
 		switch opt.Name {
+		case "otlp-timeout", "otlp-metric-interval", "otlp-queue-size", "otlp-service-name", "otlp-protocol":
+			if opt.Value.String() == "" || ((opt.Name != "otlp-service-name") &&
+				(opt.Value.String() == "0" || opt.Value.String() == "0s")) {
+				err = fmt.Errorf("%w: invalid --%s", ErrInvalidStartup, opt.Name)
+			}
 		case "gobgp-community", "gobgp-next-hop":
 			if version := fs.Lookup("gobgp-schema-version"); version != nil && version.Value.String() == "2" {
 				err = fmt.Errorf("%w: --%s requires schema 1", ErrInvalidStartup, opt.Name)
@@ -875,6 +884,9 @@ func validateExplicitArtifactFlags(fs *flag.FlagSet) error {
 }
 
 func validateStartup(f *Flags, fs *flag.FlagSet) error {
+	if err := f.OTLP.Validate(); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidStartup, err)
+	}
 	if err := validateExplicitArtifactFlags(fs); err != nil {
 		return err
 	}

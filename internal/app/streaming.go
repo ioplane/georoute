@@ -335,7 +335,9 @@ func (c *multiCycle) loadCatalog(ctx context.Context) error {
 func (c *multiCycle) ingest(ctx context.Context, name, version string) error {
 	start := time.Now()
 	before := c.observed
-	sub, blocks, err := runSingleProvider(ctx, c.flags, version, &c.fetcher, name, c.snap, c.logger, c.metrics)
+	ctx, logger, end := c.flags.fetchSpan(ctx, c.logger, name)
+	sub, blocks, err := runSingleProvider(ctx, c.flags, version, &c.fetcher, name, c.snap, logger, c.metrics)
+	end(err)
 	if c.metrics != nil {
 		res := telemetry.ResultSuccess
 		if err != nil {
@@ -354,7 +356,7 @@ func (c *multiCycle) ingest(ctx context.Context, name, version string) error {
 		return fmt.Errorf("%w: ipintel blocklist limit exceeded", providers.ErrFormat)
 	}
 	c.apiBlocks = append(c.apiBlocks, blocks...)
-	c.logger.Info("provider ingested", slog.String("provider", name),
+	logger.InfoContext(ctx, "provider ingested", slog.String("provider", name),
 		slog.Int("observations", c.observed-before+len(sub.Observations)), slog.Duration("duration", time.Since(start)))
 
 	return nil
@@ -407,7 +409,7 @@ func (c *multiCycle) stage(ctx context.Context) error {
 		if err := c.rpki.Replay(ctx); err != nil {
 			return fmt.Errorf("load RPKI VRPs: %w", err)
 		}
-		c.logger.Info("RPKI VRPs loaded", slog.Int("vrp_count", c.vrps))
+		c.logger.InfoContext(ctx, "RPKI VRPs loaded", slog.Int("vrp_count", c.vrps))
 	}
 	c.phase("rpki")
 

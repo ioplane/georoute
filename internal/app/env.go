@@ -63,6 +63,9 @@ func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error 
 }
 
 func envFlagValue(name, raw string) (string, bool) {
+	if strings.HasPrefix(name, "otlp-") {
+		return raw, raw != ""
+	}
 	if strings.HasPrefix(name, "circuit-breaker") || strictIOSXEOption(name) ||
 		name == "iosxe-revert-timer" || name == "control-plane-uds-mode" {
 		return raw, true

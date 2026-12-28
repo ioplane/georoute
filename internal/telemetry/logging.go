@@ -36,6 +36,11 @@ var (
 // NewLogger constructs a *slog.Logger writing to w with the requested format
 // ("text" or "json") and minimum level.
 func NewLogger(format, level string, w io.Writer) (*slog.Logger, error) {
+	return NewLoggerWithOTLP(format, level, w, nil)
+}
+
+// NewLoggerWithOTLP mirrors sanitized records after writing the local log.
+func NewLoggerWithOTLP(format, level string, w io.Writer, o *OTLP) (*slog.Logger, error) {
 	lvl, err := ParseLogLevel(level)
 	if err != nil {
 		return nil, err
@@ -51,7 +56,7 @@ func NewLogger(format, level string, w io.Writer) (*slog.Logger, error) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidLogFormat, format)
 	}
 
-	return slog.New(correlatingRedactingHandler{Handler: handler}), nil
+	return slog.New(correlatingRedactingHandler{Handler: handler, otlp: o}), nil
 }
 
 // ParseLogLevel maps debug, info, warn/warning, and error to slog.Level.
@@ -109,6 +114,8 @@ type handlerStep struct {
 
 type correlatingRedactingHandler struct {
 	slog.Handler
+
+	otlp *OTLP
 
 	ids    [fieldCount]slog.Attr
 	steps  []handlerStep
@@ -205,5 +212,8 @@ func (h correlatingRedactingHandler) Handle(ctx context.Context, record slog.Rec
 		return fmt.Errorf("write log record: %w", err)
 	}
 
+	if h.otlp != nil {
+		h.emit(ctx, out, idAttrs)
+	}
 	return nil
 }

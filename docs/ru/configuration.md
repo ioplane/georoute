@@ -220,6 +220,17 @@ GeoRoute передаёт сохранённый `ETag` в `If-None-Match`, а `
 | `--last-success-file` | `GEOROUTE_LAST_SUCCESS_FILE` | `/var/lib/georoute/last-success-<cc>` | Маркер времени успешного цикла для пробы `/ready`. |
 | `--ready-max-age` | `GEOROUTE_READY_MAX_AGE` | `24h` | Максимальный возраст `last-success`, после которого `/ready` отдаёт `503`. |
 | `--log-format` | `GEOROUTE_LOG_FORMAT` | `text` | Формат логов в stderr: `text` или `json`. |
+| `--otlp-endpoint` | `GEOROUTE_OTLP_ENDPOINT` | — | URL коллектора. Используйте HTTPS с TLS 1.3. Для gRPC исключите путь. |
+| `--otlp-protocol` | `GEOROUTE_OTLP_PROTOCOL` | `grpc` | Транспорт, grpc или http. |
+| `--otlp-ca-file` | `GEOROUTE_OTLP_CA_FILE` | — | Доверенные сертификаты PEM, до 256 КиБ. |
+| `--otlp-client-cert-file` | `GEOROUTE_OTLP_CLIENT_CERT_FILE` | — | Цепочка сертификатов клиента PEM, до 64 КиБ. Укажите также ключ. |
+| `--otlp-client-key-file` | `GEOROUTE_OTLP_CLIENT_KEY_FILE` | — | Ключ клиента, режим 0600, владелец — пользователь процесса, до 64 КиБ. |
+| `--otlp-headers-file` | `GEOROUTE_OTLP_HEADERS_FILE` | — | Файл key=value, режим 0600, владелец — пользователь процесса, до 4 КиБ. |
+| `--otlp-insecure` | `GEOROUTE_OTLP_INSECURE` | `false` | Обязателен для HTTP без шифрования. Несовместим с HTTPS и файлами TLS. |
+| `--otlp-timeout` | `GEOROUTE_OTLP_TIMEOUT` | `5s` | Время ожидания экспорта от 100 мс до 60 с. |
+| `--otlp-metric-interval` | `GEOROUTE_OTLP_METRIC_INTERVAL` | `30s` | Интервал экспорта метрик от 1 с до 1 ч. |
+| `--otlp-queue-size` | `GEOROUTE_OTLP_QUEUE_SIZE` | `256` | Ёмкость каждой очереди спанов и записей журнала от 16 до 4096. |
+| `--otlp-service-name` | `GEOROUTE_OTLP_SERVICE_NAME` | `georoute` | Имя сервиса в ресурсе, от 1 до 128 печатных символов ASCII. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Уровень логирования: `debug`, `info`, `warn` или `error`. |
 
 Доступны HTTP/REST и gRPC поверх TLS 1.3, а также gRPC через UDS. По умолчанию все три сервера отключены. Клиент `grctl` запланирован в #60.

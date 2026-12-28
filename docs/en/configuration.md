@@ -219,6 +219,17 @@ Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk 
 | `--last-success-file` | `GEOROUTE_LAST_SUCCESS_FILE` | `/var/lib/georoute/last-success-<cc>` | Atomic timestamp marker checked by `/ready`. |
 | `--ready-max-age` | `GEOROUTE_READY_MAX_AGE` | `24h` | Maximum `last-success` age before `/ready` returns HTTP `503`. |
 | `--log-format` | `GEOROUTE_LOG_FORMAT` | `text` | Log encoding on stderr: `text` or `json`. |
+| `--otlp-endpoint` | `GEOROUTE_OTLP_ENDPOINT` | — | Collector URL. Use HTTPS with TLS 1.3. Omit the path for gRPC. |
+| `--otlp-protocol` | `GEOROUTE_OTLP_PROTOCOL` | `grpc` | Transport, grpc or http. |
+| `--otlp-ca-file` | `GEOROUTE_OTLP_CA_FILE` | — | PEM trust bundle, at most 256 KiB. |
+| `--otlp-client-cert-file` | `GEOROUTE_OTLP_CLIENT_CERT_FILE` | — | PEM client certificate chain, at most 64 KiB. Supply the key too. |
+| `--otlp-client-key-file` | `GEOROUTE_OTLP_CLIENT_KEY_FILE` | — | Owner-only client key, mode 0600, at most 64 KiB. |
+| `--otlp-headers-file` | `GEOROUTE_OTLP_HEADERS_FILE` | — | Owner-only key=value file, mode 0600, at most 4 KiB. |
+| `--otlp-insecure` | `GEOROUTE_OTLP_INSECURE` | `false` | Required for plaintext HTTP. Incompatible with HTTPS and TLS files. |
+| `--otlp-timeout` | `GEOROUTE_OTLP_TIMEOUT` | `5s` | Export timeout from 100 ms to 60 s. |
+| `--otlp-metric-interval` | `GEOROUTE_OTLP_METRIC_INTERVAL` | `30s` | Metric interval from 1 s to 1 h. |
+| `--otlp-queue-size` | `GEOROUTE_OTLP_QUEUE_SIZE` | `256` | Capacity of each span and log queue, 16 to 4096 records. |
+| `--otlp-service-name` | `GEOROUTE_OTLP_SERVICE_NAME` | `georoute` | Resource service name, 1 to 128 printable ASCII characters. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Minimum level: `debug`, `info`, `warn`, or `error`. |
 
 HTTP/REST and gRPC over TLS 1.3 and gRPC over UDS are available. All three listeners are off by default. The `grctl` client is pending (#60).

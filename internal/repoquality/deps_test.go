@@ -12,6 +12,7 @@ func TestBinaryIsolation(t *testing.T) {
 			"go.yaml.in/yaml/v3", "go.yaml.in/yaml/v4", "golang.org/x/term", moduleImportPrefix + pkgGrctl, moduleImportPrefix + pkgControlPlaneClient,
 		},
 		pkgCmdGrctl: {
+			"go.opentelemetry.io/auto/sdk", "go.opentelemetry.io/otel", "go.opentelemetry.io/otel/trace", "go.opentelemetry.io/proto/otlp",
 			moduleImportPrefix + pkgApp, moduleImportPrefix + pkgFRR, moduleImportPrefix + pkgIOSXE, moduleImportPrefix + pkgGoBGP,
 			moduleImportPrefix + pkgOcserv, moduleImportPrefix + pkgProviders, moduleImportPrefix + pkgProvenance,
 			moduleImportPrefix + pkgTelemetry, moduleImportPrefix + pkgControlPlane, moduleImportPrefix + pkgControlPlaneAuth,

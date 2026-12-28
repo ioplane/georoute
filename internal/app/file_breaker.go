@@ -228,7 +228,7 @@ func (keys fileKeys) evaluate(ctx context.Context, c *multiCycle, batch *baselin
 			continue
 		}
 		c.observeFile(k, pol, &d, candidates)
-		recordBreaker(c.logger, c.metrics, k.path, d)
+		recordBreaker(ctx, c.logger, c.metrics, k.path, d)
 		if err != nil || !d.Allowed {
 			blocked = errors.Join(blocked, fmt.Errorf("%w: %s: %s", errBreakerBlocked, k.path, d.TripReason), err)
 

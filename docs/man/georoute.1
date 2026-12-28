@@ -131,6 +131,64 @@ Compare two canonical CIDR lists and print a JSON diff.
 .BI \-\-max\-drop\-ratio= num/den
 Fail after printing the diff if the fraction of removed addresses exceeds
 this limit between 0 and 1 inclusive.
+.SS OpenTelemetry export
+Leave the endpoint empty to disable export.
+Collector failures do not change the routing result.
+.TP
+.B \-\-otlp\-endpoint
+Collector URL. Use HTTPS with TLS 1.3. Omit the path for gRPC.
+Environment variable
+.BR GEOROUTE_OTLP_ENDPOINT .
+.TP
+.B \-\-otlp\-protocol
+Transport, grpc or http. Default is grpc.
+Environment variable
+.BR GEOROUTE_OTLP_PROTOCOL .
+.TP
+.B \-\-otlp\-ca\-file
+PEM trust bundle, at most 256 KiB.
+Environment variable
+.BR GEOROUTE_OTLP_CA_FILE .
+.TP
+.B \-\-otlp\-client\-cert\-file
+PEM client certificate chain, at most 64 KiB. Supply the key too.
+Environment variable
+.BR GEOROUTE_OTLP_CLIENT_CERT_FILE .
+.TP
+.B \-\-otlp\-client\-key\-file
+Owner-only client key, mode 0600, at most 64 KiB.
+Environment variable
+.BR GEOROUTE_OTLP_CLIENT_KEY_FILE .
+.TP
+.B \-\-otlp\-headers\-file
+Owner-only key=value file, mode 0600, at most 4 KiB.
+Environment variable
+.BR GEOROUTE_OTLP_HEADERS_FILE .
+.TP
+.B \-\-otlp\-insecure
+Required for plaintext HTTP. Incompatible with HTTPS and TLS files. Default is false.
+Environment variable
+.BR GEOROUTE_OTLP_INSECURE .
+.TP
+.B \-\-otlp\-timeout
+Export timeout from 100 ms to 60 s. Default is 5s.
+Environment variable
+.BR GEOROUTE_OTLP_TIMEOUT .
+.TP
+.B \-\-otlp\-metric\-interval
+Metric interval from 1 s to 1 h. Default is 30s.
+Environment variable
+.BR GEOROUTE_OTLP_METRIC_INTERVAL .
+.TP
+.B \-\-otlp\-queue\-size
+Capacity of each span and log queue, 16 to 4096 records. Default is 256.
+Environment variable
+.BR GEOROUTE_OTLP_QUEUE_SIZE .
+.TP
+.B \-\-otlp\-service\-name
+Resource service name, 1 to 128 printable ASCII characters. Default is georoute.
+Environment variable
+.BR GEOROUTE_OTLP_SERVICE_NAME .
 .SH TARGETS
 .TP
 .B frr

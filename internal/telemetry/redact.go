@@ -17,8 +17,9 @@ var (
 
 	authorization = regexp.MustCompile(`(?i)\b(Bearer|Basic)[ \t]+[a-z0-9._~+/-]+=*`)
 	userinfo      = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)[^/@\s?#]*:[^/@\s?#]*@`)
-	querySecret   = regexp.MustCompile(`(?i)((?:^|[?&])(?:token|api_key|apikey|key|access_token|secret|password|auth)=)` +
-		`[^&#\s]*`)
+	querySecret   = regexp.MustCompile(
+		`(?i)((?:^|[?&\s])(?:token|api_key|apikey|key|access_token|secret|password|auth)=)` +
+			`[^&#\s]*`)
 )
 
 func secretKey(key string) bool {

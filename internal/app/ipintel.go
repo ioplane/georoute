@@ -17,28 +17,30 @@ import (
 )
 
 func runIPIntel(ctx context.Context, f Flags, logger *slog.Logger, m *telemetry.Metrics) error {
-	logger.Info("fetching IP intelligence snapshot")
+	fetchCtx, fetchLogger, end := f.fetchSpan(ctx, logger, SourceIPIntel)
+	fetchLogger.Info("fetching IP intelligence snapshot")
 
 	fetchStart := time.Now()
-	snap, err := fetchIPIntel(ctx, f)
+	snap, err := fetchIPIntel(fetchCtx, f)
+	end(err)
 	if m != nil {
 		fetchResult := telemetry.ResultSuccess
 		if err != nil {
 			fetchResult = telemetry.ResultError
 		}
-		m.ObserveFetchContext(ctx, SourceIPIntel, fetchResult, time.Since(fetchStart))
+		m.ObserveFetchContext(fetchCtx, SourceIPIntel, fetchResult, time.Since(fetchStart))
 	}
 	if err != nil {
 		return fmt.Errorf("fetch ipintel: %w", err)
 	}
 	if len(snap.v4)+len(snap.v6) == 0 {
 		// A valid snapshot lost every selected policy. Extras cannot replace the missing source.
-		batch, evalErr := evaluateCovers(&f, logger, m, targetCovers{policies: snap.policies})
+		batch, evalErr := evaluateCovers(ctx, &f, logger, m, targetCovers{policies: snap.policies})
 		defer batch.close()
 
 		return errors.Join(cover.ErrEmptyCover, evalErr)
 	}
-	logger.Info("raw fetched",
+	fetchLogger.Info("raw fetched",
 		slog.Int("v4_count", len(snap.v4)),
 		slog.Int("v6_count", len(snap.v6)),
 		slog.Int("blocks_v4_count", len(snap.blocksV4)),

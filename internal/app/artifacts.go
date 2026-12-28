@@ -244,6 +244,10 @@ func (f *Flags) artifactPaths(feed, signed *os.Root) ([]artifactPath, error) {
 		outputs = append(outputs, artifactFile{nil, frrLockArtifact, lock})
 	}
 	others := []artifactFile{
+		{nil, "otlp-ca-file", f.OTLP.CAFile},
+		{nil, "otlp-client-cert-file", f.OTLP.ClientCertFile},
+		{nil, "otlp-client-key-file", f.OTLP.ClientKeyFile},
+		{nil, "otlp-headers-file", f.OTLP.HeadersFile},
 		{nil, "frr-conf", f.FRRConf},
 		{nil, "lock-file", f.LockFile},
 		{nil, "cache-file", f.CacheFile},

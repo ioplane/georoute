@@ -124,6 +124,7 @@ func (a artifactPath) openStateDir() (*fsio.PrivateDir, error) {
 }
 
 func evaluateCovers(
+	ctx context.Context,
 	f *Flags,
 	logger *slog.Logger,
 	m *telemetry.Metrics,
@@ -132,7 +133,7 @@ func evaluateCovers(
 	churn := newPolicyComparison(f, covers)
 	if !f.Breaker.Enabled {
 		if churn != nil {
-			logger.Info("policy_churn omitted", slog.String("reason", "circuit breaker disabled"))
+			logger.InfoContext(ctx, "policy_churn omitted", slog.String("reason", "circuit breaker disabled"))
 		}
 		return baselineBatch{}, nil
 	}
@@ -141,7 +142,7 @@ func evaluateCovers(
 		return baselineBatch{}, err
 	}
 	batch.control, batch.dry = f.control, f.DryRun
-	batch.updates, err = batch.evaluateKeys(f.breakerThresholds(), covers.breakerSlices(f), logger, m, churn)
+	batch.updates, err = batch.evaluateKeys(ctx, f.breakerThresholds(), covers.breakerSlices(f), logger, m, churn)
 	if churn != nil {
 		churn.log(logger)
 	}
@@ -170,6 +171,7 @@ func openBaselineBatch(f *Flags) (baselineBatch, error) {
 }
 
 func (b *baselineBatch) evaluateKeys(
+	ctx context.Context,
 	cfg cover.BreakerThresholds,
 	keys []breakerSlice,
 	logger *slog.Logger,
@@ -197,7 +199,7 @@ func (b *baselineBatch) evaluateKeys(
 		if b.control != nil {
 			b.control.observe(cfg, prev, &decision, b.dry)
 		}
-		recordBreaker(logger, m, path, decision)
+		recordBreaker(ctx, logger, m, path, decision)
 		if err != nil || !decision.Allowed {
 			blocked = errors.Join(blocked, fmt.Errorf("%w: %s: %s", errBreakerBlocked, path, decision.TripReason), err)
 
@@ -251,16 +253,18 @@ func readBaseline(dir *fsio.PrivateDir, name string, key cover.BreakerKey) (*cov
 	return base, nil
 }
 
-func recordBreaker(logger *slog.Logger, m *telemetry.Metrics, path string, d cover.BreakerDecision) {
+func recordBreaker(ctx context.Context,
+	logger *slog.Logger, m *telemetry.Metrics, path string, d cover.BreakerDecision,
+) {
 	k := d.Key
 	if m != nil && d.TripReason != cover.ReasonNone {
-		m.IncBreakerTrip(k.Target, k.Family, k.Policy, string(d.TripReason))
+		m.IncBreakerTripContext(ctx, k.Target, k.Family, k.Policy, string(d.TripReason))
 	}
 	var drop, churn any
 	if d.Changes.DropRatio != nil {
 		drop, churn = d.Changes.DropRatio.String(), d.ChurnRatio.String()
 	}
-	logger.Info("circuit breaker decision",
+	logger.InfoContext(ctx, "circuit breaker decision",
 		slog.String("target", k.Target), slog.String("instance", k.Instance),
 		slog.String("family", k.Family), slog.String("policy", k.Policy), slog.String("state_file", path),
 		slog.String("reason", string(d.TripReason)), slog.Bool("allowed", d.Allowed),

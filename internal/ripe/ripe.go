@@ -238,7 +238,7 @@ func (opts FetchOpts) fallback(
 	if err := ctx.Err(); err != nil {
 		return nil, 0, 0, fmt.Errorf("RIPE fallback: %w", err)
 	}
-	slog.WarnContext(ctx, "falling back to cached RIPE feed", slog.Duration("age", age))
+	sourcehttp.Logger(ctx).WarnContext(ctx, "falling back to cached RIPE feed", slog.Duration("age", age))
 	if opts.OnStale != nil {
 		opts.OnStale("ripe")
 	}
@@ -327,7 +327,7 @@ func (opts FetchOpts) request(
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
-			slog.WarnContext(ctx, "failed to close RIPE response body")
+			sourcehttp.Logger(ctx).WarnContext(ctx, "failed to close RIPE response body")
 		}
 	}()
 

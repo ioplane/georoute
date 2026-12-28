@@ -329,7 +329,7 @@ func (f *Fetcher) serveStale(ctx context.Context, spec RequestSpec, ref string, 
 	if age < 0 || age > f.Policy.MaxStaleAge {
 		return "", fmt.Errorf("%w: invalid fallback age", ErrDownload)
 	}
-	slog.WarnContext(ctx, "serving stale provider cache",
+	sourcehttp.Logger(ctx).WarnContext(ctx, "serving stale provider cache",
 		slog.String("provider", spec.CacheKey), slog.Duration("age", age))
 	if f.Policy.OnStale != nil {
 		f.Policy.OnStale(spec.CacheKey)

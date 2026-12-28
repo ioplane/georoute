@@ -198,7 +198,7 @@ func setup(t *testing.T, mutual bool) *fixture {
 	check(t, err)
 	f.svc, err = NewService(t.Context(), auth.Authenticator{Store: f.store, Audience: audience}, f.ops, f.dir, Hooks{
 		Logger: slog.New(slog.DiscardHandler), OnAuthFailure: func(string) { f.failures.Add(1) },
-		AttachTrace: func(ctx context.Context, _, _ string) context.Context { f.traces.Add(1); return ctx },
+		AttachTrace: func(ctx context.Context, _, _ string, _ bool) context.Context { f.traces.Add(1); return ctx },
 	})
 	check(t, err)
 	f.start(t, mutual)

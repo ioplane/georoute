@@ -307,7 +307,11 @@ func runMultiSource(
 
 	cycle := newMultiCycle(f, fetcher, logger, m)
 	if f.Target == TargetFile {
-		return cycle.runFile(ctx, selected, version)
+		targetCtx, end := f.otlp.StartSpan(ctx, "georoute.target", telemetry.SpanAttr{Key: "target", Value: f.Target})
+		cycle.logger = f.spanLogger(targetCtx, logger)
+		err = cycle.runFile(targetCtx, selected, version)
+		end(err)
+		return err
 	}
 	out := multiOutput{target: f.Target, iosFamily: f.IOSXEFamily}
 	if needsPolicyCovers(&f) {
@@ -336,8 +340,8 @@ func (c *multiCycle) render(ctx context.Context, selected []string, version stri
 		slog.Int("rpki_dropped", c.dropped),
 		slog.Duration("duration", time.Since(start)))
 	if c.metrics != nil {
-		c.metrics.SetPrefixCount("v4", "merged", out.count4)
-		c.metrics.SetPrefixCount("v6", "merged", out.count6)
+		c.metrics.SetPrefixCountContext(ctx, "v4", "merged", out.count4)
+		c.metrics.SetPrefixCountContext(ctx, "v6", "merged", out.count6)
 	}
 
 	return nil
@@ -862,7 +866,7 @@ func fetchIPIntelASNs(
 			return nil, fmt.Errorf("fetch ipintel ASNs: %w", asnErr)
 		}
 		if m != nil {
-			m.IncDegradedSource(providerIPIntel, "asns_unavailable")
+			m.IncDegradedSourceContext(ctx, providerIPIntel, "asns_unavailable")
 		}
 		if logger != nil {
 			logger.Warn("ipintel /v1/asns enrichment unavailable; continuing without ASN org metadata",

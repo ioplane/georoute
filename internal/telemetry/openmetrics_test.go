@@ -52,7 +52,10 @@ func TestOpenMetricsNegotiation(t *testing.T) {
 	if !strings.HasSuffix(body, "# EOF\n") {
 		t.Fatal("missing OpenMetrics terminator")
 	}
-	const exemplar = ` # {trace_id="` + testTrace + `"} `
+	traceOnly := exemplarLabels(context.WithValue(t.Context(), correlationKey(logAttrTraceID), testTrace))
+	if len(traceOnly) != 1 || traceOnly[logAttrTraceID] != testTrace {
+		t.Fatal(traceOnly)
+	}
 	for _, name := range []string{
 		"runs_total", "fetches_total", "nft_applies_total", "frr_reloads_total",
 		"run_duration_seconds_bucket", "fetch_duration_seconds_bucket",
@@ -60,7 +63,7 @@ func TestOpenMetricsNegotiation(t *testing.T) {
 	} {
 		found := false
 		for line := range strings.SplitSeq(body, "\n") {
-			if strings.HasPrefix(line, "georoute_"+name+"{") && strings.Contains(line, exemplar) {
+			if strings.HasPrefix(line, "georoute_"+name+"{") && hasExemplar(line, testSpan) {
 				found = true
 				break
 			}
@@ -91,4 +94,11 @@ func TestOpenMetricsWithoutTrace(t *testing.T) {
 	if strings.Contains(body, "trace_id") || !strings.Contains(body, `georoute_runs_total{country="ru",result="success"} 2`) {
 		t.Fatal("expected two observations without exemplars")
 	}
+}
+
+func hasExemplar(body, span string) bool {
+	traceLabel := `trace_id="` + testTrace + `"`
+	spanLabel := `span_id="` + span + `"`
+	return strings.Contains(body, " # {"+traceLabel+","+spanLabel+"} ") ||
+		strings.Contains(body, " # {"+spanLabel+","+traceLabel+"} ")
 }

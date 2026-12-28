@@ -44,7 +44,8 @@ func validateDependencies(binary string, deps []string) error {
 			pkgApp, pkgFRR, pkgIOSXE, pkgGoBGP, pkgOcserv, pkgProviders, pkgProvenance, pkgTelemetry,
 			pkgControlPlane, pkgControlPlaneAuth,
 		}
-		forbidden = make([]string, 0, len(packages))
+		forbidden = make([]string, 0, len(packages)+3)
+		forbidden = append(forbidden, "go.opentelemetry.io")
 		for _, pkg := range packages {
 			forbidden = append(forbidden, moduleImportPrefix+pkg)
 		}

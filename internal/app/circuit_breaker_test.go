@@ -543,7 +543,7 @@ func checkRelocatedSeedRoot(t *testing.T, phase string) {
 		t.Fatal(err)
 	}
 	c := targetCovers{v4: feedPrefixes(t, testPrefix1)}
-	batch, err := evaluateCovers(&f, discardLogger(), nil, c)
+	batch, err := evaluateCovers(t.Context(), &f, discardLogger(), nil, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1360,7 +1360,7 @@ func TestBreakerCommitFailureAndRestart(t *testing.T) {
 		t.Fatalf("cancel before staging: %v", err)
 	}
 	assertMissing(t, f.TargetOutput)
-	updates, err := evaluateCovers(&f, discardLogger(), nil, c)
+	updates, err := evaluateCovers(t.Context(), &f, discardLogger(), nil, c)
 	defer updates.close()
 	if err != nil {
 		t.Fatal(err)
@@ -1631,7 +1631,7 @@ func checkSeedParentSyncFailure(t *testing.T, failAt string) {
 	f.LastSuccessFile = filepath.Join(t.TempDir(), "last-success")
 	writeBreakerFixture(t, f.LastSuccessFile, "previous")
 	c := targetCovers{v4: feedPrefixes(t, testPrefix1)}
-	batch, err := evaluateCovers(&f, discardLogger(), nil, c)
+	batch, err := evaluateCovers(t.Context(), &f, discardLogger(), nil, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1758,7 +1758,7 @@ func failFirstSeed(t *testing.T, f *Flags, want error, beforePublish func() erro
 	f.LastSuccessFile = filepath.Join(t.TempDir(), "last-success")
 	writeBreakerFixture(t, f.LastSuccessFile, "previous")
 	c := targetCovers{v4: feedPrefixes(t, testPrefix1)}
-	batch, err := evaluateCovers(f, discardLogger(), nil, c)
+	batch, err := evaluateCovers(t.Context(), f, discardLogger(), nil, c)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2074,7 +2074,7 @@ func TestBreakerStateDirectorySwap(t *testing.T) {
 			var batch baselineBatch
 			if phase != "validated" {
 				var err error
-				batch, err = evaluateCovers(&f, discardLogger(), nil, c)
+				batch, err = evaluateCovers(t.Context(), &f, discardLogger(), nil, c)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -2333,7 +2333,7 @@ func TestStreamedStdoutRejectsDamagedCandidate(t *testing.T) {
 			path := putBaseline(t, f, testPrefix1, time.Unix(1, 0))
 			before := map[string][]byte{path: pairBytes(t, path), f.LastSuccessFile: []byte("previous")}
 			covers := targetCovers{v4: feedPrefixes(t, testPrefix1+" "+testPrefix2)}
-			batch, err := evaluateCovers(&f, discardLogger(), nil, covers)
+			batch, err := evaluateCovers(t.Context(), &f, discardLogger(), nil, covers)
 			if err != nil {
 				t.Fatal(err)
 			}

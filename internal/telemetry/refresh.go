@@ -35,7 +35,7 @@ func RefreshLoop(
 	runOnce := func() {
 		if !mu.TryLock() {
 			if m != nil {
-				m.IncSkippedOverlap()
+				m.IncSkippedOverlapContext(ctx)
 			}
 			logger.Warn("skip overlap — previous cycle still running")
 

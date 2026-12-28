@@ -23,6 +23,7 @@ import (
 	"github.com/ioplane/georoute/internal/gobgp"
 	"github.com/ioplane/georoute/internal/iosxe"
 	"github.com/ioplane/georoute/internal/ripe"
+	"github.com/ioplane/georoute/internal/sourcehttp"
 	"github.com/ioplane/georoute/internal/telemetry"
 )
 
@@ -87,13 +88,26 @@ func RunCLI(sigCtx context.Context, args []string, version string) int {
 		return 2
 	}
 
-	logger, err := telemetry.NewLogger(flags.LogFormat, flags.LogLevel, os.Stderr)
+	return runConfigured(sigCtx, flags, version)
+}
+
+func runConfigured(sigCtx context.Context, flags Flags, version string) int {
+	flags.OTLP.ServiceVersion = version
+	pipeline, err := telemetry.NewOTLP(sigCtx, flags.OTLP)
+	if err != nil {
+		_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
+		return 2
+	}
+	flags.otlp = pipeline
+	if pipeline != nil {
+		defer flags.stopOTLP(sigCtx, slog.Default())
+	}
+	logger, err := telemetry.NewLoggerWithOTLP(flags.LogFormat, flags.LogLevel, os.Stderr, pipeline)
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "logger:", err) // fail-silent-ok: exits with failure
 
 		return 1
 	}
-	slog.SetDefault(flags.countryLogger(logger))
 
 	return ExecuteRuntime(sigCtx, flags, version, logger)
 }
@@ -117,19 +131,19 @@ func executeRuntime(
 ) int {
 	processLogger := flags.countryLogger(logger)
 	if err := flags.CheckArtifactPaths(); err != nil {
-		processLogger.Error("invalid artifact configuration", slog.String("err", err.Error()))
+		processLogger.ErrorContext(sigCtx, "invalid artifact configuration", slog.String("err", err.Error()))
 
 		return 2
 	}
 	if err := validateHTTPFlags(sigCtx, flags); err != nil {
-		processLogger.Error("invalid daemon configuration", slog.String("err", err.Error()))
+		processLogger.ErrorContext(sigCtx, "invalid daemon configuration", slog.String("err", err.Error()))
 
 		return 2
 	}
 	if !flags.DryRun {
 		lockF, err := fsio.AcquireLock(flags.LockFile)
 		if err != nil {
-			processLogger.Error("acquire lock",
+			processLogger.ErrorContext(sigCtx, "acquire lock",
 				slog.String("err", err.Error()),
 				slog.String("lock_file", flags.LockFile))
 
@@ -142,7 +156,8 @@ func executeRuntime(
 	defer stop()
 	hs, err := bindOptionalHealthServer(runCtx, flags, processLogger)
 	if err != nil {
-		processLogger.Error("health server startup", slog.String("err", err.Error()), slog.String("addr", flags.HTTPAddr))
+		processLogger.ErrorContext(runCtx, "health server startup",
+			slog.String("err", err.Error()), slog.String("addr", flags.HTTPAddr))
 
 		return 1
 	}
@@ -151,6 +166,7 @@ func executeRuntime(
 	if m == nil {
 		m = telemetry.NewMetrics(localReg, flags.Country)
 	}
+	m.AttachOTLP(flags.otlp)
 	var lastRunOK, rollbackFailed atomic.Bool
 	work := buildCycleWork(flags, version, logger, hs, m, &lastRunOK, func() {
 		rollbackFailed.Store(true)
@@ -158,7 +174,7 @@ func executeRuntime(
 	})
 	if err = serveCycles(runCtx, stop, flags, version, work, processLogger, hs, m,
 		&lastRunOK, &rollbackFailed); err != nil {
-		processLogger.Error("runtime failed", slog.String("err", err.Error()))
+		processLogger.ErrorContext(runCtx, "runtime failed", slog.String("err", err.Error()))
 
 		return 1
 	}
@@ -193,7 +209,7 @@ func bindOptionalHealthServer(
 	if err != nil {
 		return nil, fmt.Errorf("bind health server: %w", errors.Join(err, shutdownHealthServer(ctx, hs)))
 	}
-	logger.Info("health server listening",
+	logger.InfoContext(ctx, "health server listening",
 		slog.String("addr", hs.Addr()),
 		slog.String("endpoints", hs.EndpointsSummary()))
 
@@ -260,18 +276,26 @@ func buildCycleWork(
 		if runID == "" {
 			runID = telemetry.NewRunID()
 		}
-		traceID := telemetry.TraceIDFromContext(parentCtx)
-		if traceID == "" {
-			traceID = telemetry.NewTraceID()
+		cycleCtx = telemetry.ContextWithRunID(cycleCtx, runID)
+		if flags.otlp == nil {
+			traceID := telemetry.TraceIDFromContext(parentCtx)
+			if traceID == "" {
+				traceID = telemetry.NewTraceID()
+			}
+			cycleCtx = telemetry.ContextWithTrace(cycleCtx, traceID, telemetry.NewSpanID())
 		}
-		spanID := telemetry.NewSpanID()
-		cycleCtx = telemetry.ContextWithTrace(telemetry.ContextWithRunID(cycleCtx, runID), traceID, spanID)
-		cycleLogger := telemetry.WithCycleCorrelation(processLogger, runID, traceID, spanID)
+		cycleCtx, end := flags.otlp.StartSpan(cycleCtx, "georoute.cycle",
+			telemetry.SpanAttr{Key: "country", Value: flags.Country}, telemetry.SpanAttr{Key: "run_id", Value: runID})
+		cycleLogger := telemetry.WithCycleCorrelation(processLogger, runID,
+			telemetry.TraceIDFromContext(cycleCtx), telemetry.SpanIDFromContext(cycleCtx))
+		cycleLogger = flags.otlp.WithCycleSampling(cycleCtx, cycleLogger)
 		runStart := time.Now()
+		cycleCtx = sourcehttp.WithLogger(cycleCtx, processLogger)
 		runErr := Run(cycleCtx, flags, version, cycleLogger, m)
 		if runErr == nil {
 			runErr = finishCycle(cycleCtx, flags, hs, nil)
 		}
+		end(runErr)
 		if flags.control != nil {
 			defer flags.control.finish(runID, runErr)
 		}
@@ -279,7 +303,7 @@ func buildCycleWork(
 			hs.SetCycleFailed(runErr != nil)
 		}
 		if runErr != nil {
-			flags.countryLogger(cycleLogger).Error("run failed",
+			flags.countryLogger(cycleLogger).ErrorContext(cycleCtx, "run failed",
 				slog.String("err", runErr.Error()),
 				slog.Duration("elapsed", time.Since(runStart)))
 			m.ObserveRunContext(cycleCtx, telemetry.ResultError, time.Since(runStart))
@@ -291,7 +315,7 @@ func buildCycleWork(
 			return
 		}
 		m.ObserveRunContext(cycleCtx, telemetry.ResultSuccess, time.Since(runStart))
-		m.SetLastSuccess(time.Now())
+		m.SetLastSuccessContext(cycleCtx, time.Now())
 		lastRunOK.Store(true)
 	}
 }
@@ -351,10 +375,12 @@ func Run(
 }
 
 func runRIPE(ctx context.Context, f Flags, version string, logger *slog.Logger, m *telemetry.Metrics) error {
-	logger.Info("fetching RIPE Stat resources")
+	fetchCtx, fetchLogger, end := f.fetchSpan(ctx, logger, "ripe")
+	fetchLogger.InfoContext(fetchCtx, "fetching RIPE Stat resources")
 
 	fetchStart := time.Now()
-	raw, source, cacheAge, err := ripe.FetchWithCache(ctx, f.ripeOptions(version, m))
+	raw, source, cacheAge, err := ripe.FetchWithCache(fetchCtx, f.ripeOptions(version, m))
+	end(err)
 	if m != nil {
 		fetchResult := telemetry.ResultSuccess
 		srcLabel := source.String()
@@ -362,14 +388,14 @@ func runRIPE(ctx context.Context, f Flags, version string, logger *slog.Logger, 
 			fetchResult = telemetry.ResultError
 			srcLabel = ripe.SourceFresh.String()
 		} else {
-			m.SetCacheAge(cacheAge)
+			m.SetCacheAgeContext(fetchCtx, cacheAge)
 		}
-		m.ObserveFetchContext(ctx, srcLabel, fetchResult, time.Since(fetchStart))
+		m.ObserveFetchContext(fetchCtx, srcLabel, fetchResult, time.Since(fetchStart))
 	}
 	if err != nil {
 		return fmt.Errorf("fetch: %w", err)
 	}
-	logger.Info("raw fetched",
+	fetchLogger.InfoContext(fetchCtx, "raw fetched",
 		slog.Int("v4_count", len(raw.Data.Resources.IPv4)),
 		slog.Int("v6_count", len(raw.Data.Resources.IPv6)),
 		slog.String("source", source.String()),
@@ -427,14 +453,14 @@ func runSingleSource(
 	if err != nil {
 		return err
 	}
-	logger.Info("aggregated", slog.Int("v4_count", len(v4)), slog.Int("v6_count", len(v6)))
+	logger.InfoContext(ctx, "aggregated", slog.Int("v4_count", len(v4)), slog.Int("v6_count", len(v6)))
 	if m != nil {
-		m.SetPrefixCount("v4", f.Source, snap.rawV4)
-		m.SetPrefixCount("v6", f.Source, snap.rawV6)
-		m.SetPrefixCount("v4", "extras", len(extrasV4))
-		m.SetPrefixCount("v6", "extras", len(extrasV6))
-		m.SetPrefixCount("v4", "merged", len(v4))
-		m.SetPrefixCount("v6", "merged", len(v6))
+		m.SetPrefixCountContext(ctx, "v4", f.Source, snap.rawV4)
+		m.SetPrefixCountContext(ctx, "v6", f.Source, snap.rawV6)
+		m.SetPrefixCountContext(ctx, "v4", "extras", len(extrasV4))
+		m.SetPrefixCountContext(ctx, "v6", "extras", len(extrasV6))
+		m.SetPrefixCountContext(ctx, "v4", "merged", len(v4))
+		m.SetPrefixCountContext(ctx, "v6", "merged", len(v6))
 	}
 	covers := targetCovers{
 		policies:  snap.policies,
@@ -541,7 +567,10 @@ type targetOps struct {
 func runTarget(ctx context.Context, f Flags, logger *slog.Logger, m *telemetry.Metrics, covers targetCovers) error {
 	ops := targetOps{pair: defaultPairOps(), syncParent: fsio.SyncParent}
 
-	return ops.run(ctx, f, logger, m, covers)
+	ctx, end := f.otlp.StartSpan(ctx, "georoute.target", telemetry.SpanAttr{Key: "target", Value: f.Target})
+	err := ops.run(ctx, f, f.spanLogger(ctx, logger), m, covers)
+	end(err)
+	return err
 }
 
 func (ops targetOps) run(
@@ -558,7 +587,7 @@ func (ops targetOps) run(
 	if renderErr != nil && !errors.Is(renderErr, cover.ErrEmptyCover) {
 		return renderErr
 	}
-	updates, err := evaluateCovers(&f, logger, m, covers)
+	updates, err := evaluateCovers(ctx, &f, logger, m, covers)
 	defer updates.close()
 	if err != nil || renderErr != nil {
 		return errors.Join(err, renderErr)
@@ -614,7 +643,7 @@ func (ops targetOps) commitTarget(
 		return nil
 	}
 	telemetry.PrintSample(logger, "target-"+f.Target, candidate, f.DryRun)
-	logger.Info("target render summary",
+	logger.InfoContext(ctx, "target render summary",
 		slog.String("target", f.Target),
 		slog.String("mode", f.TargetMode),
 		slog.Int("input_count", len(covers.v4)+len(covers.v6)),

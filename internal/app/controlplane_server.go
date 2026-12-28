@@ -239,7 +239,7 @@ func (r runtimeControl) start(ctx context.Context, c ControlFlags, d *daemonCont
 		return err
 	}
 	hooks := controlplane.Hooks{
-		Logger: r.logger, AttachTrace: telemetry.ContextWithTrace,
+		Logger: r.logger, AttachTrace: telemetry.ContextWithTraceFlags,
 		OnAuthFailure: r.metrics.ObserveControlPlaneAuthFailure,
 	}
 	a := controlplane.Authenticator{Store: store, Audience: c.Audience}
