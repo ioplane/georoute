@@ -30,6 +30,7 @@ func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error 
 	})
 
 	var applyErr error
+	// Include control plane flags without a separate environment allowlist.
 	fs.VisitAll(func(fl *flag.Flag) {
 		if applyErr != nil || visited[fl.Name] || fl.Name == "version" {
 			return

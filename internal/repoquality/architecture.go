@@ -22,6 +22,7 @@ const (
 	moduleImportPrefix = "github.com/ioplane/georoute/"
 
 	pkgAPIGen           = "api/gen/georoute/v1"
+	pkgControlPlane     = "internal/controlplane"
 	pkgControlPlaneAuth = "internal/controlplane/auth"
 	pkgCmdCIMetadata    = "cmd/cimetadata"
 	pkgCmdGeoroute      = "cmd/georoute"
@@ -54,11 +55,13 @@ const (
 func allowedInternalImports() map[string][]string {
 	return map[string][]string{
 		pkgAPIGen:           {},
+		pkgControlPlane:     {pkgAPIGen, pkgControlPlaneAuth, pkgFSIO},
 		pkgControlPlaneAuth: {pkgFSIO, pkgManifest},
 		pkgCmdCIMetadata:    {},
 		pkgCmdGeoroute:      {pkgApp},
 		pkgCmdRepoQuality:   {pkgRepoQuality},
 		pkgApp: {
+			pkgControlPlane,
 			pkgBGPTools,
 			pkgCover,
 			pkgExtras,

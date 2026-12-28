@@ -155,6 +155,9 @@ type BreakerFlags struct {
 type Flags struct {
 	ArtifactFlags
 
+	Control ControlFlags
+	control *daemonControl
+
 	Source                  string
 	IPIntelURL              string
 	IPIntelTokenFile        string
@@ -262,6 +265,7 @@ type Flags struct {
 //
 //nolint:funlen // Declarative CLI flag registration table preserving 1:1 public contract.
 func RegisterMainFlags(fs *flag.FlagSet, flags *Flags, showVersion *bool) {
+	flags.Control.register(fs)
 	fs.BoolVar(showVersion, "version", false, "print version and exit")
 	fs.StringVar(&flags.FRRConf, "frr-conf", frr.DefaultConfPath, "path to FRR config")
 	fs.StringVar(&flags.FRRReloadMode, "frr-reload-mode", frr.DefaultReloadMode,
@@ -791,6 +795,9 @@ func ValidateStartup(f Flags) error {
 }
 
 func validateHTTPFlags(ctx context.Context, f Flags) error {
+	if err := f.validateControl(); err != nil {
+		return err
+	}
 	if err := validateDaemonMode(f); err != nil {
 		return err
 	}

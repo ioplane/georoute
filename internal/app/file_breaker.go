@@ -53,6 +53,7 @@ func (c *multiCycle) runFile(ctx context.Context, selected []string, version str
 		defer keys.close()
 		c.output.emit = keys.emitter(&c.output, &out)
 	}
+	c.captureFile(&out)
 	err := c.stageFile(ctx, func(file *os.File) error {
 		out.startFile(file)
 		if keys != nil {
@@ -63,17 +64,23 @@ func (c *multiCycle) runFile(ctx context.Context, selected []string, version str
 		if runErr := c.render(ctx, selected, version, &out); runErr != nil {
 			return runErr
 		}
-		if checkErr := keys.evaluate(ctx, c, &batch, out.count4); checkErr != nil {
+		if checkErr := keys.evaluate(ctx, c, &batch, out.count4, out.covers); checkErr != nil {
 			return checkErr
 		}
 
-		return out.finishFile(c.logger, c.flags)
+		return c.finishCandidate(&out)
 	}, func(file *os.File) error { return out.verifyFile(ctx, file) }, batch.beforeRename)
 	if err != nil || c.flags.DryRun {
 		return err
 	}
 
-	return persistBaselines(ctx, batch, fsio.SyncParent)
+	if err = persistBaselines(ctx, batch, fsio.SyncParent); err != nil {
+		return err
+	}
+	if c.flags.control != nil {
+		return c.flags.control.published(&c.flags, out.covers)
+	}
+	return nil
 }
 
 func (b *baselineBatch) refreshSeed(f *Flags) error {
@@ -200,7 +207,9 @@ func (k *fileKey) add(p netip.Prefix) error {
 	return nil
 }
 
-func (keys fileKeys) evaluate(ctx context.Context, c *multiCycle, batch *baselineBatch, count int) error {
+func (keys fileKeys) evaluate(ctx context.Context, c *multiCycle, batch *baselineBatch, count int,
+	candidates ...targetCovers,
+) error {
 	var blocked error
 	if count == 0 {
 		blocked = cover.ErrEmptyCover
@@ -218,6 +227,7 @@ func (keys fileKeys) evaluate(ctx context.Context, c *multiCycle, batch *baselin
 		if err == nil && d.ColdStart && d.Changes.NextAddrCount.Sign() == 0 {
 			continue
 		}
+		c.observeFile(k, pol, &d, candidates)
 		recordBreaker(c.logger, c.metrics, k.path, d)
 		if err != nil || !d.Allowed {
 			blocked = errors.Join(blocked, fmt.Errorf("%w: %s: %s", errBreakerBlocked, k.path, d.TripReason), err)
@@ -293,4 +303,45 @@ func (r *baselineReader) Read(p []byte) (int, error) {
 	}
 
 	return n, nil
+}
+
+func (c *multiCycle) captureFile(out *multiOutput) {
+	if c.flags.control != nil {
+		out.covers.policies = make(policyCovers)
+		emit := c.output.emit
+		c.output.emit = func(pol provenance.Policy, p netip.Prefix) error {
+			if p.Addr().Is4() {
+				if pol == "" {
+					out.covers.v4 = append(out.covers.v4, p)
+				} else if pol.Routable() && (len(c.output.filter) == 0 || c.output.filter[pol]) {
+					out.covers.policies[pol] = append(out.covers.policies[pol], p)
+				}
+			}
+			return emit(pol, p)
+		}
+	}
+}
+
+func (c *multiCycle) observeFile(k *fileKey, pol provenance.Policy, d *cover.BreakerDecision,
+	candidates []targetCovers,
+) {
+	if c.flags.control != nil && len(candidates) == 1 {
+		cfg := c.flags.breakerThresholds()
+		cfg.Key = k.key
+		d.Cover = candidates[0].v4
+		if pol != "" {
+			d.Cover = candidates[0].policies[pol]
+		}
+		c.flags.control.observe(cfg, nil, d, c.flags.DryRun)
+	}
+}
+
+func (c *multiCycle) finishCandidate(out *multiOutput) error {
+	if err := out.finishFile(c.logger, c.flags); err != nil {
+		return err
+	}
+	if c.flags.control != nil && !c.flags.DryRun {
+		return c.flags.control.consume()
+	}
+	return nil
 }

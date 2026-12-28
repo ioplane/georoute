@@ -29,6 +29,7 @@ const (
 
 // Metrics owns every Prometheus collector exposed by georoute.
 type Metrics struct {
+	controlFailures      *prometheus.CounterVec
 	runsTotal            *prometheus.CounterVec
 	fetchesTotal         *prometheus.CounterVec
 	nftAppliesTotal      *prometheus.CounterVec
@@ -53,6 +54,10 @@ type Metrics struct {
 // NewMetrics constructs all collectors and registers them with reg.
 func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 	m := &Metrics{
+		controlFailures: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "georoute_control_plane_auth_failures_total",
+			Help: "Failed control plane authentication attempts.",
+		}, []string{"reason"}),
 		country: strings.ToLower(country),
 		runsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: metricRunsTotal,
@@ -107,7 +112,7 @@ func NewMetrics(reg prometheus.Registerer, country string) *Metrics {
 
 func (m *Metrics) register(reg prometheus.Registerer) {
 	for _, c := range []prometheus.Collector{
-		m.runsTotal, m.fetchesTotal, m.nftAppliesTotal, m.frrReloadsTotal,
+		m.controlFailures, m.runsTotal, m.fetchesTotal, m.nftAppliesTotal, m.frrReloadsTotal,
 		m.skippedOverlapTotal, m.degradedSourcesTotal, m.providerCacheStale, m.breakerTripsTotal,
 		m.prefixesCount, m.lastSuccessUnix, m.cacheAge,
 		m.runDuration, m.fetchDuration, m.nftApplyDuration, m.frrReloadDuration,
@@ -271,4 +276,9 @@ func (m *Metrics) IncProviderCacheStale(key string) {
 		key = "other"
 	}
 	m.providerCacheStale.WithLabelValues(key).Inc()
+}
+
+// ObserveControlPlaneAuthFailure counts rejected signatures and replay attempts.
+func (m *Metrics) ObserveControlPlaneAuthFailure(reason string) {
+	m.controlFailures.WithLabelValues(reason).Inc()
 }

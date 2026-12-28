@@ -204,11 +204,24 @@ GeoRoute передаёт сохранённый `ETag` в `If-None-Match`, а `
 | `--retry-base-delay` | `GEOROUTE_RETRY_BASE_DELAY` | `2s` | Базовая пауза линейного повтора (`(attempt-1) * delay`). |
 | `--refresh-interval` | `GEOROUTE_REFRESH_INTERVAL` | `0` | Интервал внутреннего тикера демона (`0` — однократный запуск). |
 | `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Адрес демона, например `127.0.0.1:9090`. По умолчанию HTTP выключен. |
+| `--control-plane-http-addr` | `GEOROUTE_CONTROL_PLANE_HTTP_ADDR` | `""` | Адрес HTTPS на loopback. |
+| `--control-plane-state-dir` | `GEOROUTE_CONTROL_PLANE_STATE_DIR` | `""` | Каталог состояния (0700). |
+| `--control-plane-audience` | `GEOROUTE_CONTROL_PLANE_AUDIENCE` | `""` | Получатель подписанных запросов. |
+| `--control-plane-tls-cert` | `GEOROUTE_CONTROL_PLANE_TLS_CERT` | `""` | Цепочка сертификатов сервера (PEM). |
+| `--control-plane-tls-key` | `GEOROUTE_CONTROL_PLANE_TLS_KEY` | `""` | Закрытый ключ TLS (PEM). |
+| `--control-plane-client-ca` | `GEOROUTE_CONTROL_PLANE_CLIENT_CA` | `""` | Файл CA для взаимной TLS-аутентификации. |
+| `--control-plane-bootstrap-keys` | `GEOROUTE_CONTROL_PLANE_BOOTSTRAP_KEYS` | `""` | Начальные ключи администраторов. |
+| `--control-plane-secrets-dir` | `GEOROUTE_CONTROL_PLANE_SECRETS_DIR` | `""` | Каталог секретов автоматизации. |
+| `--control-plane-recover-keys` | `GEOROUTE_CONTROL_PLANE_RECOVER_KEYS` | `""` | Заменить ключи администраторов локально и завершить работу. |
 | `--enable-pprof` | `GEOROUTE_ENABLE_PPROF` | `false` | Открыть `/debug/pprof/` только на loopback. |
 | `--last-success-file` | `GEOROUTE_LAST_SUCCESS_FILE` | `/var/lib/georoute/last-success-<cc>` | Маркер времени успешного цикла для пробы `/ready`. |
 | `--ready-max-age` | `GEOROUTE_READY_MAX_AGE` | `24h` | Максимальный возраст `last-success`, после которого `/ready` отдаёт `503`. |
 | `--log-format` | `GEOROUTE_LOG_FORMAT` | `text` | Формат логов в stderr: `text` или `json`. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Уровень логирования: `debug`, `info`, `warn` или `error`. |
+
+HTTP/REST реализован и по умолчанию отключён. Для `--control-plane-http-addr` укажите адрес loopback, например `127.0.0.1:9443`. Сервер gRPC (#55) и `grctl` (#60) остаются в плане.
+
+Задайте положительный `--refresh-interval`, `--control-plane-state-dir`, `--control-plane-audience`, `--control-plane-tls-cert` и `--control-plane-tls-key`. При первом запуске укажите `--control-plane-bootstrap-keys`. Для обязательной проверки сертификатов клиентов укажите `--control-plane-client-ca`. Размещайте ключи автоматизации в `--control-plane-secrets-dir`.
 
 Для непустого `--http-addr` укажите порт и положительный `--refresh-interval`. При разовом запуске опустите адрес.
 Для `--enable-pprof` укажите адрес из `127.0.0.0/8`, `[::1]` или точное имя `localhost` с числовым портом.

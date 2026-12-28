@@ -39,6 +39,7 @@ func coverageFloors() map[string]uint64 {
 		pkgCmdGeoroute:      73,
 		pkgCmdRepoQuality:   92,
 		pkgAPIGen:           0, // Generated bindings still require a coverage profile.
+		pkgControlPlane:     88,
 		pkgControlPlaneAuth: 90,
 		pkgApp:              88,
 		pkgBGPTools:         81,

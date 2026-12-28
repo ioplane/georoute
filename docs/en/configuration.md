@@ -203,11 +203,24 @@ Direct streams such as RIPE Stat and IPinfo ASN lookups still work without disk 
 | `--retry-base-delay` | `GEOROUTE_RETRY_BASE_DELAY` | `2s` | Linear retry backoff base (`(attempt-1) * delay`). |
 | `--refresh-interval` | `GEOROUTE_REFRESH_INTERVAL` | `0` | Internal daemon ticker (`>0` runs continuously; `0` runs once). |
 | `--http-addr` | `GEOROUTE_HTTP_ADDR` | `""` | Daemon only. Use `127.0.0.1:9090`. Empty disables HTTP. |
+| `--control-plane-http-addr` | `GEOROUTE_CONTROL_PLANE_HTTP_ADDR` | `""` | Loopback HTTPS address. |
+| `--control-plane-state-dir` | `GEOROUTE_CONTROL_PLANE_STATE_DIR` | `""` | Private state directory (0700). |
+| `--control-plane-audience` | `GEOROUTE_CONTROL_PLANE_AUDIENCE` | `""` | Signed request audience. |
+| `--control-plane-tls-cert` | `GEOROUTE_CONTROL_PLANE_TLS_CERT` | `""` | Server certificate chain (PEM). |
+| `--control-plane-tls-key` | `GEOROUTE_CONTROL_PLANE_TLS_KEY` | `""` | Private TLS key (PEM). |
+| `--control-plane-client-ca` | `GEOROUTE_CONTROL_PLANE_CLIENT_CA` | `""` | Optional CA file for mutual TLS. |
+| `--control-plane-bootstrap-keys` | `GEOROUTE_CONTROL_PLANE_BOOTSTRAP_KEYS` | `""` | Initial administrator keys. |
+| `--control-plane-secrets-dir` | `GEOROUTE_CONTROL_PLANE_SECRETS_DIR` | `""` | Directory for staged automation secrets. |
+| `--control-plane-recover-keys` | `GEOROUTE_CONTROL_PLANE_RECOVER_KEYS` | `""` | Replace administrator keys offline and exit. |
 | `--enable-pprof` | `GEOROUTE_ENABLE_PPROF` | `false` | Serve `/debug/pprof/` only on a loopback `--http-addr`. |
 | `--last-success-file` | `GEOROUTE_LAST_SUCCESS_FILE` | `/var/lib/georoute/last-success-<cc>` | Atomic timestamp marker checked by `/ready`. |
 | `--ready-max-age` | `GEOROUTE_READY_MAX_AGE` | `24h` | Maximum `last-success` age before `/ready` returns HTTP `503`. |
 | `--log-format` | `GEOROUTE_LOG_FORMAT` | `text` | Log encoding on stderr: `text` or `json`. |
 | `--log-level` | `GEOROUTE_LOG_LEVEL` | `info` | Minimum level: `debug`, `info`, `warn`, or `error`. |
+
+HTTP/REST is implemented and disabled by default. Set `--control-plane-http-addr` to a loopback address such as `127.0.0.1:9443`. The gRPC server (#55) and `grctl` (#60) are pending.
+
+Set a positive `--refresh-interval`, `--control-plane-state-dir`, `--control-plane-audience`, `--control-plane-tls-cert` and `--control-plane-tls-key`. Use `--control-plane-bootstrap-keys` on first start. Set `--control-plane-client-ca` to require client certificates. Stage automation keys in `--control-plane-secrets-dir`.
 
 A nonempty `--http-addr` requires a port and a positive `--refresh-interval`. Omit the address for a oneshot run.
 With `--enable-pprof`, specify an address in `127.0.0.0/8`, `[::1]` or the literal `localhost` with a numeric port.

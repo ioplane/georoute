@@ -279,3 +279,18 @@ func (s *Store) revoke(id string) error {
 
 	return nil
 }
+
+// KeyByID reads public key metadata including revocation time.
+func (s *Store) KeyByID(id string) (KeyRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failed {
+		return KeyRecord{}, failure(ReasonUnavailable)
+	}
+	for _, k := range s.state.Keys {
+		if id != "" && k.KeyID == id {
+			return k, nil
+		}
+	}
+	return KeyRecord{}, failure(ReasonNotFound)
+}

@@ -8,7 +8,7 @@ info:
     Each `operationId` equals the Protobuf method name. The server stream
     `WatchEvents` exists only in gRPC.
 
-    The contract is not implemented yet.
+    The HTTPS listener is disabled by default.
 
     Rules that a schema cannot express:
 

@@ -108,6 +108,7 @@ func CheckRepository(ctx context.Context, opts Options) (Report, error) {
 		return Report{}, err
 	}
 	report.Diagnostics = append(report.Diagnostics, archDiags...)
+	report.Diagnostics = append(report.Diagnostics, contractParity(root, files)...)
 
 	for _, rel := range files {
 		err = inspectTrackedFile(root, rel, &report)

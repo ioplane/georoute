@@ -10,7 +10,9 @@ template: "../templates/reference.md"
 
 This reference is for developers who implement the `georoute` control plane API and for authors of its clients. It defines each operation, header, limit, status and role of the API. Use it to implement a server or a client that meets the contract.
 
-> **Availability:** the API is not available yet. This document is the contract from issue #48. Issues #54, #49 and #55 implement it. Until then, use the [`georoute` CLI](../configuration.md).
+> **Availability:** HTTP/REST is implemented and disabled by default. Set `--control-plane-http-addr` to a loopback address such as `127.0.0.1:9443`. The gRPC server (#55) and `grctl` (#60) are pending.
+
+Set a positive `--refresh-interval`, `--control-plane-state-dir`, `--control-plane-audience`, `--control-plane-tls-cert` and `--control-plane-tls-key`. Use `--control-plane-bootstrap-keys` on first start. Set `--control-plane-client-ca` to require client certificates. Stage automation keys in `--control-plane-secrets-dir`.
 
 [ADR-0007](../adr/0007-control-plane-api-contract.md) gives the reasons for this contract. The words `must`, `must not` and `can` are normative.
 
@@ -307,7 +309,7 @@ One principal can use at most one quarter of the nonces and of the idempotency r
 
 The host owns the trust boundary for the registry. Restrict the state directory to the daemon user with mode `0700`. The store holds an exclusive lock on `.control-plane.lock`. It commits the registry and the pending local audit event to `state.json` together. On restart it completes the event in `audit.ndjson` and marks interrupted mutations as `outcome_unknown`. The snapshot limit is 128 MiB. A failed commit stops further requests until the store reopens.
 
-Each transport adapter derives the method and signed target from the same route. It passes the original body to `VerifyAndAuthorize`. For approvals, load the requester from the stored request. Only use the returned principal for registry changes. Call `BeginIdempotency` before checking mutable resource state and `CompleteIdempotency` before sending the response.
+Each transport adapter derives the method and signed target from the same route. It passes the original body to `VerifyAndAuthorizeRole`. For approvals, load the requester from the stored request. Only use the returned principal for registry changes. Call `BeginIdempotency` before checking mutable resource state and `CompleteIdempotency` before sending the response.
 
 ### Recover lost administrator keys
 

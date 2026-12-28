@@ -69,12 +69,14 @@ type baselineUpdate struct {
 
 type baselineBatch struct {
 	recordedAt time.Time
-	cycle      string
+	control    *daemonControl
 	state      *atomic.Pointer[breakerDir]
 	pinned     *breakerDir
 	dir        *fsio.PrivateDir
+	cycle      string
 	stateDir   string
 	updates    []baselineUpdate
+	dry        bool
 }
 
 func (b *baselineBatch) startCycle() {
@@ -138,6 +140,7 @@ func evaluateCovers(
 	if err != nil {
 		return baselineBatch{}, err
 	}
+	batch.control, batch.dry = f.control, f.DryRun
 	batch.updates, err = batch.evaluateKeys(f.breakerThresholds(), covers.breakerSlices(f), logger, m, churn)
 	if churn != nil {
 		churn.log(logger)
@@ -191,6 +194,9 @@ func (b *baselineBatch) evaluateKeys(
 			continue
 		}
 		decision, err := evaluateKey(cfg, key.prefixes, now, prev, readErr)
+		if b.control != nil {
+			b.control.observe(cfg, prev, &decision, b.dry)
+		}
 		recordBreaker(logger, m, path, decision)
 		if err != nil || !decision.Allowed {
 			blocked = errors.Join(blocked, fmt.Errorf("%w: %s: %s", errBreakerBlocked, path, decision.TripReason), err)

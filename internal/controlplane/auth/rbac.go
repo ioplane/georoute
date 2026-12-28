@@ -48,13 +48,17 @@ func PolicyFor(op Operation) (Policy, bool) {
 
 // Authorize checks role membership and separation of duties at principal scope.
 func Authorize(actor Principal, op Operation, requesterPrincipal string) error {
+	return authorize(actor, op, requesterPrincipal, false)
+}
+
+func authorize(actor Principal, op Operation, requesterPrincipal string, roleOnly bool) error {
 	p, ok := PolicyFor(op)
 	if !ok || !validPrincipal(actor.ID) || !actor.Role.Valid() ||
 		(actor.AuthScheme == AuthSchemeHKDFHMACSHA256 && actor.Role.IsAutomationForbidden()) ||
 		(p.Role != "" && actor.Role != p.Role && actor.Role != p.Alternate) {
 		return failure(ReasonPermissionDenied)
 	}
-	if p.SoD && (requesterPrincipal == "" || actor.ID == requesterPrincipal) {
+	if !roleOnly && p.SoD && (requesterPrincipal == "" || actor.ID == requesterPrincipal) {
 		return failure(ReasonSoDSamePrincipal)
 	}
 

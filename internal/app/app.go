@@ -56,6 +56,9 @@ func RunCLI(sigCtx context.Context, args []string, version string) int {
 			return 2
 		}
 	}
+	if !showVersion && flags.Control.RecoverKeys != "" {
+		return flags.Control.recover()
+	}
 	if err := flags.validateSignedDestination(); err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err) // fail-silent-ok: exits with failure
 
@@ -153,7 +156,8 @@ func executeRuntime(
 		rollbackFailed.Store(true)
 		stop()
 	})
-	if err = runCycles(runCtx, stop, flags.RefreshInterval, work, processLogger, hs, m); err != nil {
+	if err = serveCycles(runCtx, stop, flags, version, work, processLogger, hs, m,
+		&lastRunOK, &rollbackFailed); err != nil {
 		processLogger.Error("runtime failed", slog.String("err", err.Error()))
 
 		return 1
@@ -252,8 +256,14 @@ func buildCycleWork(
 		cycleCtx, cancel := context.WithTimeout(parentCtx, flags.RunTimeout)
 		defer cancel()
 
-		runID := telemetry.NewRunID()
-		traceID := telemetry.NewTraceID()
+		runID := telemetry.RunIDFromContext(parentCtx)
+		if runID == "" {
+			runID = telemetry.NewRunID()
+		}
+		traceID := telemetry.TraceIDFromContext(parentCtx)
+		if traceID == "" {
+			traceID = telemetry.NewTraceID()
+		}
 		spanID := telemetry.NewSpanID()
 		cycleCtx = telemetry.ContextWithTrace(telemetry.ContextWithRunID(cycleCtx, runID), traceID, spanID)
 		cycleLogger := telemetry.WithCycleCorrelation(processLogger, runID, traceID, spanID)
@@ -261,6 +271,9 @@ func buildCycleWork(
 		runErr := Run(cycleCtx, flags, version, cycleLogger, m)
 		if runErr == nil {
 			runErr = finishCycle(cycleCtx, flags, hs, nil)
+		}
+		if flags.control != nil {
+			defer flags.control.finish(runID, runErr)
 		}
 		if hs != nil {
 			hs.SetCycleFailed(runErr != nil)
@@ -557,6 +570,11 @@ func (ops targetOps) run(
 	if err = ctx.Err(); err != nil {
 		return fmt.Errorf("before target commit: %w", err)
 	}
+	if f.control != nil && !f.DryRun {
+		if err = f.control.consume(); err != nil {
+			return err
+		}
+	}
 	if err = ops.commitTarget(ctx, f, logger, m, covers, candidate, updates.beforeRename); err != nil {
 		return err
 	}
@@ -564,7 +582,13 @@ func (ops targetOps) run(
 		return nil
 	}
 
-	return persistBaselines(ctx, updates, ops.syncParent)
+	if err = persistBaselines(ctx, updates, ops.syncParent); err != nil {
+		return err
+	}
+	if f.control != nil {
+		return f.control.published(&f, covers)
+	}
+	return nil
 }
 
 func (ops targetOps) commitTarget(

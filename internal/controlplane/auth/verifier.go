@@ -37,6 +37,15 @@ type AuthResult struct {
 
 // VerifyAndAuthorize consumes a nonce only after successful verification.
 func (a Authenticator) VerifyAndAuthorize(req AuthRequest) (AuthResult, error) {
+	return a.verifyRequest(req, false)
+}
+
+// VerifyAndAuthorizeRole defers object authorization until after idempotency replay.
+func (a Authenticator) VerifyAndAuthorizeRole(req AuthRequest) (AuthResult, error) {
+	return a.verifyRequest(req, true)
+}
+
+func (a Authenticator) verifyRequest(req AuthRequest, roleOnly bool) (AuthResult, error) {
 	if len(req.Body) > MaxBodyBytes {
 		return AuthResult{}, failure(ReasonPayloadTooLarge)
 	}
@@ -46,6 +55,11 @@ func (a Authenticator) VerifyAndAuthorize(req AuthRequest) (AuthResult, error) {
 	p, ok := PolicyFor(req.Operation)
 	if !ok {
 		return AuthResult{}, failure(ReasonPermissionDenied)
+	}
+	if roleOnly && p.Mutation() {
+		if err := requireIdentity(req); err != nil {
+			return AuthResult{}, err
+		}
 	}
 	h, err := ParseHeaders(req.Headers, p.Mutation())
 	if err != nil {
@@ -69,10 +83,25 @@ func (a Authenticator) VerifyAndAuthorize(req AuthRequest) (AuthResult, error) {
 		return AuthResult{}, failure(ReasonAuthenticationFailed)
 	}
 
-	return a.check(req, h, p, now)
+	return a.check(req, h, p, now, roleOnly)
 }
 
-func (a Authenticator) check(req AuthRequest, h ParsedHeaders, p Policy, now time.Time) (AuthResult, error) {
+func requireIdentity(req AuthRequest) error {
+	fields, err := collectHeaders(req.Headers)
+	if err != nil {
+		return err
+	}
+	for _, field := range []string{"key-id", "signature", "auth-scheme", "timestamp", "nonce"} {
+		if fields[headerPrefix+field] == "" {
+			return failure(ReasonAuthenticationFailed)
+		}
+	}
+	return nil
+}
+
+func (a Authenticator) check(req AuthRequest, h ParsedHeaders, p Policy,
+	now time.Time, roleOnly bool,
+) (AuthResult, error) {
 	s := a.Store
 	key, ok := s.active(h.KeyID)
 	if !ok || key.AuthScheme != h.AuthScheme || req.SignedOperation == "" {
@@ -91,7 +120,7 @@ func (a Authenticator) check(req AuthRequest, h ParsedHeaders, p Policy, now tim
 		return AuthResult{}, err
 	}
 	actor := Principal{ID: key.Principal, Role: key.Role, KeyID: key.KeyID, AuthScheme: key.AuthScheme}
-	if err = Authorize(actor, req.Operation, req.RequesterPrincipal); err != nil {
+	if err = authorize(actor, req.Operation, req.RequesterPrincipal, roleOnly); err != nil {
 		return AuthResult{}, s.denied(req, actor, p, now, err)
 	}
 
