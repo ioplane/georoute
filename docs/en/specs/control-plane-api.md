@@ -302,7 +302,12 @@ One principal can use at most one quarter of the nonces and of the idempotency r
 - If the store is full, damaged or unavailable, the server must reject the request with `UNAVAILABLE`.
 - The first two `key-admin` keys come from a bootstrap file on the host. The [ADR](../adr/0007-control-plane-api-contract.md#8-provision-the-first-keys-on-the-host) defines the file rules.
 - The host provisions the HMAC keys of automation. The API never accepts or returns them.
-- Issue #54 defines the syntax of the key files and the directory of the automation secrets.
+- Use the same JSON format for bootstrap and recovery. The root object has one member, `keys`, an array of objects. Each entry requires `key_id`, `principal`, `role` (`key-admin`), `auth_scheme` (`ed25519`) and `public_key` (one OpenSSH public key). Use a unique key ID and public key for each entry. The parser rejects duplicate and unknown members.
+- Set `StoreOptions.SecretsDir` to the host directory for incoming automation keys. Write 64 hexadecimal digits and an optional final LF to `<request_id>.key`. Approval copies the key to `<storeDir>/secrets/<key_id>.key`. Revocation removes this copy. The host administrator controls the input file.
+
+The host owns the trust boundary for the registry. Restrict the state directory to the daemon user with mode `0700`. The store holds an exclusive lock on `.control-plane.lock`. It commits the registry and the pending local audit event to `state.json` together. On restart it completes the event in `audit.ndjson` and marks interrupted mutations as `outcome_unknown`. The snapshot limit is 128 MiB. A failed commit stops further requests until the store reopens.
+
+Each transport adapter derives the method and signed target from the same route. It passes the original body to `VerifyAndAuthorize`. For approvals, load the requester from the stored request. Only use the returned principal for registry changes. Call `BeginIdempotency` before checking mutable resource state and `CompleteIdempotency` before sending the response.
 
 ### Recover lost administrator keys
 

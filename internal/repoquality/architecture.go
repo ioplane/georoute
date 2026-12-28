@@ -21,26 +21,28 @@ const (
 
 	moduleImportPrefix = "github.com/ioplane/georoute/"
 
-	pkgCmdCIMetadata  = "cmd/cimetadata"
-	pkgCmdGeoroute    = "cmd/georoute"
-	pkgCmdRepoQuality = "cmd/repoquality"
-	pkgApp            = "internal/app"
-	pkgBGPTools       = "internal/bgptools"
-	pkgCover          = "internal/cover"
-	pkgExtras         = "internal/extras"
-	pkgFRR            = "internal/frr"
-	pkgFSIO           = "internal/fsio"
-	pkgOcserv         = "internal/ocserv"
-	pkgGoBGP          = "internal/gobgp"
-	pkgIOSXE          = "internal/iosxe"
-	pkgIPIntel        = "internal/ipintel"
-	pkgManifest       = "internal/manifest"
-	pkgProvenance     = "internal/provenance"
-	pkgProviders      = "internal/providers"
-	pkgRepoQuality    = "internal/repoquality"
-	pkgRIPE           = "internal/ripe"
-	pkgSourceHTTP     = "internal/sourcehttp"
-	pkgTelemetry      = "internal/telemetry"
+	pkgAPIGen           = "api/gen/georoute/v1"
+	pkgControlPlaneAuth = "internal/controlplane/auth"
+	pkgCmdCIMetadata    = "cmd/cimetadata"
+	pkgCmdGeoroute      = "cmd/georoute"
+	pkgCmdRepoQuality   = "cmd/repoquality"
+	pkgApp              = "internal/app"
+	pkgBGPTools         = "internal/bgptools"
+	pkgCover            = "internal/cover"
+	pkgExtras           = "internal/extras"
+	pkgFRR              = "internal/frr"
+	pkgFSIO             = "internal/fsio"
+	pkgOcserv           = "internal/ocserv"
+	pkgGoBGP            = "internal/gobgp"
+	pkgIOSXE            = "internal/iosxe"
+	pkgIPIntel          = "internal/ipintel"
+	pkgManifest         = "internal/manifest"
+	pkgProvenance       = "internal/provenance"
+	pkgProviders        = "internal/providers"
+	pkgRepoQuality      = "internal/repoquality"
+	pkgRIPE             = "internal/ripe"
+	pkgSourceHTTP       = "internal/sourcehttp"
+	pkgTelemetry        = "internal/telemetry"
 )
 
 // allowedInternalImports defines the executable ADR-0003 4-tier dependency DAG:
@@ -51,9 +53,11 @@ const (
 //   - Tier 3 (Command Entrypoints): cmd/georoute, cmd/repoquality, cmd/cimetadata
 func allowedInternalImports() map[string][]string {
 	return map[string][]string{
-		pkgCmdCIMetadata:  {},
-		pkgCmdGeoroute:    {pkgApp},
-		pkgCmdRepoQuality: {pkgRepoQuality},
+		pkgAPIGen:           {},
+		pkgControlPlaneAuth: {pkgFSIO, pkgManifest},
+		pkgCmdCIMetadata:    {},
+		pkgCmdGeoroute:      {pkgApp},
+		pkgCmdRepoQuality:   {pkgRepoQuality},
 		pkgApp: {
 			pkgBGPTools,
 			pkgCover,
