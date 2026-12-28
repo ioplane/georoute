@@ -31,7 +31,7 @@ flowchart LR
     Index --> Dec["Решения"]
     Arch --> ArchDocs["Обзор, потоковая обработка, модель угроз"]
     Ops --> OpsDocs["Развёртывание, Helm, runbook, манифесты, замеры, релизы"]
-    Ref --> RefDocs["Конфигурация, наблюдаемость, источники, IP intelligence, circuit breaker, GoBGP Schema v2, split-tunnel для ocserv, глоссарий"]
+    Ref --> RefDocs["Конфигурация, наблюдаемость, источники, IP intelligence, circuit breaker, GoBGP Schema v2, split-tunnel для ocserv, CLI grctl, глоссарий"]
     Std --> StdDocs["Документация, именование, стиль кода, шаблоны"]
     Dec --> DecDocs["Реестры ADR и RFC"]
 ```
@@ -66,6 +66,7 @@ flowchart LR
 | Изучить контракт circuit breaker для деградации покрытия префиксов | [circuit-breaker.md](circuit-breaker.md) |
 | Найти поля, флаги и правила проверки фида GoBGP Schema v2 | [specs/gobgp-feed-schema-v2.md](specs/gobgp-feed-schema-v2.md) |
 | Найти директивы, флаги и бюджеты маршрутов split-tunnel для ocserv | [specs/ocserv-split-tunnel.md](specs/ocserv-split-tunnel.md) |
+| Найти запланированные команды, конфигурацию и коды выхода `grctl` | [specs/grctl-cli.md](specs/grctl-cli.md) |
 | Уточнить термины и сокращения проекта | [glossary.md](glossary.md) |
 
 ## Стандарты и шаблоны
@@ -87,8 +88,9 @@ flowchart LR
 | Узнать, почему проект записывает решения | [ADR-0001](adr/0001-record-architecture-decisions.md) |
 | Узнать, почему анонсы BGP отделены от маршрутизации по политикам | [ADR-0002](adr/0002-separate-bgp-origin-from-nftables-pbr.md) |
 | Узнать, почему пакеты образуют четыре уровня | [ADR-0003](adr/0003-adopt-vertical-slice-package-architecture.md) |
-| Узнать, почему Schema v2 публикует группы политик (предложено) | [ADR-0004](adr/0004-gobgp-feed-schema-v2-multi-policy.md) |
-| Узнать, почему GeoRoute создаёт только маршрутные профили ocserv с опциональной подписью (предложено) | [ADR-0005](adr/0005-ocserv-split-tunnel-export-contract.md) |
+| Узнать, почему Schema v2 публикует группы политик (принято) | [ADR-0004](adr/0004-gobgp-feed-schema-v2-multi-policy.md) |
+| Узнать, почему GeoRoute создаёт только маршрутные профили ocserv с опциональной подписью (принято) | [ADR-0005](adr/0005-ocserv-split-tunnel-export-contract.md) |
+| Узнать, почему операторский CLI `grctl` — отдельный бинарный файл (предложено) | [ADR-0006](adr/0006-grctl-operator-cli-architecture.md) |
 | Предложить сквозное изменение архитектуры (RFC) | [rfc/README.md](rfc/README.md) |
 
 Английская версия документации расположена зеркально в [../en/index.md](../en/index.md).

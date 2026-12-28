@@ -48,16 +48,17 @@ stateDiagram-v2
 | [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) | Декомпозиция монолитного пакета на четырёхуровневые вертикальные срезы | Принято | 2026-12-26 |
 | [ADR-0004](0004-gobgp-feed-schema-v2-multi-policy.md) | Публикуйте группы политик в фиде GoBGP Schema v2 | Принято | 2026-12-28 |
 | [ADR-0005](0005-ocserv-split-tunnel-export-contract.md) | Экспортируйте маршруты split-tunnel для ocserv подписанным профилем в режиме render | Принято | 2026-12-28 |
+| [ADR-0006](0006-grctl-operator-cli-architecture.md) | Собирайте операторский CLI grctl отдельным бинарным файлом поверх единого контракта Protobuf | Предложено | 2026-12-28 |
 
-Следующий свободный номер — `0006`.
+Следующий свободный номер — `0007`.
 
 ## Создание записи
 
 1. Скопируйте [шаблон ADR](../templates/adr.md) на обоих языках из корня репозитория. Замените имя из примера:
 
    ```bash
-   cp docs/en/templates/adr.md docs/en/adr/0006-example-decision.md
-   cp docs/ru/templates/adr.md docs/ru/adr/0006-example-decision.md
+   cp docs/en/templates/adr.md docs/en/adr/0007-example-decision.md
+   cp docs/ru/templates/adr.md docs/ru/adr/0007-example-decision.md
    ```
 
 2. Замените содержание примера и удалите все указания.
