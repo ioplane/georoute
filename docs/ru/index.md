@@ -31,7 +31,7 @@ flowchart LR
     Index --> Dec["Решения"]
     Arch --> ArchDocs["Обзор, потоковая обработка, модель угроз"]
     Ops --> OpsDocs["Развёртывание, Helm, runbook, манифесты, замеры, релизы"]
-    Ref --> RefDocs["Конфигурация, наблюдаемость, источники, IP intelligence, circuit breaker, GoBGP Schema v2, split-tunnel для ocserv, CLI grctl, глоссарий"]
+    Ref --> RefDocs["Конфигурация, наблюдаемость, источники, IP intelligence, circuit breaker, GoBGP Schema v2, split-tunnel для ocserv, CLI grctl, control plane API, глоссарий"]
     Std --> StdDocs["Документация, именование, стиль кода, шаблоны"]
     Dec --> DecDocs["Реестры ADR и RFC"]
 ```
@@ -67,6 +67,7 @@ flowchart LR
 | Найти поля, флаги и правила проверки фида GoBGP Schema v2 | [specs/gobgp-feed-schema-v2.md](specs/gobgp-feed-schema-v2.md) |
 | Найти директивы, флаги и бюджеты маршрутов split-tunnel для ocserv | [specs/ocserv-split-tunnel.md](specs/ocserv-split-tunnel.md) |
 | Найти запланированные команды, конфигурацию и коды выхода `grctl` | [specs/grctl-cli.md](specs/grctl-cli.md) |
+| Найти запланированные операции, роли и ошибки control plane API | [specs/control-plane-api.md](specs/control-plane-api.md) |
 | Уточнить термины и сокращения проекта | [glossary.md](glossary.md) |
 
 ## Стандарты и шаблоны
@@ -91,6 +92,7 @@ flowchart LR
 | Узнать, почему Schema v2 публикует группы политик (принято) | [ADR-0004](adr/0004-gobgp-feed-schema-v2-multi-policy.md) |
 | Узнать, почему GeoRoute создаёт только маршрутные профили ocserv с опциональной подписью (принято) | [ADR-0005](adr/0005-ocserv-split-tunnel-export-contract.md) |
 | Узнать, почему операторский CLI `grctl` — отдельный бинарный файл (предложено) | [ADR-0006](adr/0006-grctl-operator-cli-architecture.md) |
+| Узнать, почему у control plane API два транспорта и один путь политики (предложено) | [ADR-0007](adr/0007-control-plane-api-contract.md) |
 | Предложить сквозное изменение архитектуры (RFC) | [rfc/README.md](rfc/README.md) |
 
 Английская версия документации расположена зеркально в [../en/index.md](../en/index.md).

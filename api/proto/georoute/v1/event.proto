@@ -1,0 +1,66 @@
+syntax = "proto3";
+
+package georoute.v1;
+
+import "georoute/v1/auth.proto";
+import "georoute/v1/breaker.proto";
+import "georoute/v1/run.proto";
+import "georoute/v1/types.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/ioplane/georoute/api/gen/georoute/v1;georoutev1";
+
+// EventType selects a group of events.
+enum EventType {
+  EVENT_TYPE_UNSPECIFIED = 0;
+  EVENT_TYPE_CYCLE = 1;
+  EVENT_TYPE_BREAKER = 2;
+  EVENT_TYPE_TARGET = 3;
+  EVENT_TYPE_KEY = 4;
+}
+
+// BreakerEvent reports a decision or a change of an override request.
+message BreakerEvent {
+  BreakerKey key = 1;
+  // Absent if the event reports only an override request.
+  BreakerDecision decision = 2;
+  // Empty if the event reports only a decision.
+  string override_request_id = 3;
+  OverrideState override_state = 4;
+}
+
+// KeyEvent reports a change of a key. A viewer can read events, so the message
+// omits the principal, the role and the public key.
+message KeyEvent {
+  // Empty before approval.
+  string key_id = 1;
+  KeyState state = 2;
+}
+
+// Event is one change of the server state.
+message Event {
+  // Server-assigned UUID.
+  string event_id = 1;
+  EventType type = 2;
+  google.protobuf.Timestamp occurred_at = 3;
+  // Empty for a key event.
+  string country = 4;
+  oneof payload {
+    Run run = 5;
+    BreakerEvent breaker = 6;
+    Target target = 7;
+    KeyEvent key = 8;
+  }
+}
+
+message WatchEventsRequest {
+  // Empty selects each served country. A country filter does not exclude key
+  // events.
+  string country = 1;
+  // Empty selects each type. EVENT_TYPE_UNSPECIFIED and duplicates are invalid.
+  repeated EventType types = 2;
+}
+
+message WatchEventsResponse {
+  Event event = 1;
+}

@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1496 600" role="img" aria-labelledby="title desc" font-family="system-ui, -apple-system, Segoe UI, sans-serif">
+  <title id="title">georoute control plane API trust boundaries</title>
+  <desc id="desc">A control request moves through five zones: the clients, the transport guard, the authentication and policy boundary, the narrow operations interface between internal/controlplane and internal/app, and the protected execution of target changes.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M0 0 L10 5 L0 10 z" fill="#0f4c81"/>
+    </marker>
+    <style>
+      .zone { fill: #ffffff; stroke-width: 2; }
+      .sub { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1; }
+      .h1 { font-size: 22px; font-weight: 700; fill: #0f172a; }
+      .z { font-size: 14px; font-weight: 700; }
+      .h3 { font-size: 12px; font-weight: 700; fill: #0f172a; }
+      .t { font-size: 12px; fill: #475569; }
+      .s { font-size: 11px; fill: #475569; }
+      .m { font-size: 11px; fill: #0f172a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .flow { fill: none; stroke: #0f4c81; stroke-width: 2.5; }
+    </style>
+  </defs>
+  <rect width="1496" height="600" fill="#f8fafc"/>
+  <text class="h1" x="24" y="38">Control plane API trust boundaries</text>
+  <text class="t" x="24" y="62">A request crosses each boundary only after all checks of the previous zone pass.</text>
+
+  <rect class="zone" x="24" y="84" width="264" height="416" rx="8" stroke="#b91c1c"/>
+  <text class="z" x="40" y="110" fill="#b91c1c">Zone C0: clients</text>
+  <text class="s" x="40" y="128">Untrusted until authenticated</text>
+  <rect class="sub" x="40" y="140" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="160">Operator with grctl</text>
+  <text class="s" x="52" y="178">Ed25519 request signature</text>
+  <rect class="sub" x="40" y="196" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="216">Operator key source</text>
+  <text class="s" x="52" y="234">ssh-agent or encrypted file</text>
+  <rect class="sub" x="40" y="252" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="272">Automation job</text>
+  <text class="s" x="52" y="290">HKDF-SHA-256, HMAC-SHA-256</text>
+  <rect class="sub" x="40" y="308" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="328">Remote access</text>
+  <text class="s" x="52" y="346">gRPC or HTTP/REST</text>
+  <rect class="sub" x="40" y="364" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="384">Local access</text>
+  <text class="s" x="52" y="402">gRPC over a Unix socket</text>
+  <rect class="sub" x="40" y="420" width="232" height="48" rx="5"/>
+  <text class="h3" x="52" y="440">Server check by the client</text>
+  <text class="s" x="52" y="458">Pinned CA, no system trust store</text>
+
+  <path class="flow" d="M288 292 H318" marker-end="url(#arrow)"/>
+
+  <rect class="zone" x="320" y="84" width="264" height="416" rx="8" stroke="#b45309"/>
+  <text class="z" x="336" y="110" fill="#b45309">Zone C1: transport guard</text>
+  <text class="s" x="336" y="128">Work before authentication</text>
+  <rect class="sub" x="336" y="140" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="160">TLS 1.3 only</text>
+  <text class="s" x="348" y="178">No early data, no cleartext</text>
+  <rect class="sub" x="336" y="196" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="216">Optional mTLS</text>
+  <text class="s" x="348" y="234">Does not replace the signature</text>
+  <rect class="sub" x="336" y="252" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="272">Local Unix socket</text>
+  <text class="s" x="348" y="290">Mode 0660 or 0600, peercred</text>
+  <rect class="sub" x="336" y="308" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="328">Size limits</text>
+  <text class="s" x="348" y="346">Body 64 KiB, headers 16 KiB</text>
+  <rect class="sub" x="336" y="364" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="384">Load limits</text>
+  <text class="s" x="348" y="402">Connections, rate, deadlines</text>
+  <rect class="sub" x="336" y="420" width="232" height="48" rx="5"/>
+  <text class="h3" x="348" y="440">No content encoding</text>
+  <text class="s" x="348" y="458">Digest covers received bytes</text>
+
+  <path class="flow" d="M584 292 H614" marker-end="url(#arrow)"/>
+
+  <rect class="zone" x="616" y="84" width="264" height="416" rx="8" stroke="#0f4c81"/>
+  <text class="z" x="632" y="110" fill="#0f4c81">Zone C2: auth and policy</text>
+  <text class="s" x="632" y="128">One code path for all transports</text>
+  <rect class="sub" x="632" y="140" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="160">Duplicate headers rejected</text>
+  <text class="m" x="644" y="178">X-Georoute-*</text>
+  <rect class="sub" x="632" y="196" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="216">Signed envelope</text>
+  <text class="s" x="644" y="234">RFC 8785 JCS, 60 s time window</text>
+  <rect class="sub" x="632" y="252" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="272">Atomic replay guard</text>
+  <text class="m" x="644" y="290">(key_id, nonce)</text>
+  <rect class="sub" x="632" y="308" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="328">Unified RBAC and SoD</text>
+  <text class="s" x="644" y="346">Approver is not the requester</text>
+  <rect class="sub" x="632" y="364" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="384">Idempotency record</text>
+  <text class="m" x="644" y="402">key, body, wire_protocol</text>
+  <rect class="sub" x="632" y="420" width="232" height="48" rx="5"/>
+  <text class="h3" x="644" y="440">Audit log</text>
+  <text class="s" x="644" y="458">Each mutation and each denial</text>
+
+  <path class="flow" d="M880 292 H910" marker-end="url(#arrow)"/>
+
+  <rect class="zone" x="912" y="84" width="264" height="416" rx="8" stroke="#6d28d9"/>
+  <text class="z" x="928" y="110" fill="#6d28d9">Zone C3: operations</text>
+  <text class="s" x="928" y="128">Narrow Go interface</text>
+  <rect class="sub" x="928" y="140" width="232" height="84" rx="5"/>
+  <text class="h3" x="940" y="160">Tier 1 slice</text>
+  <text class="m" x="940" y="178">internal/controlplane</text>
+  <text class="s" x="940" y="196">Defines Operations</text>
+  <text class="s" x="940" y="213">Never imports internal/app</text>
+  <path class="flow" d="M1044 224 V250" marker-end="url(#arrow)"/>
+  <rect class="sub" x="928" y="252" width="232" height="84" rx="5"/>
+  <text class="h3" x="940" y="272">Tier 2 composition</text>
+  <text class="m" x="940" y="290">internal/app</text>
+  <text class="s" x="940" y="308">Implements Operations</text>
+  <text class="s" x="940" y="325">Runs each routing change</text>
+  <rect class="sub" x="928" y="344" width="232" height="66" rx="5"/>
+  <text class="h3" x="940" y="364">Typed values only</text>
+  <text class="s" x="940" y="382">No path, command or flag</text>
+  <text class="s" x="940" y="399">comes from a request</text>
+  <rect class="sub" x="928" y="420" width="232" height="48" rx="5"/>
+  <text class="h3" x="940" y="440">State store</text>
+  <text class="s" x="940" y="458">One writer, survives a restart</text>
+
+  <path class="flow" d="M1176 292 H1206" marker-end="url(#arrow)"/>
+
+  <rect class="zone" x="1208" y="84" width="264" height="416" rx="8" stroke="#0d9488"/>
+  <text class="z" x="1224" y="110" fill="#0d9488">Zone C4: execution</text>
+  <text class="s" x="1224" y="128">Protected data and targets</text>
+  <rect class="sub" x="1224" y="140" width="232" height="66" rx="5"/>
+  <text class="h3" x="1236" y="160">Exclusive locks (flock)</text>
+  <text class="s" x="1236" y="178">Country lock and shared FRR lock</text>
+  <text class="m" x="1236" y="195">.georoute-frr.lock</text>
+  <rect class="sub" x="1224" y="214" width="232" height="66" rx="5"/>
+  <text class="h3" x="1236" y="234">Circuit breaker</text>
+  <text class="s" x="1236" y="252">Runs before each target commit</text>
+  <text class="s" x="1236" y="269">Override binds one digest</text>
+  <rect class="sub" x="1224" y="288" width="232" height="66" rx="5"/>
+  <text class="h3" x="1236" y="308">Atomic signed pair</text>
+  <text class="m" x="1236" y="326">commitPair</text>
+  <text class="s" x="1236" y="343">Rollback on failure</text>
+  <rect class="sub" x="1224" y="362" width="232" height="48" rx="5"/>
+  <text class="h3" x="1236" y="382">IOS XE transaction</text>
+  <text class="s" x="1236" y="400">Revert timer and postcheck</text>
+  <rect class="sub" x="1224" y="420" width="232" height="48" rx="5"/>
+  <text class="h3" x="1236" y="440">FRR and nftables</text>
+  <text class="s" x="1236" y="458">Syntax check, then rollback path</text>
+
+  <rect x="24" y="520" width="1448" height="56" rx="8" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <rect x="24" y="520" width="6" height="56" fill="#b91c1c"/>
+  <text class="h3" x="48" y="544">Fail-closed rule</text>
+  <text class="t" x="48" y="564">A failed check stops the request. A full or unavailable state store rejects it. No request from Zone C0 can reach Zone C4 directly.</text>
+</svg>

@@ -1,0 +1,154 @@
+syntax = "proto3";
+
+package georoute.v1;
+
+import "georoute/v1/types.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/ioplane/georoute/api/gen/georoute/v1;georoutev1";
+
+// RunState is the state of one source-to-target cycle.
+enum RunState {
+  RUN_STATE_UNSPECIFIED = 0;
+  // The server stored the run. The cycle has not started.
+  RUN_STATE_ACCEPTED = 1;
+  RUN_STATE_RUNNING = 2;
+  RUN_STATE_SUCCEEDED = 3;
+  // The circuit breaker blocked the target update.
+  RUN_STATE_BLOCKED = 4;
+  RUN_STATE_FAILED = 5;
+}
+
+// TargetMode states whether a target changes a router or only writes output.
+enum TargetMode {
+  TARGET_MODE_UNSPECIFIED = 0;
+  TARGET_MODE_APPLY = 1;
+  TARGET_MODE_RENDER = 2;
+}
+
+// Run is one source-to-target cycle.
+message Run {
+  // Server-assigned UUID.
+  string run_id = 1;
+  string country = 2;
+  TargetKind target = 3;
+  bool dry_run = 4;
+  RunState state = 5;
+  // Set only in the states blocked and failed.
+  ErrorReason failure_reason = 6;
+  google.protobuf.Timestamp accepted_at = 7;
+  google.protobuf.Timestamp started_at = 8;
+  google.protobuf.Timestamp finished_at = 9;
+  // Set after the server calculates the candidate cover.
+  optional uint32 ipv4_prefixes = 10;
+  optional uint32 ipv6_prefixes = 11;
+}
+
+// Target is one configured routing target.
+message Target {
+  TargetKind target = 1;
+  string country = 2;
+  string instance = 3;
+  TargetMode mode = 4;
+  // Absent before the first cycle of this target.
+  Run last_run = 5;
+  // Absent before the first successful commit.
+  google.protobuf.Timestamp last_commit_at = 6;
+}
+
+// CountryStatus is the state of one served country.
+message CountryStatus {
+  string country = 1;
+  bool ready = 2;
+  uint32 ipv4_prefixes = 3;
+  uint32 ipv6_prefixes = 4;
+  // Absent before the first successful cycle.
+  google.protobuf.Timestamp last_success_at = 5;
+  // Absent before the first cycle.
+  Run last_run = 6;
+  // At most 1000 items, as in ListTargetsResponse.
+  repeated Target targets = 7;
+}
+
+// Prefix is one published prefix.
+message Prefix {
+  // Canonical CIDR notation.
+  string prefix = 1;
+  AddressFamily family = 2;
+  // POLICY_GROUP_AGGREGATE if the source has no policy groups.
+  PolicyGroup policy = 3;
+}
+
+message GetHealthRequest {}
+
+message GetHealthResponse {
+  bool live = 1;
+  bool ready = 2;
+  google.protobuf.Timestamp checked_at = 3;
+}
+
+message GetStatusRequest {
+  // Empty selects each served country.
+  string country = 1;
+}
+
+message GetStatusResponse {
+  repeated CountryStatus items = 1;
+}
+
+message StartRunRequest {
+  string country = 1;
+  TargetKind target = 2;
+  bool dry_run = 3;
+  // 1 to 256 characters without control characters.
+  string reason = 4;
+}
+
+message StartRunResponse {
+  Run run = 1;
+}
+
+message GetRunRequest {
+  string run_id = 1;
+}
+
+message GetRunResponse {
+  Run run = 1;
+}
+
+message ListPrefixesRequest {
+  // Required.
+  string country = 1;
+  AddressFamily family = 2;
+  // POLICY_GROUP_AGGREGATE is not a valid filter.
+  PolicyGroup policy = 3;
+  // 1 to 1000. 0 selects the default of 100.
+  uint32 limit = 4;
+  // Opaque value from the previous page, at most 512 characters.
+  string cursor = 5;
+}
+
+message ListPrefixesResponse {
+  repeated Prefix items = 1;
+  // Empty on the last page.
+  string next_cursor = 2;
+  // Cycle that committed this snapshot. Each page of one listing has the same
+  // value.
+  string run_id = 3;
+}
+
+message ListTargetsRequest {}
+
+message ListTargetsResponse {
+  // At most 1000 items. The daemon configuration defines the targets. The daemon
+  // does not start if it configures more than 1000 targets.
+  repeated Target items = 1;
+}
+
+message GetTargetRequest {
+  TargetKind target = 1;
+}
+
+message GetTargetResponse {
+  Target target = 1;
+}

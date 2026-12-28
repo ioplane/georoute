@@ -38,7 +38,7 @@ stateDiagram-v2
 ## Контекст
 
 - Операторы управляют `georoute` флагами процесса, а состояние читают из журналов, проб и метрик. В репозитории нет интерфейса удалённого управления.
-- Задача #48 определяет сервер control plane. Задача #59 определяет этот контракт. Задачи #60 и #61 реализуют CLI.
+- Задача #48 определяет контракт control plane API. Сервер реализуют задачи #54, #49 и #55. Задача #59 определяет этот контракт. Задачи #60 и #61 реализуют CLI.
 - Пакетов `cmd/grctl`, `internal/grctl` и `internal/controlplane/client` ещё нет.
 - `georoute` работает на выходных узлах с доступом к FRR и `nftables`. Каждая новая зависимость увеличивает поверхность атаки.
 - [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) определяет четыре уровня пакетов. Он относит `internal/cover`, `internal/manifest` и `internal/fsio` к Tier 0, а `internal/extras` — к Tier 1.
@@ -97,7 +97,7 @@ flowchart TD
 |---|---|---|
 | `cmd/grctl` | 3 | `internal/grctl` |
 | `internal/grctl` | 2 | `internal/controlplane/client`, `internal/fsio`, `internal/manifest`, `internal/cover`, `internal/extras` |
-| `internal/controlplane/client` | 1 | Сгенерированный пакет Protobuf из задачи #48 |
+| `internal/controlplane/client` | 1 | `api/gen/georoute/v1`, сгенерированный пакет Protobuf из задачи #54 |
 
 `internal/extras` разбирает файлы CIDR. Это срез источника уровня Tier 1, но он не использует сеть. Эта запись не меняет его уровень.
 
@@ -112,11 +112,11 @@ flowchart TD
 - `internal/provenance`
 - `internal/telemetry`
 
-Задача #48 владеет сгенерированным пакетом Protobuf и добавляет его в манифест импортов.
+Задача, которая первой добавляет код Go пакета, регистрирует его в манифесте импортов. Задача #48 владеет файлами Protobuf и не добавляет код Go. Задача #54 генерирует `api/gen/georoute/v1` и регистрирует его. Пакеты сервера перечисляет [ADR-0007](0007-control-plane-api-contract.md).
 
 Границу должны защищать две проверки:
 
-1. Задача #60 добавляет три пакета в манифест импортов [architecture.go](../../../internal/repoquality/architecture.go).
+1. Задача #60 добавляет `cmd/grctl`, `internal/grctl` и `internal/controlplane/client` в манифест импортов [architecture.go](../../../internal/repoquality/architecture.go).
 2. Задача #60 добавляет в `cmd/repoquality` проверку на Go, которая читает `go list -deps`. Проверка завершается ошибкой, если `grctl` достигает запрещённого пакета.
 
 Та же проверка завершается ошибкой, если `cmd/georoute` достигает библиотеки CLI. Она написана на Go, потому что репозиторий запрещает конвейеры shell в CI. Она должна выполняться для `linux/amd64` и `linux/arm64` с теми же значениями `CGO_ENABLED=0`, `GOOS` и `GOARCH`, что и сборка.
@@ -212,11 +212,13 @@ CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o build/windows-arm64/grctl.ex
 - **Сопровождение:** сопровождающие следят за уведомлениями безопасности новых модулей.
 - **Сопровождение:** [.goreleaser.yml](../../../.goreleaser.yml) требует новых записей сборки для `grctl`. Сейчас в нём нет сборки для Windows.
 
-Диаграмма `threat-model-boundaries.svg` показывает текущие зоны доверия `georoute`, от Zone 0 до Zone 3. Зоны доверия control plane на ней нет.
-
-Задача #48 должна добавить эту зону в модель угроз. Она должна либо обновить `threat-model-boundaries.svg`, либо добавить `control-plane-trust-boundaries.svg`. Эта запись не должна переходить из `proposed` в `accepted`, пока такой диаграммы нет в репозитории.
+Первая диаграмма показывает текущие зоны доверия `georoute`, от Zone 0 до Zone 3.
 
 ![Границы доверия georoute](../../assets/threat-model-boundaries.svg)
+
+Вторая диаграмма, из задачи #48, показывает зоны control plane, от Zone C0 до Zone C4. `grctl` находится в Zone C0. Эта запись не должна переходить из `proposed` в `accepted`, пока этой диаграммы нет в ветке `main`.
+
+![Границы доверия control plane API georoute](../../assets/control-plane-trust-boundaries.svg)
 
 ## Альтернативы
 

@@ -1,0 +1,171 @@
+syntax = "proto3";
+
+package georoute.v1;
+
+import "georoute/v1/types.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/ioplane/georoute/api/gen/georoute/v1;georoutev1";
+
+// BreakerReason is the reason of a circuit breaker decision. In JSON it keeps
+// underscores, for example drop_ratio_exceeded.
+enum BreakerReason {
+  BREAKER_REASON_UNSPECIFIED = 0;
+  BREAKER_REASON_NONE = 1;
+  BREAKER_REASON_FAMILY_MISMATCH = 2;
+  BREAKER_REASON_CORRUPT_BASELINE = 3;
+  BREAKER_REASON_EMPTY_NEXT = 4;
+  BREAKER_REASON_COLD_START = 5;
+  BREAKER_REASON_STALE_BASELINE = 6;
+  BREAKER_REASON_DROP_RATIO_EXCEEDED = 7;
+  BREAKER_REASON_CHURN_RATIO_EXCEEDED = 8;
+}
+
+// OverrideState is the state of an override request.
+enum OverrideState {
+  OVERRIDE_STATE_UNSPECIFIED = 0;
+  OVERRIDE_STATE_PENDING = 1;
+  OVERRIDE_STATE_APPROVED = 2;
+  OVERRIDE_STATE_REJECTED = 3;
+  // A cycle used the approval. The approval has no further effect.
+  OVERRIDE_STATE_CONSUMED = 4;
+  OVERRIDE_STATE_EXPIRED = 5;
+}
+
+// BreakerThresholds contains the active limits.
+message BreakerThresholds {
+  // Fraction "num/den".
+  string max_drop_ratio = 1;
+  // Fraction "num/den". Absent if the limit is disabled.
+  optional string max_churn_ratio = 2;
+  // 0 disables the limit.
+  uint32 max_baseline_age_seconds = 3;
+}
+
+// BreakerDecision is the last evaluation of one key.
+message BreakerDecision {
+  bool allowed = 1;
+  bool overridden = 2;
+  BreakerReason reason = 3;
+  // Fraction "num/den". Absent if no baseline exists.
+  optional string drop_ratio = 4;
+  // Fraction "num/den". Absent if no baseline exists.
+  optional string churn_ratio = 5;
+  // SHA-256 digest of the candidate cover, 64 lowercase hexadecimal characters.
+  string candidate_sha256 = 6;
+  google.protobuf.Timestamp decided_at = 7;
+}
+
+// BreakerBaseline is the state of one circuit breaker key.
+message BreakerBaseline {
+  BreakerKey key = 1;
+  // Absent if no baseline exists.
+  google.protobuf.Timestamp recorded_at = 2;
+  // Decimal string. Absent if no baseline exists.
+  optional string addr_count = 3;
+  // SHA-256 digest of the baseline cover. Absent if no baseline exists.
+  optional string cover_sha256 = 4;
+  BreakerThresholds thresholds = 5;
+  // Absent before the first evaluation.
+  BreakerDecision last_decision = 6;
+}
+
+// BreakerOverride is one override request and its decision.
+message BreakerOverride {
+  // Server-assigned UUID.
+  string request_id = 1;
+  BreakerKey key = 2;
+  string candidate_sha256 = 3;
+  OverrideState state = 4;
+  string requested_by = 5;
+  string request_reason = 6;
+  google.protobuf.Timestamp requested_at = 7;
+  // 15 minutes after requested_at. An approval has the same limit.
+  google.protobuf.Timestamp expires_at = 8;
+  // Empty before a decision.
+  string decided_by = 9;
+  // Empty before a decision.
+  string decision_reason = 10;
+  // Absent before a decision.
+  google.protobuf.Timestamp decided_at = 11;
+}
+
+message ListBreakerBaselinesRequest {
+  // Empty selects each served country.
+  string country = 1;
+  // Unspecified selects each target.
+  TargetKind target = 2;
+}
+
+message ListBreakerBaselinesResponse {
+  // At most 1000 items. The daemon configuration defines the keys. The daemon
+  // does not start if it configures more than 1000 keys.
+  repeated BreakerBaseline items = 1;
+}
+
+message GetBreakerBaselineRequest {
+  BreakerKey key = 1;
+}
+
+message GetBreakerBaselineResponse {
+  BreakerBaseline baseline = 1;
+}
+
+message ListBreakerRequestsRequest {
+  // Empty selects each served country.
+  string country = 1;
+  // Unspecified selects each state.
+  OverrideState state = 2;
+  // 1 to 500. 0 selects the default of 100.
+  uint32 limit = 3;
+  // Opaque value from the previous page, at most 512 characters.
+  string cursor = 4;
+}
+
+message ListBreakerRequestsResponse {
+  // Newest requested_at first, at most 500 items.
+  repeated BreakerOverride items = 1;
+  // Empty on the last page.
+  string next_cursor = 2;
+}
+
+message GetBreakerOverrideRequest {
+  // UUID from RequestBreakerOverrideResponse.
+  string request_id = 1;
+}
+
+message GetBreakerOverrideResponse {
+  BreakerOverride override = 1;
+}
+
+message RequestBreakerOverrideRequest {
+  BreakerKey key = 1;
+  // Must equal the digest of the last blocked candidate of this key.
+  string candidate_sha256 = 2;
+  // 1 to 256 characters without control characters.
+  string reason = 3;
+}
+
+message RequestBreakerOverrideResponse {
+  BreakerOverride override = 1;
+}
+
+message ApproveBreakerOverrideRequest {
+  string request_id = 1;
+  // 1 to 256 characters without control characters.
+  string reason = 2;
+}
+
+message ApproveBreakerOverrideResponse {
+  BreakerOverride override = 1;
+}
+
+message RejectBreakerOverrideRequest {
+  string request_id = 1;
+  // 1 to 256 characters without control characters.
+  string reason = 2;
+}
+
+message RejectBreakerOverrideResponse {
+  BreakerOverride override = 1;
+}

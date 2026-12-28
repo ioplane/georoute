@@ -1,0 +1,92 @@
+syntax = "proto3";
+
+package georoute.v1;
+
+import "georoute/v1/audit.proto";
+import "georoute/v1/auth.proto";
+import "georoute/v1/breaker.proto";
+import "georoute/v1/event.proto";
+import "georoute/v1/run.proto";
+
+option go_package = "github.com/ioplane/georoute/api/gen/georoute/v1;georoutev1";
+
+// ControlPlaneService is the remote control interface of one georoute daemon.
+//
+// Each call carries the x-georoute-* authentication metadata. Each mutation also
+// carries the idempotency-key metadata. Other calls must not carry it. Each
+// unary method has an HTTP/REST operation with the same operationId in
+// api/openapi/georoute.yaml. The comments name the permitted roles.
+service ControlPlaneService {
+  // GET /v1/health. Every role.
+  rpc GetHealth(GetHealthRequest) returns (GetHealthResponse);
+
+  // GET /v1/status. Every role.
+  rpc GetStatus(GetStatusRequest) returns (GetStatusResponse);
+
+  // GET /v1/auth/whoami. Every role.
+  rpc GetPrincipal(GetPrincipalRequest) returns (GetPrincipalResponse);
+
+  // POST /v1/runs. Mutation. Role operator. HTTP/REST returns 202 and
+  // Location: /v1/runs/{run_id}.
+  rpc StartRun(StartRunRequest) returns (StartRunResponse);
+
+  // GET /v1/runs/{run_id}. Role operator.
+  rpc GetRun(GetRunRequest) returns (GetRunResponse);
+
+  // GET /v1/prefixes. Every role.
+  rpc ListPrefixes(ListPrefixesRequest) returns (ListPrefixesResponse);
+
+  // GET /v1/breaker/baselines. Every role.
+  rpc ListBreakerBaselines(ListBreakerBaselinesRequest) returns (ListBreakerBaselinesResponse);
+
+  // GET /v1/breaker/baselines/{country}/{target}/{instance}/{family}/{policy}.
+  // Every role.
+  rpc GetBreakerBaseline(GetBreakerBaselineRequest) returns (GetBreakerBaselineResponse);
+
+  // GET /v1/breaker/requests. Roles operator and approver.
+  rpc ListBreakerRequests(ListBreakerRequestsRequest) returns (ListBreakerRequestsResponse);
+
+  // POST /v1/breaker/overrides. Mutation. Role operator. HTTP/REST returns 202
+  // and Location: /v1/breaker/overrides/{request_id}.
+  rpc RequestBreakerOverride(RequestBreakerOverrideRequest) returns (RequestBreakerOverrideResponse);
+
+  // GET /v1/breaker/overrides/{request_id}. Roles operator and approver.
+  rpc GetBreakerOverride(GetBreakerOverrideRequest) returns (GetBreakerOverrideResponse);
+
+  // POST /v1/breaker/overrides/{request_id}/approve. Mutation. Role approver.
+  // The approver must not be the requester.
+  rpc ApproveBreakerOverride(ApproveBreakerOverrideRequest) returns (ApproveBreakerOverrideResponse);
+
+  // POST /v1/breaker/overrides/{request_id}/reject. Mutation. Role approver.
+  rpc RejectBreakerOverride(RejectBreakerOverrideRequest) returns (RejectBreakerOverrideResponse);
+
+  // GET /v1/targets. Every role.
+  rpc ListTargets(ListTargetsRequest) returns (ListTargetsResponse);
+
+  // GET /v1/targets/{target_id}. Every role.
+  rpc GetTarget(GetTargetRequest) returns (GetTargetResponse);
+
+  // GET /v1/audit. Role auditor.
+  rpc ListAuditRecords(ListAuditRecordsRequest) returns (ListAuditRecordsResponse);
+
+  // GET /v1/keys. Roles auditor and key-admin.
+  rpc ListKeys(ListKeysRequest) returns (ListKeysResponse);
+
+  // POST /v1/keys. Mutation. Role key-admin. HTTP/REST returns 202 and
+  // Location: /v1/key-requests/{request_id}.
+  rpc RequestKey(RequestKeyRequest) returns (RequestKeyResponse);
+
+  // GET /v1/key-requests/{request_id}. Roles auditor and key-admin.
+  rpc GetKeyRequest(GetKeyRequestRequest) returns (GetKeyRequestResponse);
+
+  // POST /v1/key-requests/{request_id}/approve. Mutation. Role key-admin.
+  // The approver must not be the requester.
+  rpc ApproveKey(ApproveKeyRequest) returns (ApproveKeyResponse);
+
+  // POST /v1/keys/{key_id}/revoke. Mutation. Role key-admin. One principal is
+  // sufficient, because a delay extends the life of a stolen key.
+  rpc RevokeKey(RevokeKeyRequest) returns (RevokeKeyResponse);
+
+  // Server stream for grctl watch. gRPC only. Every role.
+  rpc WatchEvents(WatchEventsRequest) returns (stream WatchEventsResponse);
+}

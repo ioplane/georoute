@@ -10,7 +10,7 @@ template: "../templates/reference.md"
 
 This reference is for developers who implement `grctl` and for operators who will control `georoute` with it. It defines every command, flag, configuration key, exit code and security rule of the command-line interface (CLI). Use it to implement the CLI or to write automation against a stable contract.
 
-> **Availability:** `grctl` is not available yet. This document is the contract from issue #59. Issues #60 and #61 implement it. The remote commands also need the control plane server from issue #48. Until then, use the [`georoute` CLI](../configuration.md).
+> **Availability:** `grctl` is not available yet. This document is the contract from issue #59. Issues #60 and #61 implement it. The remote commands also need the control plane server from issues #54, #49 and #55. Until then, use the [`georoute` CLI](../configuration.md).
 
 [ADR-0006](../adr/0006-grctl-operator-cli-architecture.md) gives the reasons for this contract. The words `must`, `must not` and `can` are normative.
 
@@ -18,7 +18,7 @@ This reference is for developers who implement `grctl` and for operators who wil
 
 | Term | Meaning |
 |---|---|
-| Control plane API | Remote interface of `georoute` from issue #48, over gRPC and HTTP/REST |
+| Control plane API | Remote interface of `georoute` over gRPC and HTTP/REST. The [contract](control-plane-api.md) comes from issue #48 |
 | Context | Named set of connection settings in the `grctl` configuration file |
 | Principal | Authenticated operator or automation identity |
 | Mutation | Command that changes server state |
@@ -47,9 +47,11 @@ flowchart LR
 
 The next diagram, `threat-model-boundaries.svg`, shows the current trust zones of `georoute`, Zone 0 to Zone 3. Zone 2 contains the signed manifest that `grctl manifest verify` reads.
 
-The diagram does not contain the control plane trust zone. Issue #48 must update this file or add `control-plane-trust-boundaries.svg` before ADR-0006 moves from `proposed` to `accepted`.
-
 ![Trust boundaries of georoute](../../assets/threat-model-boundaries.svg)
+
+The second diagram, `control-plane-trust-boundaries.svg`, shows the control plane zones, Zone C0 to Zone C4. `grctl` is in Zone C0. The [threat model](../security/threat-model.md#control-plane-api-trust-boundary) describes each zone.
+
+![Trust boundaries of the georoute control plane API](../../assets/control-plane-trust-boundaries.svg)
 
 ## Command tree
 
@@ -137,8 +139,8 @@ Each command in this section calls the control plane API. The minimum role is de
 | `targets list` | None | No | Configured targets |
 | `targets show` | `<TARGET>` | No | Mode, last result and last commit time of one target |
 | `audit` | `--since`, `--until`, `--actor`, `--action`, `--limit`, `--page-token` | No | Audit records, newest first |
-| `keys list` | None | No | Key identifiers, public keys, principals, roles and states |
-| `keys request-add` | `--subject`, `--role`, `--public-key-file`, `--reason`, `--idempotency-key` | Yes | Identifier of a key request |
+| `keys list` | `--limit`, `--page-token` | No | Key identifiers, public keys, principals, roles and states, newest first |
+| `keys request-add` | `--subject`, `--role`, `--auth-scheme`, `--public-key-file`, `--reason`, `--idempotency-key` | Yes | Identifier of a key request |
 | `keys approve-add` | `<REQUEST_ID>`, `--reason`, `--idempotency-key` | Yes | State of the key request and the new key identifier |
 | `keys revoke` | `<KEY_ID>`, `--reason`, `--idempotency-key` | Yes | Time of the revocation |
 
@@ -155,15 +157,16 @@ Each command in this section calls the control plane API. The minimum role is de
 | `--type` | All types | `cycle`, `breaker`, `target` or `key` | Filters events. The flag is repeatable |
 | `--family` | `all` | `all`, `ipv4` or `ipv6` | Selects the address family |
 | `--policy` | All policies | `201`, `202` or `203` | Selects the policy group |
-| `--limit` | `100` | From `1` to `1000` | Limits one page |
+| `--limit` | `100` | From `1` to `1000`. For `keys list`, from `1` to `500` | Limits one page |
 | `--page-token` | None | Value from the previous page | Selects the next page |
 | `--candidate-sha256` | None | Required. 64 lowercase hexadecimal characters | Binds the override to one candidate cover |
 | `--since`, `--until` | None | RFC 3339 time | Limits the audit period |
 | `--actor` | None | Principal name | Filters audit records by the principal that made the request |
-| `--action` | None | Mutation command name | Filters audit records by action |
+| `--action` | None | Mutation command name, `bootstrap.import_keys` or `bootstrap.recover_keys` | Filters audit records by action |
 | `--subject` | None | Required principal name | Names the owner of the new key |
 | `--role` | None | Required role name | Sets the role of the new principal |
-| `--public-key-file` | None | Required regular file up to 4 KiB with one OpenSSH Ed25519 public key | Supplies the new key |
+| `--auth-scheme` | `ed25519` | `ed25519` or `hkdf-hmac-sha256` | Selects the authentication scheme of the new key |
+| `--public-key-file` | None | Regular file up to 4096 bytes of UTF-8 with one OpenSSH Ed25519 public key. Required for `ed25519`, forbidden for `hkdf-hmac-sha256` | Supplies the new key |
 
 ### Remote command rules
 
@@ -173,7 +176,8 @@ Each command in this section calls the control plane API. The minimum role is de
 - An approved override does not set `--circuit-breaker-override`. The daemon still rejects that flag with a positive `--refresh-interval`.
 - `watch` requires a `grpcs://` or `unix://` endpoint. With `https://`, it exits with code `2`.
 - For `watch`, `--timeout` limits only the connection setup. The command then runs until the server closes the stream or the operator interrupts it.
-- `keys request-add` sends only a public key. Automation keys need a protected channel, so `grctl` never sends or creates them.
+- `keys request-add` never sends a secret. For `ed25519`, it sends the public key. For `hkdf-hmac-sha256`, it sends only the subject, the role, the scheme and the reason.
+- `grctl` never creates an automation key. The [rotation procedure](control-plane-api.md#rotate-an-automation-key) supplies the secret on the host.
 - `keys revoke` takes effect after one request. A delay would extend the life of a stolen key.
 
 ## Local commands
@@ -342,7 +346,7 @@ On Windows, mode bits and the EUID do not exist. `grctl` must check the file own
 | `config.toml` | 64 KiB | Yes |
 | CA bundle, `ca_file` | 256 KiB | No |
 | Encrypted Ed25519 private key, `identity_file` | 64 KiB | Yes |
-| Operator public key, `--public-key-file` | 4 KiB | No |
+| Operator public key, `--public-key-file` | 4096 bytes of UTF-8 | No |
 | mTLS client certificate, `client_cert_file` | 64 KiB | No |
 | mTLS client private key, `client_key_file` | 64 KiB | Yes |
 | Automation HMAC master key, `hmac_key_file` | 65 bytes | Yes |
@@ -589,7 +593,7 @@ Each mutation must have an `Idempotency-Key`. The key prevents a second executio
 - In this scope, `operation` is the full Protobuf method name. It is the same for gRPC and HTTP/REST.
 - At first receipt, the server must create the record in one atomic operation. The record binds `body_sha256`, the signed `operation` field and `wire_protocol` to the key.
 - A different request target is a conflict, even with an equal body.
-- `wire_protocol` is `http-json` for HTTP/REST and `grpc-protobuf` for gRPC. The server must set it from the interface that received the request.
+- `wire_protocol` is `http-json` for HTTP/REST and `grpc-protobuf` for gRPC. The server must set it from the interface that received the request. The value `local` occurs only in [audit records of host commands](control-plane-api.md#audit-records).
 - gRPC over TLS and gRPC over UDS share `wire_protocol = "grpc-protobuf"`.
 - In the next table, "same request" means equal `body_sha256`, signed `operation` and `wire_protocol`. Any difference makes a "different request".
 - The server must check authentication, the nonce, RBAC and SoD on each request before it reads the record.
@@ -616,7 +620,7 @@ Each mutation must have an `Idempotency-Key`. The key prevents a second executio
 
 ### Authentication tests
 
-Issues #48, #54 and #61 must include these tests, which cover the requirements `CRYPTO-030..032`. A test that only signs and verifies with the same code is not sufficient.
+Issue #54 owns the known-answer tests of the authentication. Issues #49, #55 and #61 own the tests of their transports and of the client. Together, these tests cover the requirements `CRYPTO-030..032`. A test that only signs and verifies with the same code is not sufficient.
 
 | Test group | Required content |
 |---|---|
@@ -645,7 +649,7 @@ Issues #48, #54 and #61 must include these tests, which cover the requirements `
 - The server compares principals, not keys. Two keys of one principal do not satisfy SoD.
 - A request expires 15 minutes after its creation. An approval works once.
 - An automation principal must not have the role `approver` or `key-admin`.
-- Issue #48 defines how the server receives its first two `key-admin` keys. `grctl` has no command for this step.
+- [ADR-0007](../adr/0007-control-plane-api-contract.md#8-provision-the-first-keys-on-the-host) defines how the server receives its first two `key-admin` keys. It also defines the recovery of lost keys. `grctl` has no command for these steps.
 - HTTP/REST, gRPC and UDS must call the same authorization function. A test must compare the result of each unary operation on each transport. For `watch`, it must compare gRPC over TLS and over UDS.
 - The server must record each mutation and each denial in the audit log.
 
@@ -785,12 +789,12 @@ Each acceptance rule applies to each architecture separately:
 | Step 6 | No package from the [forbidden list](../adr/0006-grctl-operator-cli-architecture.md#2-keep-the-adr-0003-package-boundaries) |
 
 - The new CLI modules can raise the version of a shared module, for example `golang.org/x/sys`. Step 4 shows this change.
-- Keep the change that adds the control plane server separate. Issue #48 measures its own size delta and gRPC dependency.
+- Keep the change that adds the control plane server separate. Issues #49 and #55 measure the size delta of the server. Issue #55 also measures the gRPC dependency.
 - `cmd/repoquality` must make the checks of steps 5 and 6 automatically in CI, for both architectures and with the same environment.
 
 ## Examples
 
-These commands show the contract. They work after issues #48, #60 and #61 are complete.
+These commands show the contract. They work after issues #49, #54, #55, #60 and #61 are complete.
 
 ### Configure and check a context
 

@@ -1,0 +1,2207 @@
+openapi: "3.2.1"
+info:
+  title: georoute control plane API
+  version: "1.0.0"
+  summary: Remote control interface of one georoute daemon.
+  description: |
+    HTTP/REST view of the Protobuf service `georoute.v1.ControlPlaneService`.
+    Each `operationId` equals the Protobuf method name. The server stream
+    `WatchEvents` exists only in gRPC.
+
+    The contract is not implemented yet.
+
+    Rules that a schema cannot express:
+
+    - Each request carries the `X-Georoute-*` authentication headers.
+    - `X-Georoute-Salt` is required for `hkdf-hmac-sha256` and forbidden for `ed25519`.
+    - `Idempotency-Key` is required for each mutation and forbidden for each other operation.
+    - A duplicate `X-Georoute-*` header gives status 401. A duplicate `Idempotency-Key` gives status 400.
+    - The server rejects a request that contains `Content-Encoding`, an unknown query parameter
+      or a duplicate query parameter with status 400.
+    - A request body is one JSON object of at most 65536 bytes. Duplicate and unknown members are invalid.
+    - A `GET` request has an empty body.
+    - The server omits a response member that has no value. Two members are always present: `next_cursor`,
+      which is an empty string on the last page, and `AuditRecord.key_id`, which is an empty string for
+      a local host event.
+    - The server sets `wire_protocol` from its own data. It never accepts the value `local` from a request.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: https://control-plane.example.invalid:8443
+    description: Example address. TLS 1.3 only.
+  - url: https://192.0.2.10:8443
+    description: Example IPv4 address from RFC 5737. TLS 1.3 only.
+tags:
+  - name: status
+    description: Health, status and published prefixes.
+  - name: auth
+    description: Identity of the authenticated principal.
+  - name: runs
+    description: Source-to-target cycles.
+  - name: breaker
+    description: Circuit breaker state and override requests.
+  - name: targets
+    description: Configured routing targets.
+  - name: audit
+    description: Append-only audit log.
+  - name: keys
+    description: Registered signature keys.
+security:
+  - KeyId: []
+    AuthScheme: []
+    Timestamp: []
+    Nonce: []
+    Signature: []
+  - KeyId: []
+    AuthScheme: []
+    Timestamp: []
+    Nonce: []
+    Salt: []
+    Signature: []
+paths:
+  /v1/health:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    get:
+      operationId: GetHealth
+      tags: [status]
+      summary: Read liveness and readiness
+      description: |
+        Permitted roles: every role. A server that is not ready returns status 200 and `ready: false`.
+        This operation does not replace the unauthenticated local health probes.
+      responses:
+        "200":
+          description: Health of the server.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+              example:
+                live: true
+                ready: true
+                checked_at: "2026-12-28T12:00:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/status:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    get:
+      operationId: GetStatus
+      tags: [status]
+      summary: Read the state of each served country
+      description: "Permitted roles: every role."
+      parameters:
+        - $ref: "#/components/parameters/CountryFilter"
+      responses:
+        "200":
+          description: State of the selected countries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StatusList"
+              example:
+                items:
+                  - country: "UZ"
+                    ready: true
+                    ipv4_prefixes: 2
+                    ipv6_prefixes: 1
+                    last_success_at: "2026-12-28T12:00:00Z"
+                    targets: []
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/auth/whoami:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    get:
+      operationId: GetPrincipal
+      tags: [auth]
+      summary: Read the authenticated principal
+      description: "Permitted roles: every role."
+      responses:
+        "200":
+          description: Principal that signed the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Principal"
+              example:
+                principal: alice
+                roles: [operator]
+                key_id: op-alice-2026
+                auth_scheme: ed25519
+                audience: exit-lab
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/runs:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    post:
+      operationId: StartRun
+      tags: [runs]
+      summary: Start one source-to-target cycle
+      description: |
+        Mutation. Permitted role: `operator`. Status 202 means only that the server stored the run.
+        Read the result with `GetRun`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/StartRunRequest"
+            example:
+              country: "UZ"
+              target: frr
+              dry_run: true
+              reason: Check the new source
+      responses:
+        "202":
+          description: The server accepted the run.
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+              example:
+                run_id: 7a0c2f2e-4f0b-4b43-9d0e-0c5f5d6e7f80
+                country: "UZ"
+                target: frr
+                dry_run: true
+                state: accepted
+                accepted_at: "2026-12-28T12:00:00Z"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/runs/{run_id}:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+      - $ref: "#/components/parameters/RunIdPath"
+    get:
+      operationId: GetRun
+      tags: [runs]
+      summary: Read one run
+      description: "Permitted role: `operator`."
+      responses:
+        "200":
+          description: Current state of the run.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+              example:
+                run_id: 7a0c2f2e-4f0b-4b43-9d0e-0c5f5d6e7f80
+                country: "UZ"
+                target: frr
+                dry_run: false
+                state: blocked
+                failure_reason: BREAKER_BLOCKED
+                accepted_at: "2026-12-28T12:00:00Z"
+                started_at: "2026-12-28T12:00:01Z"
+                finished_at: "2026-12-28T12:00:09Z"
+                ipv4_prefixes: 1
+                ipv6_prefixes: 1
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/prefixes:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    get:
+      operationId: ListPrefixes
+      tags: [status]
+      summary: List the current prefixes of one country
+      description: |
+        Permitted roles: every role. All pages of one listing come from the same committed cycle.
+        If the server no longer has this snapshot, it returns status 400 with the reason `CURSOR_INVALID`.
+      parameters:
+        - $ref: "#/components/parameters/CountryRequired"
+        - $ref: "#/components/parameters/FamilyFilter"
+        - $ref: "#/components/parameters/PolicyFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of prefixes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PrefixPage"
+              example:
+                items:
+                  - prefix: 192.0.2.0/24
+                    family: ipv4
+                    policy: "201"
+                  - prefix: "2001:db8::/32"
+                    family: ipv6
+                    policy: "202"
+                next_cursor: ""
+                run_id: 7a0c2f2e-4f0b-4b43-9d0e-0c5f5d6e7f80
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/breaker/baselines:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    get:
+      operationId: ListBreakerBaselines
+      tags: [breaker]
+      summary: List circuit breaker keys and their last decisions
+      description: |
+        Permitted roles: every role. The daemon configuration defines the keys. The daemon does not start if
+        it configures more than 1000 keys, so the response is always complete.
+      parameters:
+        - $ref: "#/components/parameters/CountryFilter"
+        - $ref: "#/components/parameters/TargetFilter"
+      responses:
+        "200":
+          description: Selected circuit breaker keys.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BreakerBaselineList"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/breaker/baselines/{country}/{target}/{instance}/{family}/{policy}:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+      - $ref: "#/components/parameters/CountryPath"
+      - $ref: "#/components/parameters/TargetPath"
+      - $ref: "#/components/parameters/InstancePath"
+      - $ref: "#/components/parameters/FamilyPath"
+      - $ref: "#/components/parameters/PolicyPath"
+    get:
+      operationId: GetBreakerBaseline
+      tags: [breaker]
+      summary: Read one circuit breaker key
+      description: |
+        Permitted roles: every role. The path suffix equals the `<KEY>` argument of `grctl breaker show`.
+      responses:
+        "200":
+          description: Baseline, thresholds and last decision of the key.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BreakerBaseline"
+              example:
+                key:
+                  country: "UZ"
+                  target: frr
+                  instance: default
+                  family: ipv4
+                  policy: aggregate
+                recorded_at: "2026-12-27T12:00:00Z"
+                addr_count: "512"
+                cover_sha256: 49689aba2503636ea6d75673dad87ec0cc93a5cb23b8e7c4101c2a52898b743f
+                thresholds:
+                  max_drop_ratio: 1/10
+                  max_baseline_age_seconds: 0
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/breaker/requests:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    get:
+      operationId: ListBreakerRequests
+      tags: [breaker]
+      summary: List override requests
+      description: "Permitted roles: `operator` and `approver`. The newest request is first."
+      parameters:
+        - $ref: "#/components/parameters/CountryFilter"
+        - $ref: "#/components/parameters/OverrideStateFilter"
+        - $ref: "#/components/parameters/RegistryLimit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of override requests.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BreakerOverridePage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/breaker/overrides:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    post:
+      operationId: RequestBreakerOverride
+      tags: [breaker]
+      summary: Request an override for one candidate cover
+      description: |
+        Mutation. Permitted role: `operator`. The request has no effect before a second principal approves it.
+        The request expires after 15 minutes. Read its state with `GetBreakerOverride`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BreakerOverrideRequest"
+            example:
+              key:
+                country: "UZ"
+                target: frr
+                instance: default
+                family: ipv4
+                policy: aggregate
+              candidate_sha256: 49689aba2503636ea6d75673dad87ec0cc93a5cb23b8e7c4101c2a52898b743f
+              reason: The registry confirmed the withdrawal
+      responses:
+        "202":
+          description: The server stored the request. It waits for an approval.
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BreakerOverride"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/breaker/overrides/{request_id}:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+      - $ref: "#/components/parameters/RequestIdPath"
+    get:
+      operationId: GetBreakerOverride
+      tags: [breaker]
+      summary: Read one override request
+      description: "Permitted roles: `operator` and `approver`."
+      responses:
+        "200":
+          description: Current state of the override request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BreakerOverride"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/breaker/overrides/{request_id}/approve:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+      - $ref: "#/components/parameters/RequestIdPath"
+    post:
+      operationId: ApproveBreakerOverride
+      tags: [breaker]
+      summary: Approve an override request
+      description: |
+        Mutation. Permitted role: `approver`. The approver must not be the requester. The server compares
+        principals, not keys. If they are equal, it returns status 403 with the reason `SOD_SAME_PRINCIPAL`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/Reason"
+      responses:
+        "200":
+          description: The server approved the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BreakerOverride"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/breaker/overrides/{request_id}/reject:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+      - $ref: "#/components/parameters/RequestIdPath"
+    post:
+      operationId: RejectBreakerOverride
+      tags: [breaker]
+      summary: Reject an override request
+      description: "Mutation. Permitted role: `approver`."
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/Reason"
+      responses:
+        "200":
+          description: The server rejected the request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BreakerOverride"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/targets:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    get:
+      operationId: ListTargets
+      tags: [targets]
+      summary: List the configured targets
+      description: |
+        Permitted roles: every role. The daemon does not start if it configures more than 1000 targets, so the
+        response is always complete.
+      responses:
+        "200":
+          description: Configured targets.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/TargetList"
+              example:
+                items:
+                  - target: frr
+                    country: "UZ"
+                    instance: default
+                    mode: apply
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/targets/{target_id}:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+      - $ref: "#/components/parameters/TargetIdPath"
+    get:
+      operationId: GetTarget
+      tags: [targets]
+      summary: Read one target
+      description: "Permitted roles: every role."
+      responses:
+        "200":
+          description: Mode, last run and last commit time of the target.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Target"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/audit:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    get:
+      operationId: ListAuditRecords
+      tags: [audit]
+      summary: List audit records
+      description: |
+        Permitted role: `auditor`. The newest record is first. The log also contains local host events, which
+        have the `wire_protocol` value `local`.
+      parameters:
+        - $ref: "#/components/parameters/Since"
+        - $ref: "#/components/parameters/Until"
+        - $ref: "#/components/parameters/ActorFilter"
+        - $ref: "#/components/parameters/ActionFilter"
+        - $ref: "#/components/parameters/Limit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of audit records.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/keys:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+    get:
+      operationId: ListKeys
+      tags: [keys]
+      summary: List keys and pending key requests
+      description: |
+        Permitted roles: `auditor` and `key-admin`. The newest `created_at` is first. The response never contains
+        secret key material.
+      parameters:
+        - $ref: "#/components/parameters/RegistryLimit"
+        - $ref: "#/components/parameters/Cursor"
+      responses:
+        "200":
+          description: One page of registered keys and key requests.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KeyPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+    post:
+      operationId: RequestKey
+      tags: [keys]
+      summary: Request a new key
+      description: |
+        Mutation. Permitted role: `key-admin`. The key is not active before a second principal approves it.
+        The request expires after 15 minutes. Read its state with `GetKeyRequest`.
+
+        A request for `ed25519` contains the public key. A request for `hkdf-hmac-sha256` contains no key
+        material. The host administrator supplies the secret as a file before the approval.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/KeyRequest"
+      responses:
+        "202":
+          description: The server stored the request. It waits for an approval.
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Key"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/key-requests/{request_id}:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+      - $ref: "#/components/parameters/RequestIdPath"
+    get:
+      operationId: GetKeyRequest
+      tags: [keys]
+      summary: Read one key request
+      description: |
+        Permitted roles: `auditor` and `key-admin`. After the approval, the response contains `key_id`. The
+        response never contains secret key material.
+      responses:
+        "200":
+          description: Current state of the key request.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Key"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/key-requests/{request_id}/approve:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+      - $ref: "#/components/parameters/RequestIdPath"
+    post:
+      operationId: ApproveKey
+      tags: [keys]
+      summary: Approve a key request
+      description: |
+        Mutation. Permitted role: `key-admin`. The approver must not be the requester. The server compares
+        principals, not keys. If they are equal, it returns status 403 with the reason `SOD_SAME_PRINCIPAL`.
+
+        For `hkdf-hmac-sha256`, the server reads the secret file of this request on the host. If the file is
+        missing or invalid, it returns status 412 with the reason `KEY_MATERIAL_UNAVAILABLE`.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/Reason"
+      responses:
+        "200":
+          description: The key is active.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Key"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "412":
+          $ref: "#/components/responses/PreconditionFailed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+  /v1/keys/{key_id}/revoke:
+    parameters:
+      - $ref: "#/components/parameters/KeyIdHeader"
+      - $ref: "#/components/parameters/AuthSchemeHeader"
+      - $ref: "#/components/parameters/TimestampHeader"
+      - $ref: "#/components/parameters/NonceHeader"
+      - $ref: "#/components/parameters/SaltHeader"
+      - $ref: "#/components/parameters/SignatureHeader"
+      - $ref: "#/components/parameters/KeyIdPath"
+    post:
+      operationId: RevokeKey
+      tags: [keys]
+      summary: Revoke a key immediately
+      description: |
+        Mutation. Permitted role: `key-admin`. One principal is sufficient, because a delay extends the life of
+        a stolen key. If the key is already revoked, the server returns the original revocation time.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        $ref: "#/components/requestBodies/Reason"
+      responses:
+        "200":
+          description: The key is revoked.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Key"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "415":
+          $ref: "#/components/responses/UnsupportedMediaType"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/Unavailable"
+        "504":
+          $ref: "#/components/responses/DeadlineExceeded"
+components:
+  securitySchemes:
+    KeyId:
+      type: apiKey
+      in: header
+      name: X-Georoute-Key-Id
+      description: Identifier of the registered key that signs the request.
+    AuthScheme:
+      type: apiKey
+      in: header
+      name: X-Georoute-Auth-Scheme
+      description: Signature scheme, `ed25519` or `hkdf-hmac-sha256`. It must equal the scheme in the key registry.
+    Timestamp:
+      type: apiKey
+      in: header
+      name: X-Georoute-Timestamp
+      description: Signing time. The server rejects a difference of more than 60 seconds.
+    Nonce:
+      type: apiKey
+      in: header
+      name: X-Georoute-Nonce
+      description: Random value that the server accepts once for each key.
+    Salt:
+      type: apiKey
+      in: header
+      name: X-Georoute-Salt
+      description: HKDF salt. Only for `hkdf-hmac-sha256`.
+    Signature:
+      type: apiKey
+      in: header
+      name: X-Georoute-Signature
+      description: Signature of the RFC 8785 canonical request.
+  parameters:
+    KeyIdHeader:
+      name: X-Georoute-Key-Id
+      in: header
+      required: true
+      description: Identifier of the registered key that signs the request.
+      schema:
+        $ref: "#/components/schemas/Name"
+    AuthSchemeHeader:
+      name: X-Georoute-Auth-Scheme
+      in: header
+      required: true
+      description: Signature scheme of the key.
+      schema:
+        $ref: "#/components/schemas/AuthScheme"
+    TimestampHeader:
+      name: X-Georoute-Timestamp
+      in: header
+      required: true
+      description: RFC 3339 signing time in UTC with seconds precision.
+      schema:
+        $ref: "#/components/schemas/Timestamp"
+    NonceHeader:
+      name: X-Georoute-Nonce
+      in: header
+      required: true
+      description: 16 random bytes as 32 lowercase hexadecimal characters.
+      schema:
+        $ref: "#/components/schemas/Hex16"
+    SaltHeader:
+      name: X-Georoute-Salt
+      in: header
+      required: false
+      description: |
+        16 random bytes as 32 lowercase hexadecimal characters. Required for `hkdf-hmac-sha256`,
+        forbidden for `ed25519`.
+      schema:
+        $ref: "#/components/schemas/Hex16"
+    SignatureHeader:
+      name: X-Georoute-Signature
+      in: header
+      required: true
+      description: Lowercase hexadecimal. 128 characters for `ed25519`, 64 characters for `hkdf-hmac-sha256`.
+      schema:
+        type: string
+        minLength: 64
+        maxLength: 128
+        pattern: '^([0-9a-f]{64}|[0-9a-f]{128})$'
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: UUID that identifies one mutation across retries.
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    RunIdPath:
+      name: run_id
+      in: path
+      required: true
+      description: Identifier of the run.
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    RequestIdPath:
+      name: request_id
+      in: path
+      required: true
+      description: Identifier of the override request or key request.
+      schema:
+        $ref: "#/components/schemas/Uuid"
+    KeyIdPath:
+      name: key_id
+      in: path
+      required: true
+      description: Identifier of the key. The server never assigns the value `requests`.
+      schema:
+        $ref: "#/components/schemas/Name"
+    TargetIdPath:
+      name: target_id
+      in: path
+      required: true
+      description: Kind of the target.
+      schema:
+        $ref: "#/components/schemas/TargetKind"
+    CountryPath:
+      name: country
+      in: path
+      required: true
+      description: Country component of the key.
+      schema:
+        $ref: "#/components/schemas/Country"
+    TargetPath:
+      name: target
+      in: path
+      required: true
+      description: Target component of the key.
+      schema:
+        $ref: "#/components/schemas/TargetKind"
+    InstancePath:
+      name: instance
+      in: path
+      required: true
+      description: Instance component of the key.
+      schema:
+        $ref: "#/components/schemas/Instance"
+    FamilyPath:
+      name: family
+      in: path
+      required: true
+      description: Address family component of the key.
+      schema:
+        $ref: "#/components/schemas/AddressFamily"
+    PolicyPath:
+      name: policy
+      in: path
+      required: true
+      description: Policy component of the key.
+      schema:
+        $ref: "#/components/schemas/PolicyGroup"
+    CountryRequired:
+      name: country
+      in: query
+      required: true
+      description: Country of the prefixes.
+      schema:
+        $ref: "#/components/schemas/Country"
+    CountryFilter:
+      name: country
+      in: query
+      required: false
+      description: Selects one country. Without it, the server selects each served country.
+      schema:
+        $ref: "#/components/schemas/Country"
+    TargetFilter:
+      name: target
+      in: query
+      required: false
+      description: Selects one target.
+      schema:
+        $ref: "#/components/schemas/TargetKind"
+    FamilyFilter:
+      name: family
+      in: query
+      required: false
+      description: Selects one address family. Without it, the server selects both families.
+      schema:
+        $ref: "#/components/schemas/AddressFamily"
+    PolicyFilter:
+      name: policy
+      in: query
+      required: false
+      description: Selects one policy group.
+      schema:
+        type: string
+        enum: ["201", "202", "203"]
+    OverrideStateFilter:
+      name: state
+      in: query
+      required: false
+      description: Selects one state.
+      schema:
+        $ref: "#/components/schemas/OverrideState"
+    Since:
+      name: since
+      in: query
+      required: false
+      description: Inclusive lower time limit.
+      schema:
+        $ref: "#/components/schemas/Timestamp"
+    Until:
+      name: until
+      in: query
+      required: false
+      description: Exclusive upper time limit.
+      schema:
+        $ref: "#/components/schemas/Timestamp"
+    ActorFilter:
+      name: actor
+      in: query
+      required: false
+      description: Selects the principal that made the request.
+      schema:
+        $ref: "#/components/schemas/Name"
+    ActionFilter:
+      name: action
+      in: query
+      required: false
+      description: Selects one mutation.
+      schema:
+        $ref: "#/components/schemas/AuditAction"
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of items on the page.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+        default: 100
+    RegistryLimit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of keys or override requests on the page.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+        default: 100
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque `next_cursor` value from the previous page. The other filters must stay equal.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 512
+        pattern: '^[A-Za-z0-9_-]+$'
+  headers:
+    Location:
+      description: |
+        Relative reference to the resource that gives the current state of the accepted request:
+        `/v1/runs/{run_id}`, `/v1/breaker/overrides/{request_id}` or `/v1/key-requests/{request_id}`.
+      required: true
+      schema:
+        type: string
+        format: uri-reference
+        maxLength: 256
+    RetryAfter:
+      description: Minimum delay in seconds before the next request.
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 3600
+    WWWAuthenticate:
+      description: Authentication challenge that RFC 9110 requires for status 401.
+      required: true
+      schema:
+        type: string
+        const: 'Georoute-Signature realm="georoute"'
+  requestBodies:
+    Reason:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ReasonRequest"
+          example:
+            reason: Checked against the registry
+  responses:
+    BadRequest:
+      description: |
+        The request is invalid. Reasons: `INVALID_ARGUMENT`, `IDEMPOTENCY_KEY_INVALID`, `CURSOR_INVALID`,
+        `CONTENT_ENCODING_FORBIDDEN`. The member `errors` lists the invalid fields.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+          example:
+            type: urn:georoute:problem:idempotency-key-invalid
+            title: Bad Request
+            status: 400
+            detail: Idempotency-Key must be one lowercase UUID
+            instance: urn:uuid:0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+            reason: IDEMPOTENCY_KEY_INVALID
+            request_id: 0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+            errors:
+              - field: Idempotency-Key
+                code: INVALID_FORMAT
+                message: must be one lowercase UUID
+    Unauthorized:
+      description: "Authentication failed. Reasons: `AUTHENTICATION_FAILED`, `NONCE_REUSED`."
+      headers:
+        WWW-Authenticate:
+          $ref: "#/components/headers/WWWAuthenticate"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+          example:
+            type: urn:georoute:problem:authentication-failed
+            title: Unauthorized
+            status: 401
+            detail: request authentication failed
+            instance: urn:uuid:0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+            reason: AUTHENTICATION_FAILED
+            request_id: 0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+    Forbidden:
+      description: "RBAC or separation of duties denied the request. Reasons: `PERMISSION_DENIED`, `SOD_SAME_PRINCIPAL`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+          example:
+            type: urn:georoute:problem:sod-same-principal
+            title: Forbidden
+            status: 403
+            detail: approval by the requester is not permitted
+            instance: urn:uuid:0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+            reason: SOD_SAME_PRINCIPAL
+            request_id: 0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+    NotFound:
+      description: "The object does not exist or the server does not serve it. Reason: `NOT_FOUND`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    Conflict:
+      description: |
+        The request conflicts with the current state. Reasons: `ALREADY_EXISTS`, `RUN_IN_PROGRESS`,
+        `IDEMPOTENCY_IN_PROGRESS`, `IDEMPOTENCY_KEY_REUSED`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+          example:
+            type: urn:georoute:problem:idempotency-key-reused
+            title: Conflict
+            status: 409
+            detail: Idempotency-Key belongs to a different request
+            instance: urn:uuid:0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+            reason: IDEMPOTENCY_KEY_REUSED
+            request_id: 0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+    PreconditionFailed:
+      description: |
+        The state of the object does not permit the operation. Reasons: `REQUEST_NOT_PENDING`, `REQUEST_EXPIRED`,
+        `CANDIDATE_MISMATCH`, `OVERRIDE_FORBIDDEN`, `KEY_MATERIAL_UNAVAILABLE`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+          example:
+            type: urn:georoute:problem:request-expired
+            title: Precondition Failed
+            status: 412
+            detail: the override request expired
+            instance: urn:uuid:0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+            reason: REQUEST_EXPIRED
+            request_id: 0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+    PayloadTooLarge:
+      description: "The body is larger than 65536 bytes. Reason: `PAYLOAD_TOO_LARGE`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    UnsupportedMediaType:
+      description: "The content type is not `application/json`. Reason: `UNSUPPORTED_MEDIA_TYPE`."
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    TooManyRequests:
+      description: "A rate limit or a quota is exhausted. Reason: `RESOURCE_EXHAUSTED`."
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    InternalError:
+      description: |
+        The server failed. Reasons: `INTERNAL`, `OUTCOME_UNKNOWN`. After `OUTCOME_UNKNOWN`, read the server
+        state before a new mutation.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+          example:
+            type: urn:georoute:problem:outcome-unknown
+            title: Internal Server Error
+            status: 500
+            detail: the result of the mutation is unknown
+            instance: urn:uuid:0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+            reason: OUTCOME_UNKNOWN
+            request_id: 0b0f1c52-6a53-4f3f-8f0e-2d1c3b4a5968
+    Unavailable:
+      description: "The server or its state store cannot accept the request. Reason: `UNAVAILABLE`."
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+    DeadlineExceeded:
+      description: |
+        The deadline expired. Reason: `DEADLINE_EXCEEDED`. A mutation can still complete. Repeat it only with the
+        same `Idempotency-Key`.
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/ProblemDetails"
+  schemas:
+    Name:
+      description: Name of a principal or a key.
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-z0-9][a-z0-9_-]{0,63}$'
+    Uuid:
+      description: UUID as 36 lowercase characters with hyphens.
+      type: string
+      minLength: 36
+      maxLength: 36
+      pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    Hex16:
+      description: 16 bytes as lowercase hexadecimal characters.
+      type: string
+      minLength: 32
+      maxLength: 32
+      pattern: '^[0-9a-f]{32}$'
+    Sha256:
+      description: SHA-256 digest as lowercase hexadecimal characters.
+      type: string
+      minLength: 64
+      maxLength: 64
+      pattern: '^[0-9a-f]{64}$'
+    Timestamp:
+      description: RFC 3339 time in UTC with seconds precision.
+      type: string
+      format: date-time
+      minLength: 20
+      maxLength: 20
+      pattern: '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
+    Country:
+      description: Two uppercase ASCII letters. `OT` and `ZZ` are invalid.
+      type: string
+      minLength: 2
+      maxLength: 2
+      pattern: '^[A-Z]{2}$'
+      not:
+        enum: ["OT", "ZZ"]
+    Instance:
+      description: RFC 1123 label.
+      type: string
+      minLength: 1
+      maxLength: 63
+      pattern: '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+    ReasonText:
+      description: Text for the audit log, without control characters.
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: '^[^\u0000-\u001F\u007F-\u009F]+$'
+    Fraction:
+      description: Exact ratio in the form `num/den`.
+      type: string
+      minLength: 3
+      maxLength: 128
+      pattern: '^[0-9]+/[1-9][0-9]*$'
+    PrefixCount:
+      type: integer
+      minimum: 0
+      maximum: 4294967295
+    AddressFamily:
+      type: string
+      enum: [ipv4, ipv6]
+    PolicyGroup:
+      type: string
+      enum: [aggregate, "201", "202", "203"]
+    TargetKind:
+      type: string
+      enum: [frr, gobgp-feed, file, iosxe, ocserv]
+    TargetMode:
+      type: string
+      enum: [apply, render]
+    Role:
+      type: string
+      enum: [viewer, operator, approver, auditor, key-admin]
+    AuthScheme:
+      type: string
+      enum: [ed25519, hkdf-hmac-sha256]
+    WireProtocol:
+      description: |
+        Interface that received the request. `local` appears only in the audit record of a local host command.
+        The server never accepts it from a request.
+      type: string
+      enum: [http-json, grpc-protobuf, local]
+    RunState:
+      type: string
+      enum: [accepted, running, succeeded, blocked, failed]
+    OverrideState:
+      type: string
+      enum: [pending, approved, rejected, consumed, expired]
+    KeyState:
+      type: string
+      enum: [pending, active, revoked, expired]
+    AuditOutcome:
+      description: "`allowed` appears only with the `wire_protocol` value `local`."
+      type: string
+      enum: [started, succeeded, failed, denied, allowed]
+    AuditAction:
+      type: string
+      enum:
+        - run
+        - breaker request-override
+        - breaker approve-override
+        - breaker reject-override
+        - keys request-add
+        - keys approve-add
+        - keys revoke
+        - bootstrap.import_keys
+        - bootstrap.recover_keys
+    BreakerReason:
+      type: string
+      enum:
+        - none
+        - family_mismatch
+        - corrupt_baseline
+        - empty_next
+        - cold_start
+        - stale_baseline
+        - drop_ratio_exceeded
+        - churn_ratio_exceeded
+    ErrorReason:
+      type: string
+      enum:
+        - INVALID_ARGUMENT
+        - IDEMPOTENCY_KEY_INVALID
+        - CURSOR_INVALID
+        - CONTENT_ENCODING_FORBIDDEN
+        - UNSUPPORTED_MEDIA_TYPE
+        - PAYLOAD_TOO_LARGE
+        - AUTHENTICATION_FAILED
+        - NONCE_REUSED
+        - PERMISSION_DENIED
+        - SOD_SAME_PRINCIPAL
+        - NOT_FOUND
+        - ALREADY_EXISTS
+        - RUN_IN_PROGRESS
+        - IDEMPOTENCY_IN_PROGRESS
+        - IDEMPOTENCY_KEY_REUSED
+        - REQUEST_NOT_PENDING
+        - REQUEST_EXPIRED
+        - CANDIDATE_MISMATCH
+        - OVERRIDE_FORBIDDEN
+        - BREAKER_BLOCKED
+        - RESOURCE_EXHAUSTED
+        - INTERNAL
+        - OUTCOME_UNKNOWN
+        - UNAVAILABLE
+        - DEADLINE_EXCEEDED
+        - KEY_MATERIAL_UNAVAILABLE
+    FieldViolation:
+      description: One invalid field of a request.
+      type: object
+      additionalProperties: false
+      required: [field, code, message]
+      properties:
+        field:
+          description: |
+            Path of the field in `snake_case` with `.` between the levels, for example `key.country`, or the
+            name of a header or a query parameter. `body` stands for the complete body.
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[A-Za-z][A-Za-z0-9_.-]*$'
+        code:
+          description: |
+            Stable machine-readable code: `REQUIRED`, `FORBIDDEN`, `INVALID_FORMAT`, `INVALID_VALUE`,
+            `OUT_OF_RANGE`, `TOO_LONG`, `DUPLICATE` or `UNKNOWN`. A client must accept other values.
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[A-Z][A-Z0-9_]*$'
+        message:
+          description: Explanation for a person. It never contains the rejected value or the name of an unknown field.
+          type: string
+          minLength: 1
+          maxLength: 256
+    ProblemDetails:
+      description: RFC 9457 problem details. The body never contains a secret, a signature or internal error text.
+      type: object
+      additionalProperties: false
+      required: [type, title, status, detail, instance, reason, request_id]
+      properties:
+        type:
+          description: "`urn:georoute:problem:` and the reason in lowercase with hyphens."
+          type: string
+          format: uri
+          maxLength: 128
+          pattern: '^urn:georoute:problem:[a-z0-9-]+$'
+        title:
+          description: Name of the HTTP status.
+          type: string
+          minLength: 1
+          maxLength: 128
+        status:
+          description: Equal to the HTTP status code.
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          description: Explanation for a person. It names the invalid field, but not the rejected value.
+          type: string
+          minLength: 1
+          maxLength: 1024
+        instance:
+          description: "`urn:uuid:` and the value of `request_id`."
+          type: string
+          format: uri
+          maxLength: 45
+          pattern: '^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+        reason:
+          $ref: "#/components/schemas/ErrorReason"
+        request_id:
+          description: UUID that the server assigned to this HTTP request. It also appears in the audit log.
+          $ref: "#/components/schemas/Uuid"
+        errors:
+          description: Invalid fields. Present only with status 400.
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/FieldViolation"
+    Health:
+      type: object
+      required: [live, ready, checked_at]
+      properties:
+        live:
+          type: boolean
+        ready:
+          type: boolean
+        checked_at:
+          $ref: "#/components/schemas/Timestamp"
+    Principal:
+      type: object
+      required: [principal, roles, key_id, auth_scheme, audience]
+      properties:
+        principal:
+          $ref: "#/components/schemas/Name"
+        roles:
+          description: Exactly one role in v1.
+          type: array
+          minItems: 1
+          maxItems: 1
+          items:
+            $ref: "#/components/schemas/Role"
+        key_id:
+          $ref: "#/components/schemas/Name"
+        auth_scheme:
+          $ref: "#/components/schemas/AuthScheme"
+        audience:
+          type: string
+          minLength: 1
+          maxLength: 253
+          pattern: '^[\u0020-\u007E]+$'
+    Run:
+      type: object
+      required: [run_id, country, target, dry_run, state, accepted_at]
+      properties:
+        run_id:
+          $ref: "#/components/schemas/Uuid"
+        country:
+          $ref: "#/components/schemas/Country"
+        target:
+          $ref: "#/components/schemas/TargetKind"
+        dry_run:
+          type: boolean
+        state:
+          $ref: "#/components/schemas/RunState"
+        failure_reason:
+          description: Present only in the states `blocked` and `failed`.
+          $ref: "#/components/schemas/ErrorReason"
+        accepted_at:
+          $ref: "#/components/schemas/Timestamp"
+        started_at:
+          $ref: "#/components/schemas/Timestamp"
+        finished_at:
+          $ref: "#/components/schemas/Timestamp"
+        ipv4_prefixes:
+          $ref: "#/components/schemas/PrefixCount"
+        ipv6_prefixes:
+          $ref: "#/components/schemas/PrefixCount"
+    StartRunRequest:
+      type: object
+      additionalProperties: false
+      required: [country, target, reason]
+      properties:
+        country:
+          $ref: "#/components/schemas/Country"
+        target:
+          $ref: "#/components/schemas/TargetKind"
+        dry_run:
+          type: boolean
+          default: false
+        reason:
+          $ref: "#/components/schemas/ReasonText"
+    ReasonRequest:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        reason:
+          $ref: "#/components/schemas/ReasonText"
+    Target:
+      type: object
+      required: [target, country, instance, mode]
+      properties:
+        target:
+          $ref: "#/components/schemas/TargetKind"
+        country:
+          $ref: "#/components/schemas/Country"
+        instance:
+          $ref: "#/components/schemas/Instance"
+        mode:
+          $ref: "#/components/schemas/TargetMode"
+        last_run:
+          $ref: "#/components/schemas/Run"
+        last_commit_at:
+          $ref: "#/components/schemas/Timestamp"
+    TargetList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          description: Complete list. The daemon does not start if it configures more than 1000 targets.
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/Target"
+    CountryStatus:
+      type: object
+      required: [country, ready, ipv4_prefixes, ipv6_prefixes, targets]
+      properties:
+        country:
+          $ref: "#/components/schemas/Country"
+        ready:
+          type: boolean
+        ipv4_prefixes:
+          $ref: "#/components/schemas/PrefixCount"
+        ipv6_prefixes:
+          $ref: "#/components/schemas/PrefixCount"
+        last_success_at:
+          $ref: "#/components/schemas/Timestamp"
+        last_run:
+          $ref: "#/components/schemas/Run"
+        targets:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/Target"
+    StatusList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          maxItems: 676
+          items:
+            $ref: "#/components/schemas/CountryStatus"
+    Prefix:
+      type: object
+      required: [prefix, family, policy]
+      properties:
+        prefix:
+          description: Canonical CIDR notation.
+          type: string
+          minLength: 4
+          maxLength: 43
+        family:
+          $ref: "#/components/schemas/AddressFamily"
+        policy:
+          $ref: "#/components/schemas/PolicyGroup"
+    NextCursor:
+      description: |
+        Value for the parameter `cursor`. The member is always present. An empty string marks the last page,
+        as in the Protobuf field. The value is never `null`.
+      type: string
+      maxLength: 512
+      pattern: '^[A-Za-z0-9_-]*$'
+    PrefixPage:
+      type: object
+      required: [items, next_cursor, run_id]
+      properties:
+        items:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/Prefix"
+        next_cursor:
+          $ref: "#/components/schemas/NextCursor"
+        run_id:
+          description: Cycle that committed this snapshot.
+          $ref: "#/components/schemas/Uuid"
+    BreakerKey:
+      description: Five-part key of a circuit breaker baseline.
+      type: object
+      additionalProperties: false
+      required: [country, target, instance, family, policy]
+      properties:
+        country:
+          $ref: "#/components/schemas/Country"
+        target:
+          $ref: "#/components/schemas/TargetKind"
+        instance:
+          $ref: "#/components/schemas/Instance"
+        family:
+          $ref: "#/components/schemas/AddressFamily"
+        policy:
+          $ref: "#/components/schemas/PolicyGroup"
+    BreakerThresholds:
+      type: object
+      required: [max_drop_ratio, max_baseline_age_seconds]
+      properties:
+        max_drop_ratio:
+          $ref: "#/components/schemas/Fraction"
+        max_churn_ratio:
+          description: Absent if the limit is disabled.
+          $ref: "#/components/schemas/Fraction"
+        max_baseline_age_seconds:
+          description: 0 disables the limit.
+          type: integer
+          minimum: 0
+          maximum: 4294967295
+    BreakerDecision:
+      type: object
+      required: [allowed, overridden, reason, candidate_sha256, decided_at]
+      properties:
+        allowed:
+          type: boolean
+        overridden:
+          type: boolean
+        reason:
+          $ref: "#/components/schemas/BreakerReason"
+        drop_ratio:
+          $ref: "#/components/schemas/Fraction"
+        churn_ratio:
+          $ref: "#/components/schemas/Fraction"
+        candidate_sha256:
+          $ref: "#/components/schemas/Sha256"
+        decided_at:
+          $ref: "#/components/schemas/Timestamp"
+    BreakerBaseline:
+      type: object
+      required: [key, thresholds]
+      properties:
+        key:
+          $ref: "#/components/schemas/BreakerKey"
+        recorded_at:
+          $ref: "#/components/schemas/Timestamp"
+        addr_count:
+          description: Number of covered addresses as a decimal string.
+          type: string
+          minLength: 1
+          maxLength: 39
+          pattern: '^[1-9][0-9]*$'
+        cover_sha256:
+          $ref: "#/components/schemas/Sha256"
+        thresholds:
+          $ref: "#/components/schemas/BreakerThresholds"
+        last_decision:
+          $ref: "#/components/schemas/BreakerDecision"
+    BreakerBaselineList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          description: Complete list. The daemon does not start if it configures more than 1000 keys.
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/BreakerBaseline"
+    BreakerOverrideRequest:
+      type: object
+      additionalProperties: false
+      required: [key, candidate_sha256, reason]
+      properties:
+        key:
+          $ref: "#/components/schemas/BreakerKey"
+        candidate_sha256:
+          description: Digest of the last blocked candidate of this key.
+          $ref: "#/components/schemas/Sha256"
+        reason:
+          $ref: "#/components/schemas/ReasonText"
+    BreakerOverride:
+      type: object
+      required: [request_id, key, candidate_sha256, state, requested_by, request_reason, requested_at, expires_at]
+      properties:
+        request_id:
+          $ref: "#/components/schemas/Uuid"
+        key:
+          $ref: "#/components/schemas/BreakerKey"
+        candidate_sha256:
+          $ref: "#/components/schemas/Sha256"
+        state:
+          $ref: "#/components/schemas/OverrideState"
+        requested_by:
+          $ref: "#/components/schemas/Name"
+        request_reason:
+          $ref: "#/components/schemas/ReasonText"
+        requested_at:
+          $ref: "#/components/schemas/Timestamp"
+        expires_at:
+          $ref: "#/components/schemas/Timestamp"
+        decided_by:
+          $ref: "#/components/schemas/Name"
+        decision_reason:
+          $ref: "#/components/schemas/ReasonText"
+        decided_at:
+          $ref: "#/components/schemas/Timestamp"
+    BreakerOverridePage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          description: Newest `requested_at` first.
+          type: array
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/BreakerOverride"
+        next_cursor:
+          $ref: "#/components/schemas/NextCursor"
+    AuditRecord:
+      description: |
+        One entry of the append-only audit log. A remote API event has a non-empty `key_id` and the
+        `wire_protocol` value `http-json` or `grpc-protobuf`.
+
+        A local host event has the `wire_protocol` value `local`, the reserved `actor` value `local-host-admin`
+        and an empty `key_id`. Its `action` and `operation` are `bootstrap.import_keys` or
+        `bootstrap.recover_keys`. Its `outcome` is `allowed` or `denied`.
+      type: object
+      required: [record_id, recorded_at, actor, key_id, operation, outcome, request_id, wire_protocol]
+      properties:
+        record_id:
+          $ref: "#/components/schemas/Uuid"
+        recorded_at:
+          $ref: "#/components/schemas/Timestamp"
+        actor:
+          description: Principal that made the request. `local-host-admin` for a local host event.
+          $ref: "#/components/schemas/Name"
+        key_id:
+          description: Key that signed the request. An empty string only for a local host event.
+          type: string
+          maxLength: 64
+          pattern: '^([a-z0-9][a-z0-9_-]{0,63})?$'
+        action:
+          description: Absent for a denied operation that is not a mutation.
+          $ref: "#/components/schemas/AuditAction"
+        operation:
+          description: Full Protobuf method name. Equal to `action` for a local host event.
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^(georoute\.v1\.ControlPlaneService\.[A-Za-z]+|bootstrap\.(import|recover)_keys)$'
+        outcome:
+          $ref: "#/components/schemas/AuditOutcome"
+        error_reason:
+          $ref: "#/components/schemas/ErrorReason"
+        reason:
+          $ref: "#/components/schemas/ReasonText"
+        request_id:
+          $ref: "#/components/schemas/Uuid"
+        wire_protocol:
+          $ref: "#/components/schemas/WireProtocol"
+        resource:
+          type: string
+          minLength: 1
+          maxLength: 256
+      if:
+        required: [wire_protocol]
+        properties:
+          wire_protocol:
+            const: local
+      then:
+        required: [action]
+        properties:
+          actor:
+            const: local-host-admin
+          key_id:
+            const: ""
+          outcome:
+            enum: [allowed, denied]
+        oneOf:
+          - required: [action, operation]
+            properties:
+              action:
+                const: bootstrap.import_keys
+              operation:
+                const: bootstrap.import_keys
+          - required: [action, operation]
+            properties:
+              action:
+                const: bootstrap.recover_keys
+              operation:
+                const: bootstrap.recover_keys
+      else:
+        properties:
+          actor:
+            not:
+              const: local-host-admin
+          key_id:
+            minLength: 1
+          action:
+            not:
+              enum: [bootstrap.import_keys, bootstrap.recover_keys]
+          operation:
+            pattern: '^georoute\.v1\.ControlPlaneService\.[A-Za-z]+$'
+          outcome:
+            enum: [started, succeeded, failed, denied]
+    AuditPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/AuditRecord"
+        next_cursor:
+          $ref: "#/components/schemas/NextCursor"
+    PublicKey:
+      description: |
+        One OpenSSH Ed25519 public key line without a line feed. The server rejects a value of more than 4096
+        UTF-8 bytes. `maxLength` counts Unicode code points, so a value with non-ASCII characters can pass the
+        schema and still be too long. The server also rejects each control character, including the non-ASCII
+        C1 characters U+0080 to U+009F.
+      type: string
+      minLength: 80
+      maxLength: 4096
+      pattern: '^ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}( [^\u0000-\u001F\u007F-\u009F]+)?$'
+    KeyRequest:
+      type: object
+      additionalProperties: false
+      required: [subject, role, reason]
+      properties:
+        subject:
+          description: Principal that will own the key. The value `local-host-admin` is reserved.
+          $ref: "#/components/schemas/Name"
+          not:
+            const: local-host-admin
+        role:
+          $ref: "#/components/schemas/Role"
+        auth_scheme:
+          description: Signature scheme of the key.
+          $ref: "#/components/schemas/AuthScheme"
+          default: ed25519
+        public_key:
+          description: Required for `ed25519`. Forbidden for `hkdf-hmac-sha256`.
+          $ref: "#/components/schemas/PublicKey"
+        reason:
+          $ref: "#/components/schemas/ReasonText"
+      if:
+        required: [auth_scheme]
+        properties:
+          auth_scheme:
+            const: hkdf-hmac-sha256
+      then:
+        properties:
+          role:
+            enum: [viewer, operator, auditor]
+        not:
+          required: [public_key]
+          properties:
+            public_key:
+              type: string
+      else:
+        required: [public_key]
+        properties:
+          public_key:
+            type: string
+    Key:
+      type: object
+      required: [principal, role, auth_scheme, state, created_at]
+      properties:
+        key_id:
+          description: Absent before approval. The server assigns the value.
+          $ref: "#/components/schemas/Name"
+        request_id:
+          description: Absent for a key that the host provisioned.
+          $ref: "#/components/schemas/Uuid"
+        principal:
+          $ref: "#/components/schemas/Name"
+        role:
+          $ref: "#/components/schemas/Role"
+        auth_scheme:
+          $ref: "#/components/schemas/AuthScheme"
+        public_key:
+          description: Absent for `hkdf-hmac-sha256`.
+          $ref: "#/components/schemas/PublicKey"
+        state:
+          $ref: "#/components/schemas/KeyState"
+        requested_by:
+          $ref: "#/components/schemas/Name"
+        approved_by:
+          $ref: "#/components/schemas/Name"
+        created_at:
+          $ref: "#/components/schemas/Timestamp"
+        expires_at:
+          description: Present only in the states `pending` and `expired`.
+          $ref: "#/components/schemas/Timestamp"
+        revoked_at:
+          description: Present only in the state `revoked`.
+          $ref: "#/components/schemas/Timestamp"
+      allOf:
+        - if:
+            required: [state]
+            properties:
+              state:
+                enum: [pending, expired]
+          then:
+            required: [request_id]
+            properties:
+              request_id:
+                minLength: 1
+        - if:
+            required: [state]
+            properties:
+              state:
+                enum: [active, revoked]
+          then:
+            required: [key_id]
+            properties:
+              key_id:
+                minLength: 1
+    KeyPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          description: Newest `created_at` first.
+          type: array
+          maxItems: 500
+          items:
+            $ref: "#/components/schemas/Key"
+        next_cursor:
+          $ref: "#/components/schemas/NextCursor"

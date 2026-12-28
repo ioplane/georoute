@@ -33,7 +33,7 @@ stateDiagram-v2
 ## Context
 
 - Operators control `georoute` with process flags and read its state from logs, probes and metrics. The repository has no remote control interface.
-- Issue #48 defines the control plane server. Issue #59 defines this contract. Issues #60 and #61 implement the CLI.
+- Issue #48 defines the control plane API contract. Issues #54, #49 and #55 implement the server. Issue #59 defines this contract. Issues #60 and #61 implement the CLI.
 - The packages `cmd/grctl`, `internal/grctl` and `internal/controlplane/client` do not exist yet.
 - `georoute` runs on exit nodes with access to FRR and `nftables`. Each additional dependency increases its attack surface.
 - [ADR-0003](0003-adopt-vertical-slice-package-architecture.md) defines four package tiers. It places `internal/cover`, `internal/manifest` and `internal/fsio` in Tier 0 and `internal/extras` in Tier 1.
@@ -92,7 +92,7 @@ flowchart TD
 |---|---|---|
 | `cmd/grctl` | 3 | `internal/grctl` |
 | `internal/grctl` | 2 | `internal/controlplane/client`, `internal/fsio`, `internal/manifest`, `internal/cover`, `internal/extras` |
-| `internal/controlplane/client` | 1 | The generated Protobuf package from issue #48 |
+| `internal/controlplane/client` | 1 | `api/gen/georoute/v1`, the generated Protobuf package from issue #54 |
 
 `internal/extras` parses CIDR files. It is a Tier 1 source slice, but it uses no network. This record does not change its tier.
 
@@ -107,11 +107,11 @@ flowchart TD
 - `internal/provenance`
 - `internal/telemetry`
 
-Issue #48 owns the generated Protobuf package and adds it to the import manifest.
+The issue that first adds the Go code of a package registers it in the import manifest. Issue #48 owns the Protobuf files and adds no Go code. Issue #54 generates `api/gen/georoute/v1` and registers it. [ADR-0007](0007-control-plane-api-contract.md) lists the server packages.
 
 Two gates must enforce the boundary:
 
-1. Issue #60 adds the three packages to the import manifest in [architecture.go](../../../internal/repoquality/architecture.go).
+1. Issue #60 adds `cmd/grctl`, `internal/grctl` and `internal/controlplane/client` to the import manifest in [architecture.go](../../../internal/repoquality/architecture.go).
 2. Issue #60 adds a Go check to `cmd/repoquality` that reads `go list -deps`. The check fails if `grctl` reaches a forbidden package.
 
 The same check fails if `cmd/georoute` reaches a CLI library. The check is Go code because the repository forbids shell pipelines in CI. It must run for `linux/amd64` and `linux/arm64` with the same `CGO_ENABLED=0`, `GOOS` and `GOARCH` values as the build.
@@ -207,11 +207,13 @@ The [security model](../specs/grctl-cli.md#security-model) defines the details.
 - **Maintenance:** maintainers track security notices for the new modules.
 - **Maintenance:** [.goreleaser.yml](../../../.goreleaser.yml) needs new build entries for `grctl`. It has no Windows build today.
 
-The diagram `threat-model-boundaries.svg` shows the current trust zones of `georoute`, Zone 0 to Zone 3. It does not contain the control plane trust zone.
-
-Issue #48 must add this zone to the threat model. It must either update `threat-model-boundaries.svg` or add `control-plane-trust-boundaries.svg`. This record must not move from `proposed` to `accepted` before that diagram is in the repository.
+The first diagram shows the current trust zones of `georoute`, Zone 0 to Zone 3.
 
 ![Trust boundaries of georoute](../../assets/threat-model-boundaries.svg)
+
+The second diagram, from issue #48, shows the control plane zones, Zone C0 to Zone C4. `grctl` is in Zone C0. This record must not move from `proposed` to `accepted` before this diagram is in the branch `main`.
+
+![Trust boundaries of the georoute control plane API](../../assets/control-plane-trust-boundaries.svg)
 
 ## Alternatives
 

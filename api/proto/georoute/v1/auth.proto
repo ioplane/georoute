@@ -1,0 +1,119 @@
+syntax = "proto3";
+
+package georoute.v1;
+
+import "georoute/v1/types.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/ioplane/georoute/api/gen/georoute/v1;georoutev1";
+
+// KeyState is the state of a key or of a request to add a key.
+enum KeyState {
+  KEY_STATE_UNSPECIFIED = 0;
+  // A second principal has not approved the key yet.
+  KEY_STATE_PENDING = 1;
+  KEY_STATE_ACTIVE = 2;
+  KEY_STATE_REVOKED = 3;
+  // Nobody approved the request before expires_at.
+  KEY_STATE_EXPIRED = 4;
+}
+
+// Key is one registered key or one request to add a key. It never contains
+// private or symmetric key material.
+message Key {
+  // Empty before approval. The server assigns the value.
+  string key_id = 1;
+  // UUID of the request. Empty for a key that the host provisioned.
+  string request_id = 2;
+  string principal = 3;
+  Role role = 4;
+  AuthScheme auth_scheme = 5;
+  // OpenSSH public key line, at most 4096 UTF-8 bytes. Empty for
+  // AUTH_SCHEME_HKDF_HMAC_SHA256.
+  string public_key = 6;
+  KeyState state = 7;
+  string requested_by = 8;
+  string approved_by = 9;
+  google.protobuf.Timestamp created_at = 10;
+  // Set only in the states pending and expired.
+  google.protobuf.Timestamp expires_at = 11;
+  // Set only in the state revoked.
+  google.protobuf.Timestamp revoked_at = 12;
+}
+
+message GetPrincipalRequest {}
+
+message GetPrincipalResponse {
+  string principal = 1;
+  // Exactly one role in v1.
+  repeated Role roles = 2;
+  string key_id = 3;
+  AuthScheme auth_scheme = 4;
+  string audience = 5;
+}
+
+message ListKeysRequest {
+  // 1 to 500. 0 selects the default of 100.
+  uint32 limit = 1;
+  // Opaque value from the previous page, at most 512 characters.
+  string cursor = 2;
+}
+
+message ListKeysResponse {
+  // Newest created_at first, at most 500 items.
+  repeated Key items = 1;
+  // Empty on the last page.
+  string next_cursor = 2;
+}
+
+message GetKeyRequestRequest {
+  // UUID from RequestKeyResponse.
+  string request_id = 1;
+}
+
+message GetKeyRequestResponse {
+  // Contains key_id after the approval.
+  Key key = 1;
+}
+
+message RequestKeyRequest {
+  // Principal that will own the key. "local-host-admin" is reserved and invalid.
+  string subject = 1;
+  // ROLE_APPROVER and ROLE_KEY_ADMIN are invalid for
+  // AUTH_SCHEME_HKDF_HMAC_SHA256.
+  Role role = 2;
+  // One OpenSSH Ed25519 public key line, at most 4096 UTF-8 bytes, without C0,
+  // DEL or C1 control characters. Required for AUTH_SCHEME_ED25519. Must be
+  // empty for AUTH_SCHEME_HKDF_HMAC_SHA256.
+  string public_key = 3;
+  // 1 to 256 characters without control characters.
+  string reason = 4;
+  // Unspecified selects AUTH_SCHEME_ED25519. A request for
+  // AUTH_SCHEME_HKDF_HMAC_SHA256 never contains the secret. The host
+  // administrator supplies it as a file before the approval.
+  AuthScheme auth_scheme = 5;
+}
+
+message RequestKeyResponse {
+  Key key = 1;
+}
+
+message ApproveKeyRequest {
+  string request_id = 1;
+  // 1 to 256 characters without control characters.
+  string reason = 2;
+}
+
+message ApproveKeyResponse {
+  Key key = 1;
+}
+
+message RevokeKeyRequest {
+  string key_id = 1;
+  // 1 to 256 characters without control characters.
+  string reason = 2;
+}
+
+message RevokeKeyResponse {
+  Key key = 1;
+}

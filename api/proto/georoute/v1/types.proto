@@ -1,0 +1,163 @@
+syntax = "proto3";
+
+package georoute.v1;
+
+option go_package = "github.com/ioplane/georoute/api/gen/georoute/v1;georoutev1";
+
+// HTTP/REST encodes an enum value as its name without the enum prefix, in
+// lowercase and with "-" instead of "_". BreakerReason keeps "_". ErrorReason
+// keeps "_" and uppercase. The server never sends an *_UNSPECIFIED value in
+// JSON. In a request, *_UNSPECIFIED means "no filter" for a filter field and is
+// invalid for a required field.
+
+// AddressFamily is an IP address family.
+enum AddressFamily {
+  ADDRESS_FAMILY_UNSPECIFIED = 0;
+  ADDRESS_FAMILY_IPV4 = 1;
+  ADDRESS_FAMILY_IPV6 = 2;
+}
+
+// PolicyGroup is the policy component of a circuit breaker key and the policy
+// of a published prefix.
+enum PolicyGroup {
+  POLICY_GROUP_UNSPECIFIED = 0;
+  POLICY_GROUP_AGGREGATE = 1;
+  POLICY_GROUP_201 = 2;
+  POLICY_GROUP_202 = 3;
+  POLICY_GROUP_203 = 4;
+}
+
+// TargetKind identifies a routing target.
+enum TargetKind {
+  TARGET_KIND_UNSPECIFIED = 0;
+  TARGET_KIND_FRR = 1;
+  TARGET_KIND_GOBGP_FEED = 2;
+  TARGET_KIND_FILE = 3;
+  TARGET_KIND_IOSXE = 4;
+  TARGET_KIND_OCSERV = 5;
+}
+
+// Role is a role of a principal. A role that is not listed has no permissions.
+enum Role {
+  ROLE_UNSPECIFIED = 0;
+  ROLE_VIEWER = 1;
+  ROLE_OPERATOR = 2;
+  ROLE_APPROVER = 3;
+  ROLE_AUDITOR = 4;
+  ROLE_KEY_ADMIN = 5;
+}
+
+// AuthScheme is the signature scheme of a registered key.
+enum AuthScheme {
+  AUTH_SCHEME_UNSPECIFIED = 0;
+  AUTH_SCHEME_ED25519 = 1;
+  AUTH_SCHEME_HKDF_HMAC_SHA256 = 2;
+}
+
+// WireProtocol is the interface that received a request. gRPC over TLS and gRPC
+// over a Unix domain socket share WIRE_PROTOCOL_GRPC_PROTOBUF.
+enum WireProtocol {
+  WIRE_PROTOCOL_UNSPECIFIED = 0;
+  WIRE_PROTOCOL_HTTP_JSON = 1;
+  WIRE_PROTOCOL_GRPC_PROTOBUF = 2;
+  // Only for the audit record of a local host command, for example a bootstrap
+  // import. The server never accepts this value from a network or UDS request.
+  // It never appears in an idempotency record.
+  WIRE_PROTOCOL_LOCAL = 3;
+}
+
+// ErrorReason is the stable machine-readable cause of a failure. The comment of
+// each value gives the HTTP status and the gRPC status.
+enum ErrorReason {
+  ERROR_REASON_UNSPECIFIED = 0;
+  // 400, InvalidArgument.
+  ERROR_REASON_INVALID_ARGUMENT = 1;
+  // 400, InvalidArgument.
+  ERROR_REASON_IDEMPOTENCY_KEY_INVALID = 2;
+  // 400, InvalidArgument. The cursor is malformed or its snapshot is gone.
+  ERROR_REASON_CURSOR_INVALID = 3;
+  // 400. HTTP/REST only.
+  ERROR_REASON_CONTENT_ENCODING_FORBIDDEN = 4;
+  // 415. HTTP/REST only.
+  ERROR_REASON_UNSUPPORTED_MEDIA_TYPE = 5;
+  // 413, ResourceExhausted.
+  ERROR_REASON_PAYLOAD_TOO_LARGE = 6;
+  // 401, Unauthenticated.
+  ERROR_REASON_AUTHENTICATION_FAILED = 7;
+  // 401, Unauthenticated. The pair of key identifier and nonce is registered.
+  ERROR_REASON_NONCE_REUSED = 8;
+  // 403, PermissionDenied.
+  ERROR_REASON_PERMISSION_DENIED = 9;
+  // 403, PermissionDenied.
+  ERROR_REASON_SOD_SAME_PRINCIPAL = 10;
+  // 404, NotFound.
+  ERROR_REASON_NOT_FOUND = 11;
+  // 409, AlreadyExists.
+  ERROR_REASON_ALREADY_EXISTS = 12;
+  // 409, Aborted. Another cycle of the same country is active.
+  ERROR_REASON_RUN_IN_PROGRESS = 13;
+  // 409, Aborted.
+  ERROR_REASON_IDEMPOTENCY_IN_PROGRESS = 14;
+  // 409, FailedPrecondition.
+  ERROR_REASON_IDEMPOTENCY_KEY_REUSED = 15;
+  // 412, FailedPrecondition. A request is approved, rejected or consumed.
+  ERROR_REASON_REQUEST_NOT_PENDING = 16;
+  // 412, FailedPrecondition.
+  ERROR_REASON_REQUEST_EXPIRED = 17;
+  // 412, FailedPrecondition. The digest is not the last blocked candidate.
+  ERROR_REASON_CANDIDATE_MISMATCH = 18;
+  // 412, FailedPrecondition. corrupt_baseline, family_mismatch or empty target.
+  ERROR_REASON_OVERRIDE_FORBIDDEN = 19;
+  // 412, FailedPrecondition. In v1 only Run.failure_reason contains this value.
+  ERROR_REASON_BREAKER_BLOCKED = 20;
+  // 429, ResourceExhausted.
+  ERROR_REASON_RESOURCE_EXHAUSTED = 21;
+  // 500, Internal.
+  ERROR_REASON_INTERNAL = 22;
+  // 500, Internal. The server cannot prove the result of a mutation.
+  ERROR_REASON_OUTCOME_UNKNOWN = 23;
+  // 503, Unavailable. Includes a full or unavailable state store.
+  ERROR_REASON_UNAVAILABLE = 24;
+  // 504, DeadlineExceeded.
+  ERROR_REASON_DEADLINE_EXCEEDED = 25;
+  // 412, FailedPrecondition. The host has no valid secret file for the approval
+  // of an AUTH_SCHEME_HKDF_HMAC_SHA256 key.
+  ERROR_REASON_KEY_MATERIAL_UNAVAILABLE = 26;
+}
+
+// FieldViolation describes one invalid field of a request.
+message FieldViolation {
+  // Path of the field in snake_case with "." between the levels, for example
+  // "key.country", or the name of a header or a query parameter. "body" stands
+  // for the complete message. At most 128 characters.
+  string field = 1;
+  // Stable machine-readable code: "REQUIRED", "FORBIDDEN", "INVALID_FORMAT",
+  // "INVALID_VALUE", "OUT_OF_RANGE", "TOO_LONG", "DUPLICATE" or "UNKNOWN". A
+  // client must accept other values. At most 64 characters.
+  string code = 2;
+  // Explanation for a person, at most 256 characters. It never contains the
+  // rejected value or the name of an unknown field.
+  string message = 3;
+}
+
+// ErrorDetail is the detail message of each gRPC error status. It carries the
+// same reason and request identifier as the RFC 9457 body in HTTP/REST.
+message ErrorDetail {
+  ErrorReason reason = 1;
+  // Server-assigned UUID of the failed request.
+  string request_id = 2;
+  // Invalid fields, at most 32 items. Set only with the status InvalidArgument.
+  // Field number 3 is not in use.
+  repeated FieldViolation errors = 4;
+}
+
+// BreakerKey is the five-part key of a circuit breaker baseline.
+message BreakerKey {
+  // Two uppercase ASCII letters. OT and ZZ are invalid.
+  string country = 1;
+  TargetKind target = 2;
+  // RFC 1123 label of 1 to 63 lowercase characters.
+  string instance = 3;
+  AddressFamily family = 4;
+  PolicyGroup policy = 5;
+}

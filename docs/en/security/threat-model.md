@@ -1,6 +1,6 @@
 ---
 owner: "@dantte-lp"
-last_reviewed: "2026-12-27"
+last_reviewed: "2026-12-28"
 status: "active"
 doc_type: "architecture"
 template: "../templates/architecture.md"
@@ -52,6 +52,53 @@ flowchart TD
     Files --> Kernel
     CIDR --> IOSXE
 ```
+
+## Control plane API trust boundary
+
+> **Availability:** the control plane API is not available yet. Issues #54, #49 and #55 implement it. This section defines required controls, not current behavior.
+
+[ADR-0007](../adr/0007-control-plane-api-contract.md) adds a remote control path. A control request is untrusted input until all checks pass. The path has its own zones, from Zone C0 to Zone C4. They do not replace Zone 0 to Zone 3.
+
+![Trust boundaries of the georoute control plane API](../../assets/control-plane-trust-boundaries.svg)
+
+| Zone | Content | Condition for the next zone |
+|---|---|---|
+| C0: clients | Operators with `grctl`, automation jobs | None. Each request is untrusted |
+| C1: transport guard | TLS 1.3, optional client certificate, local Unix socket, size and load limits | The connection and the request are within the limits |
+| C2: auth and policy | Signature, replay guard, roles, separation of duties, idempotency, audit log | The policy permits the operation |
+| C3: operations | Interface `Operations` between `internal/controlplane` and `internal/app` | The request contains only typed values |
+| C4: execution | `flock`, circuit breaker, `commitPair`, IOS XE revert timer | None. This zone changes the targets |
+
+| Threat | Consequence if unmitigated | Required control |
+|---|---|---|
+| Replay of a captured request | A second route change or a repeated read | The server registers `(key_id, nonce)` atomically and permits a time difference of 60 seconds |
+| Changed body, target or `Idempotency-Key` | The server executes an operation that the operator did not sign | The signature covers the audience, the operation, the body digest and the key |
+| Duplicate authentication headers | A proxy and the server read different values | The server rejects each duplicate and never joins values |
+| Retry after a lost response | The server executes one mutation twice | A durable record binds the `Idempotency-Key` to the body digest, the operation and `wire_protocol` |
+| Different access rules on two transports | A client selects the weaker transport | One function applies the roles and the separation of duties on gRPC, HTTP/REST and the Unix socket |
+| Approval by the requester | One stolen key bypasses the circuit breaker | The server compares principals. The approval binds one candidate digest and works once |
+| Many or large requests before authentication | Exhausted memory, processor or state store | Limits for the body, headers, connections and rate. Only a valid signature creates a record |
+| Direct access to a target | A change without a lock, circuit breaker or rollback | `internal/controlplane` must not import a target slice or `internal/app` |
+| Full or damaged state store | A replay or a second execution | The server rejects each request that needs a record |
+| Lost administrator keys | No principal can revoke or approve a key | The host administrator runs `georoute --control-plane-recover-keys=<file>` offline. The API has no equivalent |
+| Misuse of the recovery command | An attacker replaces the administrators | The command needs a host shell, a free daemon lock and a `0600` file with the correct owner, opened with `O_NOFOLLOW`. It writes `bootstrap.recover_keys` to the audit log |
+| Forged local audit record | A remote action looks like a host action | The server never accepts `wire_protocol = "local"` from a request. It rejects the principal `local-host-admin` as a subject |
+| Stolen or old automation key | An attacker runs operations as the automation job | The rotation overlaps two keys without downtime. Two `key-admin` principals add a key, and one revokes the old key |
+| Automation secret in a request or a log | A reader of the traffic or the log gets the key | The API never carries the secret. The host and each client read it from a `0600` file |
+
+Procedures:
+
+1. [Recover lost administrator keys](../specs/control-plane-api.md#recover-lost-administrator-keys): stop the daemon, install at least two fresh public keys, run the command and start the daemon.
+2. [Rotate an automation key](../specs/control-plane-api.md#rotate-an-automation-key): add the new key, deploy the secret, verify requests with the new `key_id` and revoke the previous key.
+
+Residual risks:
+
+- A user with write access to the state directory can change the key registry and the audit log.
+- A host administrator can replace all `key-admin` keys. Host access is the trust anchor of the key registry.
+- Two operators who act together can approve a harmful override. The audit log records both principals.
+- Each daemon has its own key registry. A stolen key works on each node until an administrator revokes it there.
+
+The [control plane API reference](../specs/control-plane-api.md) defines the exact limits, headers and roles.
 
 ## Signed feed publication and recovery
 
@@ -215,6 +262,8 @@ Expected result: both commands exit with code `0`.
 
 ## Related documents
 
+- [ADR-0007: Expose the control plane through one Protobuf contract, two transports and one policy path](../adr/0007-control-plane-api-contract.md)
+- [Control plane API reference](../specs/control-plane-api.md)
 - [Signed GoBGP manifests and CIDR set diffing](../manifest-and-diff.md)
 - [IP intelligence client](../ipintel-client.md)
 - [Multi-source inputs and priorities](../data-sources.md)

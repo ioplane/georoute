@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package georoute.v1;
+
+import "georoute/v1/types.proto";
+import "google/protobuf/timestamp.proto";
+
+option go_package = "github.com/ioplane/georoute/api/gen/georoute/v1;georoutev1";
+
+// AuditOutcome is the outcome of an audited request.
+enum AuditOutcome {
+  AUDIT_OUTCOME_UNSPECIFIED = 0;
+  // The server recorded the mutation before execution. No result exists yet.
+  AUDIT_OUTCOME_STARTED = 1;
+  AUDIT_OUTCOME_SUCCEEDED = 2;
+  AUDIT_OUTCOME_FAILED = 3;
+  // RBAC or separation of duties denied the request, or the checks of a local
+  // host command failed.
+  AUDIT_OUTCOME_DENIED = 4;
+  // Only for WIRE_PROTOCOL_LOCAL. The host command changed the key registry in
+  // the same transaction as this record.
+  AUDIT_OUTCOME_ALLOWED = 5;
+}
+
+// AuditRecord is one entry of the append-only audit log.
+//
+// A remote API event has a non-empty key_id and the wire_protocol
+// WIRE_PROTOCOL_HTTP_JSON or WIRE_PROTOCOL_GRPC_PROTOBUF.
+//
+// A local host event has these values:
+//   - wire_protocol: WIRE_PROTOCOL_LOCAL
+//   - actor: the reserved principal "local-host-admin"
+//   - key_id: empty
+//   - action and operation: "bootstrap.import_keys" or "bootstrap.recover_keys"
+//   - outcome: AUDIT_OUTCOME_ALLOWED or AUDIT_OUTCOME_DENIED
+message AuditRecord {
+  // Server-assigned UUID.
+  string record_id = 1;
+  google.protobuf.Timestamp recorded_at = 2;
+  // Principal that made the request. "local-host-admin" for a local host event.
+  // No registered key can have this principal.
+  string actor = 3;
+  // Key that signed the request. Empty only for a local host event.
+  string key_id = 4;
+  // One of: "run", "breaker request-override", "breaker approve-override",
+  // "breaker reject-override", "keys request-add", "keys approve-add",
+  // "keys revoke", "bootstrap.import_keys", "bootstrap.recover_keys". Empty for
+  // a denied operation that is not a mutation.
+  string action = 5;
+  // Full Protobuf method name, for example
+  // "georoute.v1.ControlPlaneService.StartRun". Equal to action for a local
+  // host event.
+  string operation = 6;
+  AuditOutcome outcome = 7;
+  // Set only for the outcomes failed and denied.
+  ErrorReason error_reason = 8;
+  // Reason that the actor supplied. Empty if the request has none.
+  string reason = 9;
+  // Server-assigned UUID of the audited request or local host command.
+  string request_id = 10;
+  WireProtocol wire_protocol = 11;
+  // Identifier of the affected object, for example a run_id or a key_id.
+  string resource = 12;
+}
+
+message ListAuditRecordsRequest {
+  // Inclusive lower limit. Absent means no limit.
+  google.protobuf.Timestamp since = 1;
+  // Exclusive upper limit. Absent means no limit.
+  google.protobuf.Timestamp until = 2;
+  // Empty selects each actor.
+  string actor = 3;
+  // Value from AuditRecord.action. Empty selects each action.
+  string action = 4;
+  // 1 to 1000. 0 selects the default of 100.
+  uint32 limit = 5;
+  // Opaque value from the previous page, at most 512 characters.
+  string cursor = 6;
+}
+
+message ListAuditRecordsResponse {
+  // Newest first.
+  repeated AuditRecord items = 1;
+  // Empty on the last page.
+  string next_cursor = 2;
+}

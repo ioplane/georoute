@@ -31,7 +31,7 @@ flowchart LR
     Index --> Dec["Decisions"]
     Arch --> ArchDocs["Overview, streaming, threat model"]
     Ops --> OpsDocs["Deployment, Helm, runbook, manifests, benchmarks, releases"]
-    Ref --> RefDocs["Configuration, observability, sources, IP intelligence, circuit breaker, GoBGP Schema v2, ocserv split-tunnel, grctl CLI, glossary"]
+    Ref --> RefDocs["Configuration, observability, sources, IP intelligence, circuit breaker, GoBGP Schema v2, ocserv split-tunnel, grctl CLI, control plane API, glossary"]
     Std --> StdDocs["Documentation, naming, coding style, templates"]
     Dec --> DecDocs["ADR and RFC registries"]
 ```
@@ -67,6 +67,7 @@ flowchart LR
 | Look up GoBGP feed Schema v2 fields, flags, and validation rules | [specs/gobgp-feed-schema-v2.md](specs/gobgp-feed-schema-v2.md) |
 | Look up ocserv split-tunnel directives, flags, and route budgets | [specs/ocserv-split-tunnel.md](specs/ocserv-split-tunnel.md) |
 | Look up the planned `grctl` commands, configuration, and exit codes | [specs/grctl-cli.md](specs/grctl-cli.md) |
+| Look up the planned control plane API operations, roles, and errors | [specs/control-plane-api.md](specs/control-plane-api.md) |
 | Look up project terms and abbreviations | [glossary.md](glossary.md) |
 
 ## Standards and templates
@@ -91,6 +92,7 @@ The catalog contains the templates for [architecture](templates/architecture.md)
 | Read why Schema v2 publishes policy groups (accepted) | [ADR-0004](adr/0004-gobgp-feed-schema-v2-multi-policy.md) |
 | Read why GeoRoute renders route-only ocserv profiles with optional signed manifests (accepted) | [ADR-0005](adr/0005-ocserv-split-tunnel-export-contract.md) |
 | Read why the operator CLI `grctl` is a separate binary (proposed) | [ADR-0006](adr/0006-grctl-operator-cli-architecture.md) |
+| Read why the control plane API has two transports and one policy path (proposed) | [ADR-0007](adr/0007-control-plane-api-contract.md) |
 | Propose a cross-cutting design change (RFC) | [rfc/README.md](rfc/README.md) |
 
 Russian translations mirror this tree 1:1 under [../ru/index.md](../ru/index.md).
