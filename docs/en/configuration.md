@@ -13,7 +13,7 @@ This reference is for operators who configure `georoute`. It documents every com
 ## Precedence rules
 
 1. Each explicit CLI flag (`--<flag>=<value>`) overrides its own environment variable.
-2. Unvisited flags fall back to `GEOROUTE_<FLAG_NAME>` (hyphens replaced with underscores, uppercase). GeoRoute ignores empty values except for `GEOROUTE_CIRCUIT_BREAKER` and `GEOROUTE_CIRCUIT_BREAKER_*`.
+2. Unvisited flags fall back to `GEOROUTE_<FLAG_NAME>` (hyphens replaced with underscores, uppercase). GeoRoute ignores empty values except for `GEOROUTE_CIRCUIT_BREAKER` and `GEOROUTE_CIRCUIT_BREAKER_*` and the settings in the IOS XE configuration generation table.
 3. Unset country-dependent parameters derive automatically from `--country` (`<CC>` uppercase, `<cc>` lowercase).
 
 `--mode` and `--target-mode` name the same setting. GeoRoute resolves each name against its own variable,
@@ -251,13 +251,13 @@ See [baseline creation and recovery](circuit-breaker.md) and [decision logs and 
 | `--verify-manifest` / `--verify-feed` | `""` | offline verify | Authenticate the feed against manifest and exit. |
 | `--diff-prev` / `--diff-next` / `--max-drop-ratio` | `""` | offline diff | Emit exact canonical CIDR set diff JSON and enforce `num/den` drop cap. |
 | `--iosxe-prefix-list` / `--iosxe-route-map` | derived | `iosxe` | IOS XE `ip prefix-list` (`PL-GEOROUTE-<CC>-V4`) and `route-map` names. |
-| `--iosxe-replace-prefix-list` | `false` | `iosxe` | Prepend `no ip prefix-list <name>` for idempotent full replacement. |
+| `--iosxe-replace-prefix-list` | `false` | `iosxe` | Remove each selected list before recreating it. |
 | `--iosxe-route-map-seq` / `--iosxe-route-map-deny-seq` | `10` / `9999` | `iosxe` | Permit and explicit deny sequence numbers (`permit < deny`). |
 | `--iosxe-static-next-hop` / `--iosxe-bgp-as` | `""` | `iosxe` | Optional IPv4 static-route origin + `redistribute static` BGP stanza. |
 | `--iosxe-static-route-map` / `--iosxe-static-route-name` / `--iosxe-static-tag` | derived / `0` | `iosxe` | Static redistribution route-map, route name, and numeric tag. |
 | `--iosxe-vrf-leak-route-map` / `--iosxe-vrf-leak-route-map-seq` | `""` / `20` | `iosxe` | Optional permit sequence for VRF route leaking. |
 | `--iosxe-apply-max-prefixes` | `100` | `iosxe` (`apply`) | Safety cap on IPv4 prefixes pushed over SSH. |
-| `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` (`apply`) | Router SSH endpoint and username. |
+| `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` | Router SSH endpoint and username. |
 | `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Mandatory `0600` private key and `known_hosts` verification file. |
 | `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | SSH session timeout and post-check `write memory` toggle. |
 
@@ -298,6 +298,31 @@ The feed directory must support hard links for rollback. The two files may resid
 Run `--verify-manifest` with `--verify-feed` before import. If verification fails during an update,
 discard the read and verify the entire pair again after publication. Import only the verified snapshot.
 See [publication and recovery](security/threat-model.md).
+
+### IOS XE configuration generation
+
+Use `--mode=render` for IPv6 or both families. Until #31, SSH `--mode=apply` supports IPv4 only.
+Selecting `ipv6` or `all` in apply mode exits with code `2` before connecting.
+
+| Flag | Environment variable | Default | Purpose |
+|---|---|---|---|
+| `--iosxe-family` | `GEOROUTE_IOSXE_FAMILY` | `ipv4` | Render `ipv4`, `ipv6` or `all`. |
+| `--iosxe-prefix-list-v6` | `GEOROUTE_IOSXE_PREFIX_LIST_V6` | `PL-GEOROUTE-<CC>-V6` | IPv6 prefix-list name. |
+| `--iosxe-route-map-v6` | `GEOROUTE_IOSXE_ROUTE_MAP_V6` | `RM-GEOROUTE-<CC>-V6-OUT` | Outbound IPv6 route-map. |
+| `--iosxe-static-next-hop-v6` | `GEOROUTE_IOSXE_STATIC_NEXT_HOP_V6` | `""` | Global unicast IPv6 next hop without a zone for `ipv6 route`. |
+| `--iosxe-static-route-map-v6` | `GEOROUTE_IOSXE_STATIC_ROUTE_MAP_V6` | `RM-GEOROUTE-<CC>-V6-STATIC` | IPv6 static redistribution policy. |
+| `--iosxe-static-route-name-v6` | `GEOROUTE_IOSXE_STATIC_ROUTE_NAME_V6` | `GEOROUTE_<CC>_V6` | Name for IPv6 static routes. |
+| `--iosxe-vrf-leak-route-map-v6` | `GEOROUTE_IOSXE_VRF_LEAK_ROUTE_MAP_V6` | `""` | Route-map for IPv6 VRF imports. |
+| `--iosxe-exclude-file` | `GEOROUTE_IOSXE_EXCLUDE_FILE` | `""` | IPv4 and IPv6 exclusion file. |
+| `--iosxe-mgmt-cidrs` | `GEOROUTE_IOSXE_MGMT_CIDRS` | `""` | Comma-separated management CIDRs or an absolute file path. |
+
+Omit unused settings in this table. Explicit empty values are invalid. Each file must contain at least one canonical CIDR, one per line.
+GeoRoute subtracts these networks and the literal IP in `--iosxe-ssh-host` (`/32` or `/128`) before rendering and checking the circuit breaker.
+For DNS names, supply the management networks explicitly with `--iosxe-mgmt-cidrs`.
+
+Use distinct object names for IPv4 and IPv6. Each nonempty family gets a separate prefix-list with a final deny.
+The `--iosxe-replace-prefix-list` flag prepends a removal command to each list.
+With `--iosxe-bgp-as`, one BGP block contains a section for each selected nonempty family.
 
 ### IOS XE apply and verification
 

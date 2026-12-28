@@ -309,7 +309,7 @@ func runMultiSource(
 	if f.Target == TargetFile {
 		return cycle.runFile(ctx, selected, version)
 	}
-	out := multiOutput{target: f.Target}
+	out := multiOutput{target: f.Target, iosFamily: f.IOSXEFamily}
 	if needsPolicyCovers(&f) {
 		out.covers.policies = make(policyCovers)
 	}

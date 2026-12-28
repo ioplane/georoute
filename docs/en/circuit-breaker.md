@@ -119,7 +119,7 @@ The runtime compares the cover that the target is about to publish, not the sour
 | `iosxe` | Managed prefixes after exclusions | Before `ApplyOverSSH` | `ApplyOverSSH` returns success with its postcheck, or the output is written in `render` mode |
 | `ocserv` | `route =` cover in each selected family | After special-use, operator, management and block exclusions | After writing stdout or publishing the profile and optional manifest |
 
-The current `file` and `iosxe` targets publish IPv4 only. The runtime does not create `ipv6` keys for them.
+The `file` target creates IPv4 keys only. For `iosxe`, `--iosxe-family` selects `ipv4` (default), `ipv6` or both keys (`all`). The breaker checks prefixes after subtracting management networks, the SSH IP address and entries from `--iosxe-exclude-file`. SSH apply supports IPv4 only.
 
 For multi-source `file` output, GeoRoute compares the aggregate and each selected policy with their baselines in bounded batches. It streams the candidate baselines to private temporary files and unlinks them as soon as they open. Each encoded baseline must fit in 32 MiB. GeoRoute publishes the baselines only after the output succeeds. A dry run checks the same limits without staging or publishing baselines.
 

@@ -1071,7 +1071,7 @@ func breakerIOSXEApplyFlags(t *testing.T) Flags {
 	t.Helper()
 	f := breakerFlags(t, TargetIOSXE)
 	f.TargetMode = TargetModeApply
-	f.IOSXESSHHost, f.IOSXESSHUser = "192.0.2.1", "operator"
+	f.IOSXESSHHost, f.IOSXESSHUser = "203.0.113.1", "operator"
 	f.IOSXESSHKeyFile, f.IOSXEKnownHostsFile = f.TargetOutput+".key", f.TargetOutput+".known"
 
 	return f

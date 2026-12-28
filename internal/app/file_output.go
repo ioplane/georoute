@@ -26,16 +26,17 @@ const (
 )
 
 type multiOutput struct {
-	lines   *bufio.Writer
-	file    *os.File
-	digest  hash.Hash
-	target  string
-	covers  targetCovers
-	sample  []byte
-	size    int64
-	count4  int
-	count6  int
-	pending int
+	lines     *bufio.Writer
+	file      *os.File
+	digest    hash.Hash
+	target    string
+	iosFamily string
+	covers    targetCovers
+	sample    []byte
+	size      int64
+	count4    int
+	count6    int
+	pending   int
 }
 
 func (o *multiOutput) startFile(file *os.File) {
@@ -56,7 +57,7 @@ func (o *multiOutput) stagePolicy(pol provenance.Policy, p netip.Prefix) {
 		} else {
 			o.covers.blockedV6 = append(o.covers.blockedV6, p)
 		}
-	case o.covers.policies != nil && pol.Routable() && (p.Addr().Is4() || targetSupportsIPv6(o.target)):
+	case o.covers.policies != nil && pol.Routable() && (p.Addr().Is4() || targetSupportsIPv6(o.target, o.iosFamily)):
 		o.covers.policies[pol] = append(o.covers.policies[pol], p)
 	}
 }
@@ -74,7 +75,7 @@ func (o *multiOutput) stage(pol provenance.Policy, p netip.Prefix) error {
 	}
 	if p.Addr().Is6() {
 		o.count6++
-		if targetSupportsIPv6(o.target) {
+		if targetSupportsIPv6(o.target, o.iosFamily) {
 			o.covers.v6 = append(o.covers.v6, p)
 		}
 

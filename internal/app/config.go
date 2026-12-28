@@ -202,6 +202,15 @@ type Flags struct {
 	GoBGPNextHop            string
 	GoBGPFamily             string
 	GoBGPExcludeFile        string
+	IOSXEFamily             string
+	IOSXEPrefixListV6       string
+	IOSXERouteMapV6         string
+	IOSXEStaticNextHopV6    string
+	IOSXEStaticRouteMapV6   string
+	IOSXEStaticRouteNameV6  string
+	IOSXEVRFLeakRouteMapV6  string
+	IOSXEExcludeFile        string
+	IOSXEMgmtCIDRs          string
 	IOSXEPrefixList         string
 	IOSXERouteMap           string
 	IOSXEStaticNextHop      string
@@ -423,6 +432,16 @@ func RegisterFeedFlags(fs *flag.FlagSet, f *Flags) {
 }
 
 func registerIOSXEFlags(fs *flag.FlagSet, flags *Flags) {
+	fs.StringVar(&flags.IOSXEFamily, "iosxe-family", cover.FamilyIPv4,
+		"IOS XE families: ipv4|ipv6|all (apply requires ipv4)")
+	fs.StringVar(&flags.IOSXEPrefixListV6, "iosxe-prefix-list-v6", "", "IOS XE IPv6 prefix-list name")
+	fs.StringVar(&flags.IOSXERouteMapV6, "iosxe-route-map-v6", "", "IOS XE IPv6 outbound route-map")
+	fs.StringVar(&flags.IOSXEStaticNextHopV6, "iosxe-static-next-hop-v6", "", "IOS XE IPv6 static next hop")
+	fs.StringVar(&flags.IOSXEStaticRouteMapV6, "iosxe-static-route-map-v6", "", "IOS XE IPv6 redistribution route-map")
+	fs.StringVar(&flags.IOSXEStaticRouteNameV6, "iosxe-static-route-name-v6", "", "IOS XE IPv6 static route name")
+	fs.StringVar(&flags.IOSXEVRFLeakRouteMapV6, "iosxe-vrf-leak-route-map-v6", "", "IOS XE IPv6 VRF leak route-map")
+	fs.StringVar(&flags.IOSXEExcludeFile, "iosxe-exclude-file", "", "IOS XE protected CIDR file")
+	fs.StringVar(&flags.IOSXEMgmtCIDRs, "iosxe-mgmt-cidrs", "", "IOS XE management CIDRs or absolute file path")
 	fs.StringVar(&flags.IOSXEPrefixList, "iosxe-prefix-list", "", "IOS XE prefix-list name")
 	fs.StringVar(&flags.IOSXERouteMap, "iosxe-route-map", "", "IOS XE route-map name")
 	fs.StringVar(&flags.IOSXEStaticNextHop, "iosxe-static-next-hop", "",
@@ -591,6 +610,13 @@ func (f *Flags) applyTargetDefaults() {
 func (f *Flags) applyIOSXEDefaults(cc string) {
 	cfg := f.IOSXEConfig()
 	iosxe.ApplyCountryDefaults(&cfg, cc, f.Target == TargetIOSXE)
+	if f.Target == TargetIOSXE {
+		f.IOSXEFamily = cfg.Family
+		f.IOSXEPrefixListV6 = cfg.PrefixListV6
+		f.IOSXERouteMapV6 = cfg.RouteMapV6
+		f.IOSXEStaticRouteMapV6 = cfg.StaticRouteMapV6
+		f.IOSXEStaticRouteNameV6 = cfg.StaticRouteNameV6
+	}
 	f.IOSXEPrefixList = cfg.PrefixList
 	f.IOSXERouteMap = cfg.RouteMap
 	f.IOSXEStaticRouteMap = cfg.StaticRouteMap
@@ -642,6 +668,15 @@ func (f *Flags) GoBGPConfig() gobgp.Config {
 // IOSXEConfig builds the vertical-slice iosxe.Config from Flags.
 func (f *Flags) IOSXEConfig() iosxe.Config {
 	return iosxe.Config{
+		Family:             f.IOSXEFamily,
+		PrefixListV6:       f.IOSXEPrefixListV6,
+		RouteMapV6:         f.IOSXERouteMapV6,
+		StaticNextHopV6:    f.IOSXEStaticNextHopV6,
+		StaticRouteMapV6:   f.IOSXEStaticRouteMapV6,
+		StaticRouteNameV6:  f.IOSXEStaticRouteNameV6,
+		VRFLeakRouteMapV6:  f.IOSXEVRFLeakRouteMapV6,
+		ExcludeFile:        f.IOSXEExcludeFile,
+		MgmtCIDRs:          f.IOSXEMgmtCIDRs,
 		TargetMode:         f.TargetMode,
 		PrefixList:         f.IOSXEPrefixList,
 		RouteMap:           f.IOSXERouteMap,
@@ -779,12 +814,25 @@ func validateDaemonMode(f Flags) error {
 	return nil
 }
 
+func strictIOSXEOption(name string) bool {
+	switch name {
+	case "iosxe-family", "iosxe-prefix-list-v6", "iosxe-route-map-v6",
+		"iosxe-static-next-hop-v6", "iosxe-static-route-map-v6", "iosxe-static-route-name-v6",
+		"iosxe-vrf-leak-route-map-v6", "iosxe-exclude-file", "iosxe-mgmt-cidrs":
+		return true
+	}
+	return false
+}
+
 func validateExplicitArtifactFlags(fs *flag.FlagSet) error {
 	if fs == nil {
 		return nil
 	}
 	var err error
 	fs.Visit(func(opt *flag.Flag) {
+		if strictIOSXEOption(opt.Name) && strings.TrimSpace(opt.Value.String()) == "" {
+			err = fmt.Errorf("%w: empty --%s", ErrInvalidStartup, opt.Name)
+		}
 		switch opt.Name {
 		case "gobgp-community", "gobgp-next-hop":
 			if version := fs.Lookup("gobgp-schema-version"); version != nil && version.Value.String() == "2" {
@@ -983,7 +1031,7 @@ func validateEffectiveTargetFlags(f Flags) error {
 			return fmt.Errorf("%w: %w", ErrUnsupportedTargetMode, err)
 		}
 		if err != nil {
-			return fmt.Errorf("validate iosxe flags: %w", err)
+			return fmt.Errorf("%w: validate iosxe flags: %w", ErrInvalidStartup, err)
 		}
 
 		return nil

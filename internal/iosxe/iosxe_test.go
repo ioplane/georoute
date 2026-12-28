@@ -115,6 +115,15 @@ func TestRenderPrefixListAndCandidates(t *testing.T) {
 	}
 }
 
+func TestIPv4StaticMapSequence(t *testing.T) {
+	t.Parallel()
+	cfg := dialogueConfig()
+	cfg.RouteMapSeq, cfg.RouteMapDenySeq = 2, 5
+	if got, err := Render(cfg, []netip.Prefix{mustPrefix(t, testCIDR)}); !errors.Is(err, ErrConfig) || got != "" {
+		t.Fatalf("invalid static map: %q, %v", got, err)
+	}
+}
+
 func TestValidateAndApplyGuards(t *testing.T) {
 	t.Parallel()
 	var cfg Config

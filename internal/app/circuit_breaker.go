@@ -35,10 +35,12 @@ type breakerSlice struct {
 
 func (c targetCovers) breakerSlices(f *Flags) []breakerSlice {
 	var keys []breakerSlice
-	if f.Target != TargetOcserv || f.OcservFamily != cover.FamilyIPv6 {
+	if (f.Target != TargetOcserv || f.OcservFamily != cover.FamilyIPv6) &&
+		(f.Target != TargetIOSXE || f.IOSXEFamily != cover.FamilyIPv6) {
 		keys = append(keys, breakerSlice{cover.FamilyIPv4, cover.BreakerPolicyAggregate, c.v4})
 	}
-	if targetSupportsIPv6(f.Target) && (f.Target != TargetOcserv || f.OcservFamily != cover.FamilyIPv4) {
+	if targetSupportsIPv6(f.Target, f.IOSXEFamily) &&
+		(f.Target != TargetOcserv || f.OcservFamily != cover.FamilyIPv4) {
 		keys = append(keys, breakerSlice{cover.FamilyIPv6, cover.BreakerPolicyAggregate, c.v6})
 	}
 	if c.policies == nil {

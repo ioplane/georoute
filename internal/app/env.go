@@ -17,7 +17,7 @@ var ErrInvalidEnv = errors.New("invalid GEOROUTE_* environment variable")
 
 // ApplyEnv populates any CLI flag not explicitly passed on the command line
 // from its matching GEOROUTE_<FLAG_NAME> environment variable. Empty values are
-// ignored except for breaker settings, where explicit empty values have meaning.
+// ignored except for breaker and IOS XE family, IPv6 and exclusion settings.
 func ApplyEnv(fs *flag.FlagSet) error {
 	return ApplyEnvLookup(fs, os.LookupEnv)
 }
@@ -39,7 +39,7 @@ func ApplyEnvLookup(fs *flag.FlagSet, lookup func(string) (string, bool)) error 
 		if !ok {
 			return
 		}
-		if !strings.HasPrefix(fl.Name, "circuit-breaker") {
+		if !strings.HasPrefix(fl.Name, "circuit-breaker") && !strictIOSXEOption(fl.Name) {
 			if !strings.HasPrefix(fl.Name, "ocserv-") {
 				raw = strings.TrimSpace(raw)
 			}

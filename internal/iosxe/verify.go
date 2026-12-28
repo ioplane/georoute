@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/ioplane/georoute/internal/cover"
 )
 
 const showScript = "terminal length 0\n" +
@@ -21,35 +23,74 @@ const (
 	mapCommand    = "route-map "
 )
 
-// ManagedState tracks the full prefix-list, named routes, static map and required policy clauses.
+// ManagedState tracks the prefix-list, static routes, route-maps and required policy clauses.
 type ManagedState struct {
 	ipv4 managedFamily
+	ipv6 managedFamily
 }
 
 type managedFamily struct {
-	prefixes  map[int]string
-	routes    map[string]struct{}
-	policy    map[string]struct{}
-	staticMap []string
+	prefixes         map[int]string
+	routes           map[string]struct{}
+	policy           map[string]struct{}
+	outboundSections map[string]struct{}
+	staticMap        []string
 }
 
 func targetState(cfg Config, candidate string) (ManagedState, error) {
-	if cfg.StaticNextHop != "" && cfg.StaticRouteName == "" {
-		return ManagedState{}, fmt.Errorf("%w: static routes require a name for SSH apply", ErrConfig)
+	if cfg.StaticNextHop != "" && cfg.StaticRouteName == "" ||
+		cfg.StaticNextHopV6 != "" && cfg.StaticRouteNameV6 == "" {
+		return ManagedState{}, fmt.Errorf("%w: static route name required for apply", ErrConfig)
 	}
-	if cfg.BGPAS != "" && cfg.StaticRouteMap == "" {
-		return ManagedState{}, fmt.Errorf("%w: BGP requires a static route-map", ErrConfig)
+	return VerifyCandidate(cfg, candidate)
+}
+
+// VerifyCandidate accepts only complete, reproducible managed configurations.
+func VerifyCandidate(cfg Config, candidate string) (ManagedState, error) {
+	if err := cfg.validateObjects(); err != nil {
+		return ManagedState{}, err
 	}
 	state, err := parseState(cfg, candidate)
 	if err != nil {
 		return ManagedState{}, fmt.Errorf("parse candidate: %w", err)
 	}
-	const minEntries = 2 // At least one permit and the explicit tail deny.
-	if len(state.ipv4.prefixes) < minEntries || len(state.ipv4.policy) == 0 {
-		return ManagedState{}, fmt.Errorf("%w: incomplete candidate", ErrConfig)
+	v4, err := state.ipv4.permits(ipv4Target(cfg))
+	if err != nil {
+		return ManagedState{}, err
 	}
-
+	v6, err := state.ipv6.permits(ipv6Target(cfg))
+	if err != nil {
+		return ManagedState{}, err
+	}
+	rendered, err := RenderDualStack(cfg, v4, v6)
+	if err != nil {
+		return ManagedState{}, err
+	}
+	if rendered == "" || rendered != candidate {
+		return ManagedState{}, fmt.Errorf("%w: incomplete or inconsistent candidate", ErrConfig)
+	}
 	return state, nil
+}
+
+func (s managedFamily) permits(target FamilyTarget) ([]netip.Prefix, error) {
+	if len(s.prefixes) == 0 {
+		return nil, nil
+	}
+	if target.BGPAS != "" && target.StaticRouteMap == "" {
+		return nil, fmt.Errorf("%w: missing redistribution map", ErrConfig)
+	}
+	var ps []netip.Prefix
+	for _, seq := range slices.Sorted(maps.Keys(s.prefixes)) {
+		if seq == iosxeDenyTailSeq {
+			continue
+		}
+		p, err := netip.ParsePrefix(strings.TrimPrefix(s.prefixes[seq], "permit "))
+		if err != nil {
+			return nil, fmt.Errorf("%w: expected permit: %w", ErrConfig, err)
+		}
+		ps = append(ps, p)
+	}
+	return ps, nil
 }
 
 // VerifyApplyOutput compares the independent running-config response with the rendered target.
@@ -59,26 +100,45 @@ func VerifyApplyOutput(cfg Config, want ManagedState, out string) error {
 		return err
 	}
 
-	return verifyFamily(ipv4Target(cfg), want.ipv4, got.ipv4)
+	if len(want.ipv4.prefixes)+len(want.ipv6.prefixes) == 0 {
+		return ErrPostcheckFailed
+	}
+	if diff := DiffManagedState(cfg, got, want); len(diff) > 0 {
+		return fmt.Errorf("%w: %s", ErrPostcheckFailed, strings.Join(diff, ", "))
+	}
+	return nil
 }
 
-func verifyFamily(target FamilyTarget, want, got managedFamily) error {
-	if len(want.prefixes) == 0 || !maps.Equal(got.prefixes, want.prefixes) {
-		return fmt.Errorf("%w: prefix-list %q differs", ErrPostcheckFailed, target.PrefixList)
+// DiffManagedState lists changed managed objects in family order.
+func DiffManagedState(cfg Config, current, want ManagedState) []string {
+	diff := familyDiff(ipv4Target(cfg), current.ipv4, want.ipv4)
+	return append(diff, familyDiff(ipv6Target(cfg), current.ipv6, want.ipv6)...)
+}
+
+func familyDiff(target FamilyTarget, got, want managedFamily) []string {
+	var diff []string
+	if !maps.Equal(got.prefixes, want.prefixes) {
+		diff = append(diff, "prefix-list "+target.PrefixList)
 	}
 	if !maps.Equal(got.routes, want.routes) {
-		return fmt.Errorf("%w: static routes named %q differ", ErrPostcheckFailed, target.StaticRouteName)
+		diff = append(diff, "static routes "+target.StaticRouteName)
 	}
-	if len(want.staticMap) > 0 && !slices.Equal(got.staticMap, want.staticMap) {
-		return fmt.Errorf("%w: static route-map %q differs", ErrPostcheckFailed, target.StaticRouteMap)
+	if !slices.Equal(got.staticMap, want.staticMap) {
+		diff = append(diff, "static route-map "+target.StaticRouteMap)
 	}
+	if !maps.Equal(got.outboundSections, want.outboundSections) || !got.hasPolicy(want) {
+		diff = append(diff, "policy "+target.RouteMap)
+	}
+	return diff
+}
+
+func (s managedFamily) hasPolicy(want managedFamily) bool {
 	for clause := range want.policy {
-		if _, ok := got.policy[clause]; !ok {
-			return fmt.Errorf("%w: missing %q", ErrPostcheckFailed, clause)
+		if _, ok := s.policy[clause]; !ok {
+			return false
 		}
 	}
-
-	return nil
+	return true
 }
 
 func cliLine(raw string) (string, bool) {
@@ -173,13 +233,39 @@ func hasTokenPrefix(line, prefix string) bool {
 }
 
 func parseState(cfg Config, config string) (ManagedState, error) {
-	state := managedFamily{
-		prefixes: make(map[int]string),
-		routes:   make(map[string]struct{}),
-		policy:   make(map[string]struct{}),
+	if err := cfg.checkFamily(); err != nil {
+		return ManagedState{}, err
 	}
-	list := prefixCommand + cfg.PrefixList
-	staticMap := mapCommand + cfg.renderedStaticMap()
+	var result ManagedState
+	var err error
+	if cfg.Family != cover.FamilyIPv6 {
+		result.ipv4, err = parseFamily(ipv4Target(cfg), cover.FamilyIPv4, config)
+		if err != nil {
+			return ManagedState{}, err
+		}
+	}
+	if cfg.effectiveFamily() != cover.FamilyIPv4 {
+		result.ipv6, err = parseFamily(ipv6Target(cfg), cover.FamilyIPv6, config)
+		if err != nil {
+			return ManagedState{}, err
+		}
+	}
+	return result, nil
+}
+
+func parseFamily(target FamilyTarget, family, config string) (managedFamily, error) {
+	state := managedFamily{
+		prefixes:         make(map[int]string),
+		routes:           make(map[string]struct{}),
+		policy:           make(map[string]struct{}),
+		outboundSections: make(map[string]struct{}),
+	}
+	ip := "ip"
+	if family == cover.FamilyIPv6 {
+		ip = "ipv6"
+	}
+	list := ip + " prefix-list " + target.PrefixList
+	staticMap := mapCommand + target.StaticRouteMap
 	var section string
 	for raw := range strings.SplitSeq(config, "\n") {
 		line := strings.Join(strings.Fields(raw), " ")
@@ -189,33 +275,35 @@ func parseState(cfg Config, config string) (ManagedState, error) {
 		indented := raw[0] == ' ' || raw[0] == '\t'
 		if !indented {
 			section = line
+			if hasTokenPrefix(line, mapCommand+target.RouteMap) {
+				state.outboundSections[line] = struct{}{}
+			}
 		}
 		var err error
 		switch {
 		case hasTokenPrefix(line, list):
-			if indented {
-				return ManagedState{}, fmt.Errorf("%w: nested prefix-list entry", ErrPostcheckFailed)
-			}
-			err = state.addPrefix(strings.TrimPrefix(line, list+" "))
-		case hasTokenPrefix(section, staticMap) || hasTokenPrefix(line, staticMap):
+			err = state.addPrefix(strings.TrimPrefix(line, list+" "), family, indented)
+		case target.StaticRouteMap != "" && (hasTokenPrefix(section, staticMap) || hasTokenPrefix(line, staticMap)):
 			if indented {
 				line = " " + line
 			}
 			state.staticMap = append(state.staticMap, line)
-		case strings.HasPrefix(line, routeCommand) && cfg.StaticRouteName != "":
-			err = state.addRoute(line, cfg.StaticRouteName)
+		case strings.HasPrefix(line, ip+" route "):
+			err = state.addRoute(line, target, family)
 		default:
-			section = state.recordPolicy(section, line, cfg)
+			section = state.recordPolicy(section, line, target, family)
 		}
 		if err != nil {
-			return ManagedState{}, err
+			return managedFamily{}, err
 		}
 	}
-
-	return ManagedState{ipv4: state}, nil
+	return state, nil
 }
 
-func (s managedFamily) addPrefix(entry string) error {
+func (s managedFamily) addPrefix(entry, family string, indented bool) error {
+	if indented {
+		return fmt.Errorf("%w: nested prefix-list entry", ErrPostcheckFailed)
+	}
 	rest, ok := strings.CutPrefix(entry, "seq ")
 	number, rule, _ := strings.Cut(rest, " ")
 	seq, err := strconv.Atoi(number)
@@ -225,7 +313,7 @@ func (s managedFamily) addPrefix(entry string) error {
 	if _, exists := s.prefixes[seq]; exists {
 		return fmt.Errorf("%w: duplicate prefix-list sequence", ErrPostcheckFailed)
 	}
-	if !validPrefixRule(seq, rule) {
+	if !validPrefixRule(seq, rule, family) {
 		return fmt.Errorf("%w: invalid prefix-list rule", ErrPostcheckFailed)
 	}
 	s.prefixes[seq] = rule
@@ -233,79 +321,112 @@ func (s managedFamily) addPrefix(entry string) error {
 	return nil
 }
 
-func validPrefixRule(seq int, rule string) bool {
-	if seq == iosxeDenyTailSeq && rule == iosxeDenyTail {
-		return true
+func validPrefixRule(seq int, rule, family string) bool {
+	if seq == iosxeDenyTailSeq {
+		return family == cover.FamilyIPv4 && rule == iosxeDenyTail || family == cover.FamilyIPv6 && rule == denyTailV6()
 	}
 	action, cidr, _ := strings.Cut(rule, " ")
 	prefix, err := netip.ParsePrefix(cidr)
 
-	return (action == "permit" || action == "deny") && err == nil && prefix.Addr().Is4() &&
+	return (action == "permit" || action == "deny") && err == nil && !prefix.Addr().Is4In6() &&
+		prefix.Addr().Is4() == (family == cover.FamilyIPv4) &&
 		prefix.Bits() > 0 && prefix == prefix.Masked()
 }
 
-func (s managedFamily) recordPolicy(section, line string, cfg Config) string {
-	if strings.HasPrefix(section, mapCommand) {
-		switch line {
-		case section:
-			s.policy[section] = struct{}{}
-		case "match ip address prefix-list " + cfg.PrefixList:
+func (s managedFamily) recordPolicy(section, line string, t FamilyTarget, family string) string {
+	if section == mapCommand+t.RouteMap+" permit "+strconv.Itoa(t.RouteMapSeq) ||
+		section == mapCommand+t.RouteMap+" deny "+strconv.Itoa(t.RouteMapDenySeq) ||
+		section == mapCommand+t.VRFLeakRouteMap+" permit "+strconv.Itoa(t.VRFLeakRouteMapSeq) {
+		if line == section || strings.HasPrefix(line, "match ") {
 			s.policy[section+" / "+line] = struct{}{}
 		}
-
 		return section
 	}
-	if section == bgpCommand+cfg.BGPAS && line == "address-family ipv4" {
-		return section + " / " + line
+	router := bgpCommand + t.BGPAS
+	af := router + " / address-family " + family
+	if section == router && line == "address-family "+family {
+		return af
 	}
-	if section == bgpCommand+cfg.BGPAS+" / address-family ipv4" {
+	if section == af {
 		if line == "exit-address-family" || strings.HasPrefix(line, "address-family ") {
-			return bgpCommand + cfg.BGPAS
+			return router
 		}
-		if line == "redistribute static route-map "+cfg.StaticRouteMap {
+		if hasTokenPrefix(line, "redistribute static") {
 			s.policy[section+" / "+line] = struct{}{}
 		}
 	}
-
 	return section
 }
 
-func (s managedFamily) addRoute(line, name string) error {
-	if !strings.Contains(line+" ", " name "+name+" ") {
+func (s managedFamily) addRoute(line string, target FamilyTarget, family string) error {
+	name := target.StaticRouteName
+	if name == "" {
+		if target.StaticNextHop == "" || strings.Contains(line, " name ") {
+			return nil
+		}
+	} else if !strings.Contains(line+" ", " name "+name+" ") {
 		return nil
 	}
+	route, err := parseRoute(line, name, family)
+	if err != nil {
+		return err
+	}
+	if _, ok := s.routes[route]; ok {
+		return fmt.Errorf("%w: duplicate static route", ErrPostcheckFailed)
+	}
+	s.routes[route] = struct{}{}
+	return nil
+}
+
+func parseRoute(line, name, family string) (string, error) {
+	if family == cover.FamilyIPv6 {
+		fields := strings.Fields(strings.TrimPrefix(line, "ipv6 route "))
+		const minFields = 2
+		if len(fields) < minFields {
+			return "", fmt.Errorf("%w: incomplete IPv6 route", ErrPostcheckFailed)
+		}
+		p, err := netip.ParsePrefix(fields[0])
+		hop, hopErr := netip.ParseAddr(fields[1])
+		if err != nil || !p.Addr().Is6() || p.Addr().Is4In6() || p.Bits() == 0 || p != p.Masked() ||
+			hopErr != nil || !validNextHopV6(hop) {
+			return "", fmt.Errorf("%w: invalid IPv6 route", ErrPostcheckFailed)
+		}
+		tag, err := routeTag(strings.Join(fields[2:], " "), name)
+		if err != nil {
+			return "", err
+		}
+		return RenderStaticRoutesV6([]netip.Prefix{p}, hop.String(), name, tag), nil
+	}
+	return parseRouteV4(line, name)
+}
+
+func parseRouteV4(line, name string) (string, error) {
 	fields := strings.Fields(strings.TrimPrefix(line, routeCommand))
-	const minFields = 5 // Network, mask, next hop, name keyword and value.
+	const minFields = 3 // Network, mask and next hop.
 	if len(fields) < minFields {
-		return fmt.Errorf("%w: incomplete named route", ErrPostcheckFailed)
+		return "", fmt.Errorf("%w: incomplete IPv4 route", ErrPostcheckFailed)
 	}
 	addr, addrErr := netip.ParseAddr(fields[0])
 	mask, maskErr := netip.ParseAddr(fields[1])
 	hop, hopErr := netip.ParseAddr(fields[2])
 	if addrErr != nil || maskErr != nil || hopErr != nil || !addr.Is4() || !mask.Is4() || !hop.Is4() {
-		return fmt.Errorf("%w: invalid static route address", ErrPostcheckFailed)
+		return "", fmt.Errorf("%w: invalid static route address", ErrPostcheckFailed)
 	}
 	bits, width := net.IPMask(mask.AsSlice()).Size()
 	prefix := netip.PrefixFrom(addr, bits)
 	if width != ipv4Bits || bits == 0 || prefix != prefix.Masked() {
-		return fmt.Errorf("%w: invalid static route network", ErrPostcheckFailed)
+		return "", fmt.Errorf("%w: invalid static route network", ErrPostcheckFailed)
 	}
 	tag, err := routeTag(strings.Join(fields[3:], " "), name)
 	if err != nil {
-		return err
+		return "", err
 	}
-	route := RenderStaticRoutes([]netip.Prefix{prefix}, hop.String(), name, tag)
-	if _, ok := s.routes[route]; ok {
-		return fmt.Errorf("%w: duplicate static route", ErrPostcheckFailed)
-	}
-	s.routes[route] = struct{}{}
-
-	return nil
+	return RenderStaticRoutes([]netip.Prefix{prefix}, hop.String(), name, tag), nil
 }
 
 func routeTag(options, name string) (int, error) {
 	label := "name " + name
-	if options == label {
+	if options == label || name == "" && options == "" {
 		return 0, nil
 	}
 	if rest, found := strings.CutPrefix(options, label+" "); found {

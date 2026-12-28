@@ -15,6 +15,7 @@ import (
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
 
+	"github.com/ioplane/georoute/internal/cover"
 	"github.com/ioplane/georoute/internal/fsio"
 )
 
@@ -99,6 +100,9 @@ type SSHExchange func(context.Context, string) (string, string, error)
 
 // ApplyOverSSH verifies running state in a separate shell so even bare configuration echoes cannot match.
 func ApplyOverSSH(ctx context.Context, cfg Config, candidate string, logger *slog.Logger) error {
+	if cfg.effectiveFamily() != cover.FamilyIPv4 {
+		return ErrUnsupportedFamily
+	}
 	if cfg.Exchange == nil {
 		return runScripts(cfg, candidate, logger, func(script string, check func() error) (shellResult, error) {
 			return runSSHScript(ctx, cfg, script, check)

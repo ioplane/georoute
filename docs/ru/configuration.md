@@ -13,7 +13,7 @@ template: "templates/reference.md"
 ## Приоритет параметров
 
 1. Каждый явный флаг CLI (`--<flag>=<value>`) имеет приоритет над своей переменной окружения.
-2. Для неуказанных флагов читаются переменные `GEOROUTE_<FLAG_NAME>` (дефисы заменяются на подчёркивания, верхний регистр). GeoRoute игнорирует пустые значения, кроме `GEOROUTE_CIRCUIT_BREAKER` и `GEOROUTE_CIRCUIT_BREAKER_*`.
+2. Для неуказанных флагов читаются переменные `GEOROUTE_<FLAG_NAME>` (дефисы заменяются на подчёркивания, верхний регистр). GeoRoute игнорирует пустые значения, кроме `GEOROUTE_CIRCUIT_BREAKER` и `GEOROUTE_CIRCUIT_BREAKER_*`, а также параметров из таблицы «Генерация конфигурации IOS XE».
 3. Зависящие от страны имена выводятся автоматически из `--country` (`<CC>` в верхнем регистре, `<cc>` в нижнем).
 
 `--mode` и `--target-mode` задают один режим. Для каждого имени GeoRoute учитывает свою переменную
@@ -253,13 +253,13 @@ GeoRoute заменяет `localhost` на `127.0.0.1` без DNS.
 | `--verify-manifest` / `--verify-feed` | `""` | офлайн-проверка | Проверить подлинность фида по манифесту и завершиться. |
 | `--diff-prev` / `--diff-next` / `--max-drop-ratio` | `""` | офлайн-сравнение | Вывести канонический JSON разности CIDR и проверить порог потерь `num/den`. |
 | `--iosxe-prefix-list` / `--iosxe-route-map` | производные | `iosxe` | Имена объектов `ip prefix-list` и `route-map` IOS XE. |
-| `--iosxe-replace-prefix-list` | `false` | `iosxe` | Добавлять `no ip prefix-list <name>` перед списком префиксов. |
+| `--iosxe-replace-prefix-list` | `false` | `iosxe` | Удалять каждый выбранный список перед его созданием. |
 | `--iosxe-route-map-seq` / `--iosxe-route-map-deny-seq` | `10` / `9999` | `iosxe` | Номера `permit` и `deny` правил в `route-map` (`permit < deny`). |
 | `--iosxe-static-next-hop` / `--iosxe-bgp-as` | `""` | `iosxe` | Генерация `ip route` и блока `redistribute static` в BGP. |
 | `--iosxe-static-route-map` / `--iosxe-static-route-name` / `--iosxe-static-tag` | производные / `0` | `iosxe` | Имя route-map статики, имя маршрута и числовой тег. |
 | `--iosxe-vrf-leak-route-map` / `--iosxe-vrf-leak-route-map-seq` | `""` / `20` | `iosxe` | Опциональное правило `permit` для импорта маршрутов в VRF. |
 | `--iosxe-apply-max-prefixes` | `100` | `iosxe` (`apply`) | Защитный предел числа IPv4-префиксов при применении по SSH. |
-| `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` (`apply`) | Адрес, порт и пользователь SSH маршрутизатора IOS XE. |
+| `--iosxe-ssh-host` / `--iosxe-ssh-port` / `--iosxe-ssh-user` | `""` / `22` / `""` | `iosxe` | Адрес, порт и пользователь SSH маршрутизатора IOS XE. |
 | `--iosxe-ssh-key-file` / `--iosxe-known-hosts-file` | `""` | `iosxe` (`apply`) | Обязательный ключ `0600` и файл `known_hosts` для проверки ключа узла. |
 | `--iosxe-ssh-timeout` / `--iosxe-save-config` | `30s` / `false` | `iosxe` (`apply`) | Таймаут SSH-сессии и сохранение `write memory` после пост-проверки. |
 
@@ -301,6 +301,31 @@ GeoRoute завершится с кодом `2` до записи файлов �
 Перед импортом запустите `--verify-manifest` вместе с `--verify-feed`. Если проверка во время обновления
 завершилась ошибкой, отбросьте прочитанные данные и повторите проверку всей пары после публикации.
 Импортируйте только проверенный снимок. См. [публикацию и восстановление](security/threat-model.md).
+
+### Генерация конфигурации IOS XE
+
+Для IPv6 и обоих семейств используйте `--mode=render`. До #31 применение по SSH (`--mode=apply`) доступно только для IPv4.
+При выборе `ipv6` или `all` в режиме применения программа завершится с кодом `2` до подключения.
+
+| Флаг | Переменная окружения | По умолчанию | Назначение |
+|---|---|---|---|
+| `--iosxe-family` | `GEOROUTE_IOSXE_FAMILY` | `ipv4` | Семейства для генерации — `ipv4`, `ipv6`, `all`. |
+| `--iosxe-prefix-list-v6` | `GEOROUTE_IOSXE_PREFIX_LIST_V6` | `PL-GEOROUTE-<CC>-V6` | Имя списка IPv6. |
+| `--iosxe-route-map-v6` | `GEOROUTE_IOSXE_ROUTE_MAP_V6` | `RM-GEOROUTE-<CC>-V6-OUT` | Исходящая route-map IPv6. |
+| `--iosxe-static-next-hop-v6` | `GEOROUTE_IOSXE_STATIC_NEXT_HOP_V6` | `""` | Глобальный одноадресный IPv6-адрес без зоны для `ipv6 route`. |
+| `--iosxe-static-route-map-v6` | `GEOROUTE_IOSXE_STATIC_ROUTE_MAP_V6` | `RM-GEOROUTE-<CC>-V6-STATIC` | Политика перераспределения статических маршрутов IPv6. |
+| `--iosxe-static-route-name-v6` | `GEOROUTE_IOSXE_STATIC_ROUTE_NAME_V6` | `GEOROUTE_<CC>_V6` | Имя статических маршрутов IPv6. |
+| `--iosxe-vrf-leak-route-map-v6` | `GEOROUTE_IOSXE_VRF_LEAK_ROUTE_MAP_V6` | `""` | Имя route-map для импорта IPv6 в VRF. |
+| `--iosxe-exclude-file` | `GEOROUTE_IOSXE_EXCLUDE_FILE` | `""` | Файл с исключениями IPv4 и IPv6. |
+| `--iosxe-mgmt-cidrs` | `GEOROUTE_IOSXE_MGMT_CIDRS` | `""` | Сети управления через запятую или абсолютный путь к файлу. |
+
+Не задавайте пустые значения для параметров из таблицы. В каждом файле укажите хотя бы одну сеть в канонической записи CIDR, по одной на строку.
+GeoRoute исключает эти сети и IP-адрес из `--iosxe-ssh-host` (`/32` или `/128`) до генерации и проверки circuit breaker.
+Для имени DNS укажите сети управления явно в `--iosxe-mgmt-cidrs`.
+
+Используйте разные имена объектов для IPv4 и IPv6. Для каждого непустого семейства GeoRoute создаёт свой список с завершающим запретом.
+Флаг `--iosxe-replace-prefix-list` добавляет команду удаления перед каждым списком.
+При заданном `--iosxe-bgp-as` один блок BGP содержит отдельные секции для выбранных непустых семейств.
 
 ### Применение и проверка конфигурации IOS XE
 

@@ -250,7 +250,11 @@ func (f *Flags) artifactPaths(feed, signed *os.Root) ([]artifactPath, error) {
 		{nil, "extras-v4-file", f.ExtrasV4File},
 		{nil, "extras-v6-file", f.ExtrasV6File},
 		{nil, "gobgp-exclude-file", f.GoBGPExcludeFile},
+		{nil, "iosxe-exclude-file", f.IOSXEExcludeFile},
 		{nil, "ocserv-exclude-file", f.OcservExcludeFile},
+	}
+	if filepath.IsAbs(f.IOSXEMgmtCIDRs) {
+		others = append(others, artifactFile{nil, "iosxe-mgmt-cidrs", f.IOSXEMgmtCIDRs})
 	}
 	if filepath.IsAbs(f.OcservMgmtCIDRs) {
 		others = append(others, artifactFile{nil, "ocserv-mgmt-cidrs", f.OcservMgmtCIDRs})
